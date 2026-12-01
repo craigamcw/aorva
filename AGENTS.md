@@ -1,0 +1,3 @@
+# Development instructions
+
+Maintainer Craig Allan-McWilliams (craigamcw). AI-assisted development is disclosed. Do not commit or push automatically, add AI co-author trailers, or change Git identity. Maintainer reviews and commits locally with verified email. Do not claim tests, proofs, benchmark results or guarantees that have not been established. Link work to issues; use public/synthetic data. Review privacy specification and threat model before code. Do not log raw records, gradients or sensitive telemetry. Use established privacy mechanisms, fail closed, test negative cases and concurrency. Document assumptions and limitations.

@@ -1,0 +1,17 @@
+<p align="center">
+  <img src="assets/aorva-logo.png" alt="Aorva logo" width="240">
+</p>
+
+# aorva
+
+Privacy without exposure.
+
+Experimental open-source privacy engineering infrastructure for trustworthy AI. Rust control plane, Python ML adapters. Maintainer: Craig Allan-McWilliams.
+
+Status: design draft. Rust accounting core compiles; 5/5 local unit tests pass (rustc 1.100.1) with clippy and rustfmt clean. No implemented or validated privacy guarantees. Licence: Apache-2.0. AI-assisted planning, subject to maintainer review.
+
+Read [charter](docs/PRODUCT_CHARTER.md), [privacy protocol](specifications/PRIVACY_MODEL.md), [prior art](research/PRIOR_ART.md), [threat model](docs/THREAT_MODEL.md) and [acceptance tests](specifications/ACCEPTANCE.md).
+
+## Getting started
+
+Start with [issue status](docs/ISSUE_STATUS.md). Run `cargo test --workspace`, `python proofs/check_model.py`, `python examples/deep-learning/train.py` and `python examples/transformer/train.py`. Optional private experiment: install Opacus, then `python examples/private-training/experiment.py --noise 0.8 1.2 2.0`. No private runs have been validated here. SQL is a reference only; no service or release enforcement boundary exists yet.

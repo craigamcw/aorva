@@ -1,0 +1,3 @@
+# Persistence reference (not executed)
+
+Run `psql -v ON_ERROR_STOP=1 -f storage/schema.sql` on a disposable database. Insert the single domain with policy and caps in fixed-point units. Only trusted operator calls may access functions; direct table access must be excluded in a production deployment. All mutations lock the domain row, then access jobs. A PostgreSQL exception rolls back a transaction; over-cap reconciliation intentionally returns `uncertain` and must be committed, not raised as an error by the client. `release_check` is a decision, not atomic publication. A real Rust/SQLx service, roles, authentication, immutable artifact storage, durable release outbox and integration/concurrency tests are outstanding. Do not deploy with sensitive data.
