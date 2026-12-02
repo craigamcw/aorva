@@ -146,6 +146,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         3,
         include_str!("../../../storage/migrations/003_execution_authorisation.sql"),
     ),
+    (
+        4,
+        include_str!("../../../storage/migrations/004_verification_receipts.sql"),
+    ),
 ];
 
 impl Store {
@@ -480,6 +484,43 @@ impl Store {
             Some(&signing::digest_hex(&payload_bytes)),
         )
         .await
+    }
+
+    /// Record an independent verification receipt produced OUTSIDE the
+    /// store: the verifier recomputed the accountant estimate from the
+    /// authenticated evidence and recorded its verdict against the evidence
+    /// digest. Only matching pass receipts gate release (see release_check).
+    // Mirrors the SQL record_receipt signature 1:1.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_verification_receipt(
+        &self,
+        job: &str,
+        evidence_digest: &str,
+        epsilon_fixed: u64,
+        delta_fixed: u64,
+        accountant: &str,
+        verifier: &str,
+        verdict: &str,
+    ) -> Result<(), Error> {
+        valid_digest(evidence_digest)?;
+        if accountant.is_empty() || verifier.is_empty() || !matches!(verdict, "pass" | "fail") {
+            return Err(Error::Invalid);
+        }
+        sqlx::query(
+            "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, $7) AS recorded",
+        )
+        .bind(job)
+        .bind(evidence_digest)
+        .bind(pg_i64(epsilon_fixed)?)
+        .bind(pg_i64(delta_fixed)?)
+        .bind(accountant)
+        .bind(verifier)
+        .bind(verdict)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?
+        .get::<bool, _>("recorded");
+        Ok(())
     }
 
     /// Decision only: actual publication must be mediated by controlled

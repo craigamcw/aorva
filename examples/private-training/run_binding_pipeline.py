@@ -238,6 +238,29 @@ def main() -> int:
     if v.returncode != 0 or "VERDICT: PASS" not in v.stdout:
         raise RuntimeError(f"independent verification failed:\n{v.stdout}{v.stderr}")
     print(v.stdout)
+
+    # 10. record the independent verification receipt (the receipt is produced
+    # OUTSIDE the accounting store) and require release eligibility to depend
+    # on it: release must REJECT before the receipt and ACCEPT after it.
+    ev_digest = sha256_hex(evidence_bytes)
+    out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
+    if "eligible=false" not in out:
+        raise RuntimeError(f"release must stay blocked without a verification receipt: {out}")
+    run_cli(
+        "receipt",
+        db_url,
+        "prod-run",
+        ev_digest,
+        str(epsilon_fixed),
+        str(res_d),
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
+    if "eligible=true" not in out:
+        raise RuntimeError(f"release eligibility should follow the pass receipt: {out}")
+
     # cleanup the disposable database; on failure the name is printed
     try:
         run_cli("drop", main_url, db_url)

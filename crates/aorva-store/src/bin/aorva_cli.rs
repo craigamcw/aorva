@@ -34,6 +34,12 @@ async fn main() {
         [cmd, url, job, cfg, e, d] if cmd == "reserve" => run_reserve(url, job, cfg, e, d).await,
         [cmd, url, job, token] if cmd == "bind" => run_bind(url, job, token).await,
         [cmd, main, target] if cmd == "drop" => run_drop(main, target).await,
+        [cmd, url, job, digest, eps, delta, accountant, verifier, verdict] if cmd == "receipt" => {
+            run_receipt(url, job, digest, eps, delta, accountant, verifier, verdict).await
+        }
+        [cmd, url, job, artifact, cfg, policy] if cmd == "release" => {
+            run_release(url, job, artifact, cfg, policy).await
+        }
         [cmd, url, job, token, evidence_file, sig_hex] if cmd == "reconcile" => {
             run_reconcile(url, job, token, evidence_file, sig_hex).await
         }
@@ -206,4 +212,64 @@ fn hex_dec(s: &str) -> Result<Vec<u8>, String> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| e.to_string()))
         .collect()
+}
+
+// Mirrors the store/SQL receipt signature.
+#[allow(clippy::too_many_arguments)]
+async fn run_receipt(
+    url: &str,
+    job: &str,
+    digest: &str,
+    eps: &str,
+    delta: &str,
+    accountant: &str,
+    verifier: &str,
+    verdict: &str,
+) -> Result<(), String> {
+    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
+    s.record_verification_receipt(
+        job,
+        digest,
+        eps.parse::<u64>()
+            .map_err(|_| "epsilon not u64".to_string())?,
+        delta
+            .parse::<u64>()
+            .map_err(|_| "delta not u64".to_string())?,
+        accountant,
+        verifier,
+        verdict,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    println!("aorva-receipt recorded={verdict} job={job}");
+    Ok(())
+}
+
+async fn run_release(
+    url: &str,
+    job: &str,
+    artifact: &str,
+    cfg: &str,
+    policy: &str,
+) -> Result<(), String> {
+    let Some(operator_vk) = std::env::var("AORVA_OPERATOR_VK_HEX").ok() else {
+        return Err(
+            "AORVA_OPERATOR_VK_HEX not set: release is a controlled operator action".into(),
+        );
+    };
+    Store::connect_with_config(
+        url,
+        4,
+        &StoreConfig {
+            operator_vk_hex: operator_vk,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .release_check(job, artifact, cfg, policy)
+    .await
+    .map(|ok| {
+        println!("aorva-release eligible={ok}");
+    })
+    .map_err(|e| e.to_string())
 }

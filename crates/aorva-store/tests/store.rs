@@ -31,7 +31,7 @@ const POLICY: &str = "policy-a";
 const RES_E: u64 = 12_000_000_000;
 const RES_D: u64 = 12_000_000_000_000;
 const AUTH_ID_TEST: &str = "claims-auth-0001";
-const WK22: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const WK22: &str = "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
 
 /// Reconcile through the verified evidence chain with freshly generated demo
 /// keys (tests are the operator; the operator key and worker key are minted
@@ -323,6 +323,26 @@ async fn release_gate_negative_matrix() {
     chain_reconcile(&s, operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
         .await
         .unwrap();
+    // Eligibility requires the pass receipt on the reconciled evidence.
+    let ev_digest = sqlx::query(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'a' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap()
+    .get::<Option<String>, _>("evidence_digest")
+    .unwrap();
+    s.record_verification_receipt(
+        "a",
+        &ev_digest,
+        4,
+        4,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
     assert!(s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     // Substitution attempts, one mismatched dimension at a time, all false.
     assert!(!s.release_check("a", ART_ALT, CFG_A, POLICY).await.unwrap());
@@ -501,6 +521,19 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
         "committed"
     );
     assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, 0, 0));
+    // Release eligibility requires the independent verification receipt bound
+    // to the reconciled evidence digest.
+    s.record_verification_receipt(
+        "ev",
+        &aorva_store::signing::digest_hex(&canonical),
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
     assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     let tok_n = |job: &str| {
@@ -638,6 +671,26 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
         RES_E,
         RES_D,
         ART_OK,
+    )
+    .await
+    .unwrap();
+    // Eligibility requires the pass receipt on the reconciled evidence.
+    let ev2_digest = sqlx::query(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'ev2' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap()
+    .get::<Option<String>, _>("evidence_digest")
+    .unwrap();
+    s.record_verification_receipt(
+        "ev2",
+        &ev2_digest,
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
     )
     .await
     .unwrap();
@@ -871,7 +924,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3],
+        vec![1, 2, 3, 4],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -881,7 +934,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 3,
+        versions_after, 4,
         "re-running install_schema must be a no-op"
     );
 
@@ -972,4 +1025,102 @@ async fn execution_requires_bound_authorisation() {
     assert!(s.start_execution("ev", &tok).await.is_err());
     let tok_other = mint_token(&operator, "ev", CFG_A, POLICY, worker_vk, "exec-auth-2").await;
     assert!(s.start_execution("ev", &tok_other).await.is_err());
+}
+
+#[tokio::test]
+async fn release_requires_independent_verification_receipt() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    let auth_id = "receipt-auth-1";
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: WK22.into(),
+            iat: now_secs - 1,
+            exp: now_secs + 600,
+            auth_id: auth_id.into(),
+        },
+    );
+    s.start_execution("ev", &token).await.unwrap();
+
+    // The verified chain commits the run; the reconciled evidence digest is
+    // known from the canonical material.
+    let evidence = aorva_store::signing::Evidence {
+        auth_id: auth_id.into(),
+        job: "ev".into(),
+        run_id: "receipt-run".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "opacus-rdp".into(),
+        epsilon_estimate: RES_E.to_string(),
+        epsilon_fixed: RES_E,
+        delta_fixed: RES_D,
+    };
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence);
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let sig = aorva_store::signing::sign_evidence(&worker, &evidence);
+    assert_eq!(
+        s.reconcile_with_evidence("ev", &token, &canonical, &sig)
+            .await
+            .unwrap(),
+        "committed"
+    );
+
+    let digest = aorva_store::signing::digest_hex(&canonical);
+
+    // Without an independent verification receipt the artifact is NOT
+    // release-eligible, even though every other dimension matches.
+    assert!(
+        !s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap(),
+        "release must require a pass receipt"
+    );
+
+    // A receipt for a DIFFERENT evidence digest does not unlock release.
+    s.record_verification_receipt(
+        "ev",
+        &"a".repeat(64),
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
+    assert!(!s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    // The matching receipt, recompute-bound, makes the artifact eligible.
+    s.record_verification_receipt(
+        "ev",
+        &digest,
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
+    assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    cleanup(&admin, &_db).await;
 }
