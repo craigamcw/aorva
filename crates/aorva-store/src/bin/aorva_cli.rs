@@ -146,9 +146,9 @@ async fn run_reconcile(
 async fn run_drop(main: &str, target_url: &str) -> Result<(), String> {
     let name = target_url
         .rsplit_once('/')
-        .map(|x| x.1)
-        .unwrap_or(target_url)
-        .to_string();
+        .map(|x| x.1.to_string())
+        .unwrap_or_else(|| target_url.to_string());
+    validate_db_name(&name)?;
     let mut conn = sqlx::PgConnection::connect_with(
         &main
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -156,18 +156,30 @@ async fn run_drop(main: &str, target_url: &str) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-    sqlx::raw_sql(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{name}';"
-    ))
-    .execute(&mut conn)
-    .await
-    .map_err(|e| e.to_string())?;
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
+        .bind(&name)
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {name}"))
         .execute(&mut conn)
         .await
         .map_err(|e| e.to_string())?;
     println!("aorva-drop database={name}");
     Ok(())
+}
+
+fn validate_db_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("unsafe database name: {name:?}"))
+    }
 }
 
 fn hex_dec(s: &str) -> Result<Vec<u8>, String> {

@@ -156,9 +156,17 @@ def main() -> int:
     if result["dataset"] != "synthetic-public-v1" or not result.get("private_training_requested"):
         raise RuntimeError(f"unexpected run shape: {result}")
 
+    # independent recomputation BEFORE reconciliation: the reconciled
+    # fixed-point bound derives from the recomputation; the worker's own
+    # estimate is recorded for audit and re-derived afterwards by the verifier.
+    from verify_evidence import recompute_epsilon  # noqa: PLC0415
+    eps_recomputed = recompute_epsilon(
+        noise, float(result["sample_rate"]), int(result["steps"]), 1e-5
+    )
+
     # 7. canonical evidence, worker-signed
     epsilon_fixed = int(
-        (Decimal(repr(result["epsilon_estimate"])) * Decimal(1000000000)).to_integral_value(
+        (Decimal(repr(eps_recomputed)) * Decimal(1000000000)).to_integral_value(
             rounding=ROUND_CEILING
         )
     )
@@ -194,8 +202,10 @@ def main() -> int:
         "worker_sig_hex": ev_sig,
         "evidence_digest_hex": sha256_hex(evidence_bytes),
         "evidence": evidence,
-        "db_url": db_url,
     }
+    if "db_url" in bundle:
+        # credentials never belong in a shareable evidence bundle
+        raise RuntimeError("bundle must not carry database credentials")
     bundle_path = os.path.join(out_dir, "evidence-chain-prod.json")
     canonical_path = os.path.join(out_dir, "evidence.canonical.json")
     with open(canonical_path, "wb") as f:

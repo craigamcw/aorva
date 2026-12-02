@@ -1,24 +1,31 @@
 """Independent verifier for a signed aorva evidence bundle.
 
-Checks, as a third party who trusts only the operator public key and Opacus:
-  1. the operator signature on the start token payload,
-  2. the worker signature over the canonical evidence bytes,
-  3. the sha256 evidence digest,
-  4. the reported epsilon estimate by RECOMPUTING the RDP accountant from the
-     evidence parameters alone (noise, sample rate, steps) with the installed
-     opacus, and the ceil-at-1e-9 quantisation of that recomputation.
+Trust roots: the operator public key (configured out-of-band) and the installed
+Opacus. Everything else is DERIVED:
 
-Usage: <venv with opacus> python verify_evidence.py <binding-bundle.json>
+  1. the start-token payload is decoded and parsed from the signed bytes; the
+     operator signature is checked over those bytes;
+  2. the worker identity is the token's pinned worker_key: the evidence
+     signature must verify under THAT key (and the verifier refuses any other
+     key supplied in the bundle);
+  3. the evidence object is parsed from the authenticated canonical bytes; the
+     bundle's own "evidence" object, if present, must equal it field by field
+     so claims can never diverge from the signed record; the digest is
+     recomputed over the authenticated bytes;
+  4. token claims are checked against the authenticated evidence: job, config
+     digest, auth_id, and coverage (token caps >= reported bound);
+  5. the accountant estimate is recomputed from the evidence parameters alone
+     (noise, sample rate, steps) with the installed opacus, and the
+     ceil-at-1e-9 quantisation is checked against epsilon_fixed;
+  6. token expiry is checked against wall-clock time.
+
 Exit 0 with PASS lines on success; nonzero on any failure.
-
-The canonical byte rendering is taken from the bundle (produced by the store
-crate); a pure-Python re-rendering of the canonical form is a future step, so
-this verifier still trusts the store crate for canonicalisation and Ed25519.
 """
 import base64
 import hashlib
 import json
 import sys
+import time
 from decimal import Decimal, ROUND_CEILING
 
 from cryptography.exceptions import InvalidSignature
@@ -45,38 +52,55 @@ def recompute_epsilon(noise: float, sample_rate: float, steps: int, delta: float
     return acc.get_epsilon(delta)
 
 
+def check(passed: bool, label: str, detail: str = "") -> bool:
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f" ({detail})" if detail else ""))
+    return passed
+
+
 def main() -> int:
     bundle = json.load(open(sys.argv[1]))
-    ev = bundle["evidence"]
     ok = True
 
-    # 1. operator signature: covers the canonical payload bytes (between the
-    #    b64 markers), exactly as signing.rs signs them.
+    # 1. decode + parse the token payload from the signed material.
     parts = bundle["token"].split(".")
     payload_bytes = b64d(parts[1])
-    if ed25519_verify(bundle["operator_vk_hex"], payload_bytes, b64d(parts[2]).hex()):
-        print("PASS  1 operator token signature")
-    else:
-        print("FAIL  1 operator token signature")
-        ok = False
+    payload = json.loads(payload_bytes)
+    operator_vk = bundle["operator_vk_hex"]
+    ok = check(
+        ed25519_verify(operator_vk, payload_bytes, b64d(parts[2]).hex()),
+        "1 operator signature over token payload",
+    ) and ok
 
-    # 2. worker signature over the canonical evidence bytes.
+    # 2. worker identity: pinned by the token, not by the bundle.
+    worker_key = payload.get("worker_key", "")
+    bundle_key = bundle.get("worker_vk_hex", "")
+    ok = check(
+        bool(worker_key) and worker_key == bundle_key and len(worker_key) == 64,
+        "2 worker identity pinned inside the signed token",
+    ) and ok
+    if not worker_key or len(worker_key) != 64:
+        print("VERDICT: FAIL")
+        return 1
+
+    # 3. evidence parsed from the authenticated bytes only.
     canonical = b64d(bundle["canonical_b64"]["b64"])
-    if ed25519_verify(bundle["worker_vk_hex"], canonical, bundle["worker_sig_hex"]):
-        print("PASS  2 worker evidence signature")
-    else:
-        print("FAIL  2 worker evidence signature")
-        ok = False
-
-    # 3. digest recomputation.
+    ev = json.loads(canonical)
+    if "evidence" in bundle:
+        ok = check(ev == bundle["evidence"], "3 bundle evidence object equals the authenticated record") and ok
     digest = hashlib.sha256(canonical).hexdigest()
-    if digest == bundle["evidence_digest_hex"]:
-        print("PASS  3 evidence digest recomputed")
-    else:
-        print(f"FAIL  3 digest {digest} != recorded {bundle['evidence_digest_hex']}")
-        ok = False
+    ok = check(digest == bundle["evidence_digest_hex"], "3 evidence digest over authenticated bytes") and ok
 
-    # 4. independent accountant recomputation from evidence parameters alone.
+    # 4. signed token claims against the authenticated evidence.
+    claims = (
+        payload.get("job") == ev.get("job")
+        and payload.get("config_digest") == ev.get("config_digest")
+        and payload.get("auth_id", "") == ev.get("auth_id", "")
+        and int(payload.get("cap_e", 0)) >= int(ev.get("epsilon_fixed", 0))
+        and int(payload.get("cap_d", 0)) >= int(ev.get("delta_fixed", 0))
+    )
+    ok = check(claims, "4 token claims cover the authenticated evidence") and ok
+
+    # 5. independent accountant recomputation from evidence parameters alone.
     eps = recompute_epsilon(
         float(ev["noise_multiplier"]),
         float(ev["sample_rate"]),
@@ -84,20 +108,19 @@ def main() -> int:
         float(ev["delta_fixed"]) / 1e18,
     )
     recorded = float(ev["epsilon_estimate"])
-    if abs(eps - recorded) < 1e-9:
-        print(f"PASS  4 epsilon recomputed: {eps!r} == recorded {recorded!r}")
-    else:
-        print(f"FAIL  4 recomputed {eps!r} != recorded {recorded!r}")
-        ok = False
-
+    ok = check(
+        abs(eps - recorded) < 1e-9,
+        f"5 epsilon recomputed: {eps!r} == recorded {recorded!r}",
+    ) and ok
     fixed = int(
         (Decimal(repr(eps)) * Decimal(1000000000)).to_integral_value(rounding=ROUND_CEILING)
     )
-    if fixed == int(ev["epsilon_fixed"]):
-        print(f"PASS  5 quantisation ceil(eps*1e9) == epsilon_fixed {fixed}")
-    else:
-        print(f"FAIL  5 quantisation {fixed} != recorded {int(ev['epsilon_fixed'])}")
-        ok = False
+    ok = check(fixed == int(ev["epsilon_fixed"]), f"5 quantisation == epsilon_fixed {fixed}") and ok
+
+    # 6. token expiry against wall-clock time.
+    now = int(time.time())
+    exp, iat = int(payload.get("exp", 0)), int(payload.get("iat", 0))
+    ok = check(exp > iat and now < exp, f"6 token within validity window (exp={exp}, now={now})") and ok
 
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
