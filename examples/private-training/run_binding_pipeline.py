@@ -29,6 +29,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -129,6 +130,35 @@ def main() -> int:
     out = run_cli("bootstrap", main_url, "100000000000000000", "100000000000000000", "policy-a")
     db_url = out.removeprefix("DB=").strip()
 
+    # 2b. provision restricted runtime identities EXCLUSIVELY through the
+    # admin connection: separate application and verification logins with
+    # fresh random credentials, membership of the authoritative NOLOGIN
+    # roles, and CONNECT on this disposable database only. Every later CLI
+    # call runs under one of these identities; the admin connection is used
+    # only for provisioning and teardown. This is the acceptance gate: the
+    # complete pipeline must succeed without administrative credentials.
+    def admin_psql(sql: str) -> str:
+        r = subprocess.run(["psql", main_url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"admin psql failed: {r.stderr.strip()}")
+        return r.stdout.strip()
+
+    if "?" in db_url:
+        base_url, _ = db_url.split("?", 1)
+    else:
+        base_url = db_url
+    db_name = base_url.rsplit("/", 1)[-1]
+    pool_base = base_url.rsplit("/", 1)[0]
+    rt_app = f"aorva_rt_app_{secrets.token_hex(4)}"
+    rt_verify = f"aorva_rt_verify_{secrets.token_hex(4)}"
+    pw_app = secrets.token_hex(16)
+    pw_verify = secrets.token_hex(16)
+    admin_psql(f"CREATE ROLE {rt_app} LOGIN PASSWORD '{pw_app}' IN ROLE aorva_app")
+    admin_psql(f"CREATE ROLE {rt_verify} LOGIN PASSWORD '{pw_verify}' IN ROLE aorva_verify")
+    admin_psql(f"GRANT CONNECT ON DATABASE {db_name} TO {rt_app}, {rt_verify}")
+    app_url = f"{pool_base}/{db_name}?user={rt_app}&password={pw_app}"
+    verify_url = f"{pool_base}/{db_name}?user={rt_verify}&password={pw_verify}"
+
     # 3. config digest over the canonical training config
     cfg = training_config(noise, epochs, seed)
     cfg_digest = sha256_hex(canonical(cfg))
@@ -138,7 +168,7 @@ def main() -> int:
     cap_d = 100_000_000_000_000_000  # quanta for delta
     res_e = int((Decimal("10")) * 1000000000)          # 10 epsilon for the run
     res_d = int((Decimal("1e-5") * 1000000000000000000))  # 1e-5 delta
-    run_cli("reserve", db_url, "prod-run", cfg_digest, str(res_e), str(res_d))
+    run_cli("reserve", app_url, "prod-run", cfg_digest, str(res_e), str(res_d))
 
     # 5. operator start token (canonical bytes signed by the operator), minted
     # BEFORE execution so the binding can consume it at start
@@ -163,7 +193,18 @@ def main() -> int:
     # verifies the token, persists the auth id and the signed payload digest,
     # and reconciliation must settle exactly this authorisation.
     os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk  # trusted config of the CLI process
-    run_cli("bind", db_url, "prod-run", token)
+    run_cli("bind", app_url, "prod-run", token)
+
+    # 5c. NEGATIVE proof: reconciliation belongs to the verification boundary;
+    # an application-identity reconcile attempt must be refused outright.
+    try:
+        run_cli("reconcile", app_url, "prod-run", token, "/dev/null", "00")
+    except RuntimeError as e:
+        if "failed" not in str(e):
+            raise
+        print("PASS RT1: application identity cannot run reconciliation")
+    else:
+        raise RuntimeError("application identity ran reconciliation: boundary broken")
 
     # 6. the REAL training run
     from experiment import run as train  # noqa: PLC0415
@@ -229,7 +270,7 @@ def main() -> int:
 
     # 8. reconcile through the verified chain (Rust store)
     os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk  # trusted config of the CLI process
-    out = run_cli("reconcile", db_url, "prod-run", token, canonical_path, ev_sig)
+    out = run_cli("reconcile", verify_url, "prod-run", token, canonical_path, ev_sig)
     if "state=committed" not in out:
         raise RuntimeError(f"reconcile did not commit: {out}")
 
@@ -263,20 +304,26 @@ def main() -> int:
         raise RuntimeError("receipts are only emitted for fully verified bundles")
     receipt_path = os.path.join(out_dir, "verification-receipt.json")
     ev_digest = sha256_hex(evidence_bytes)
-    out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
+    out = run_cli("release", app_url, "prod-run", artifact, cfg_digest, "policy-a")
     if "eligible=false" not in out:
         raise RuntimeError(f"release must stay blocked without a verification receipt: {out}")
     os.environ["AORVA_VERIFIER_VK_HEX"] = verifier_vk  # trusted verifier root
-    run_cli("receipt", db_url, receipt_path)
-    out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
+    run_cli("receipt", verify_url, receipt_path)
+    out = run_cli("release", app_url, "prod-run", artifact, cfg_digest, "policy-a")
     if "eligible=true" not in out:
         raise RuntimeError(f"release eligibility should follow the authenticated receipt: {out}")
 
-    # cleanup the disposable database; on failure the name is printed
+    # cleanup the disposable database and the runtime identities; on failure
+    # the name is printed
     try:
         run_cli("drop", main_url, db_url)
     except RuntimeError as e:
         print(f"cleanup note: {e}")
+    for role in (rt_app, rt_verify):
+        try:
+            admin_psql(f"DROP ROLE IF EXISTS {role}")
+        except RuntimeError as e:
+            print(f"cleanup note: {e}")
     print("PIPELINE PASS: real Opacus run bound to reservation prod-run via verified chain")
     return 0
 
