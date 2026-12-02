@@ -1370,12 +1370,6 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
             .execute(&mut conn)
             .await
             .unwrap();
-        sqlx::raw_sql(&format!(
-            "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session"
-        ))
-        .execute(&mut conn)
-        .await
-        .unwrap();
     }
     let url = format!("{}/{}", base, db);
     let s = Store::connect(&url, 4)
@@ -1383,6 +1377,23 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
         .map_err(|e| e.to_string())
         .unwrap();
     s.install_schema().await.unwrap();
+    {
+        // Roles exist after migration 010; grant session CONNECT per test db
+        // against the ADMIN connection to postgres.
+        let mut aconn = sqlx::PgConnection::connect_with(
+            &format!("{}/postgres", base)
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("pg url"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!(
+            "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session"
+        ))
+        .execute(&mut aconn)
+        .await
+        .unwrap();
+    }
     s.seed(1_000_000, 1_000_000, POLICY).await.unwrap();
     s.reserve("ev", CFG_A, 1_000, 1_000).await.unwrap();
 
