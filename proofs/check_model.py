@@ -18,7 +18,9 @@ Checks performed during exploration:
   P4 ledger consistency:  independent counters, advanced only by per-transition
                            deltas at the transition boundary, agree with the
                            state-derived representation in every reachable
-                           state (guards against representation drift).
+                           state, and EVERY incoming transition to an already
+                           visited state produces the same totals (no
+                           path-dependent accounting).
 
 Crash handling: between atomic transitions a crash is a durable no-op; a session
 killed mid-transition aborts the transaction server-side (verified live by
@@ -65,7 +67,7 @@ def successors(start, frozen):
 
 def check():
     init: tuple[tuple[str, ...], bool] = (("new",) * len(COSTS), False)
-    seen: set = {init}
+    visited: set = {init}
     todo: deque = deque([init])
     edges = 0
     frozen_states = 0
@@ -124,11 +126,20 @@ def check():
                     nse += c[0]
                     nsd += c[1]
             key = (nxt, nf)
-            if key not in seen:
+            if key in visited:
+                # Every incoming transition must produce the SAME accounting
+                # totals, including transitions that reach an already visited
+                # state: path-dependent accounting is an inconsistency.
+                if indep[key] != (nhe, nda, nse, nsd):
+                    raise AssertionError(
+                        "path-dependent accounting totals: "
+                        f"existing {indep[key]} vs incoming {(nhe, nda, nse, nsd)}"
+                    )
+            else:
                 indep[key] = (nhe, nda, nse, nsd)
-                seen.add(key)
+                visited.add(key)
                 todo.append(key)
-    return len(seen), edges, frozen_states
+    return len(visited), edges, frozen_states
 
 
 if __name__ == "__main__":
