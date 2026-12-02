@@ -18,7 +18,7 @@ BEGIN
       ELSE
         EXECUTE format('CREATE ROLE %I NOLOGIN', r.name);
       END IF;
-    EXCEPTION WHEN duplicate_object THEN
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
       NULL;  -- a parallel runner created it first
     END;
   END LOOP;

@@ -187,6 +187,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
 ];
 
+fn backoff_ms(attempt: u32) -> u64 {
+    40 * u64::from(attempt + 1)
+}
+
 impl Store {
     /// Connect with a bounded pool. Call [`Store::install_schema`] and
     /// [`Store::seed`] on a fresh database before use.
@@ -231,6 +235,40 @@ impl Store {
     /// install predating the migration runner is stamped at the baseline
     /// version. Each migration runs inside its own transaction.
     pub async fn install_schema(&self) -> sqlx::Result<()> {
+        // Concurrent startup across DIFFERENT databases cannot share the
+        // per-database advisory lock, and CREATE ROLE is a cluster-level
+        // object: collisions surface as transient unique_violation errors.
+        // Retry with backoff until the version table is complete or the
+        // attempt budget is exhausted; a retry after a competing runner has
+        // advanced finds the pending set smaller and converges.
+        for attempt in 0..6u32 {
+            match self.install_schema_once().await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let current = self.max_applied_version().await.unwrap_or(0);
+                    if current as usize >= MIGRATIONS.len() {
+                        return Ok(());
+                    }
+                    if attempt + 1 == 6 {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms(attempt))).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Highest recorded migration version (0 when unset).
+    async fn max_applied_version(&self) -> sqlx::Result<i64> {
+        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.0)
+    }
+
+    /// One serialised pass; returns Ok when no pending migrations remain.
+    async fn install_schema_once(&self) -> sqlx::Result<()> {
         // Concurrent startup: every step runs inside a transaction holding
         // the migration advisory lock; the version table is re-read AFTER the
         // lock so competing runners serialise and each migration lands
