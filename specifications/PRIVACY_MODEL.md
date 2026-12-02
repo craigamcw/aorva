@@ -26,5 +26,7 @@ All transitions validate current state, identity and policy. Transactions lock t
 ## Evidence contract
 Mechanism/version, code/config digest, population/version, adjacency, privacy unit, sampling method/rate, steps, clipping, noise, accountant/version, epsilon/delta upper bounds, output scope, checkpoint digest, policy version. Evidence must originate from the trusted adapter; self-reported numbers are not independent proof. Private validation metrics and hyperparameter selection may themselves consume privacy; use public held-out evaluation in initial experiments.
 
+Enforced as of 2026-12-02 (implementation, not a MUST-proposal): reconciliation is valid only through an operator-signed start token (policy, reservation caps, config digest, unique authorisation id, expiry, token-pinned worker key), with the worker's Ed25519 signature over byte-exact canonical evidence; the accounting event stores the evidence digest, unsigned reconciliation is rejected at the store API and at the SQL transition, and release requires a committed event carrying that digest. Authentication of the report is not proof the declared parameters were executed; see A3.1 in specifications/ACCOUNTING_COMPLETENESS.md.
+
 ## Invariant
 For each domain, componentwise spent + reserved <= approved. This is a database/protocol invariant, not a theorem that actual privacy loss is bounded. Conditional on correct mechanisms, complete mediation, correct population registration and valid composition assumptions, authorized transcripts have the composed declared bound. No formal proof completed.

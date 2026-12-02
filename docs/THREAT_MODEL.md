@@ -5,9 +5,9 @@ Assets: protected data, checkpoints, gradients, accounting state, policy, creden
 | Threat | Required control | Residual risk |
 |---|---|---|
 | Concurrent overspend | Atomic domain transaction | DB compromise or incorrect isolation |
-| Duplicate start | Unique execution authorization and idempotency | Worker violates contract |
+| Duplicate start | Token-carried unique execution authorisation (auth_id), expired tokens rejected, one-way state machine, idempotency | Worker violates contract |
 | False domain separation | Single shared population; reject unknown overlap | Operator misclassification |
-| Forged accountant evidence | Trusted authenticated adapter, bound configuration | Adapter bug or malicious worker |
+| Forged accountant evidence | Config-anchored operator trust root, operator-signed start token, token-pinned worker signature over canonical evidence, signed claims enforced against the reservation, SQL evidence-digest gate, independent recompute before reconcile | Adapter bug or malicious worker; truth of executed parameters remains unproven (A3.1) |
 | Intermediate leakage | Restricted storage, network and logging; no raw gradients outside boundary | Host compromise, side channels |
 | Checkpoint substitution | Digest binding, immutable object reference, controlled export | External storage bypass |
 | Crash after publish | Charge before export; never refund on ambiguous state | Availability loss |

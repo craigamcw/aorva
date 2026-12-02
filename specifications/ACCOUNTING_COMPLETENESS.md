@@ -48,20 +48,47 @@ either matches the charged state or returns false.
   concurrent reservations are admitted strictly one at a time. Checked live: 100
   concurrent reserve attempts against cap 10 admit exactly 10 with totals (0,0,10,10),
   and the database CHECK constraint spent + held <= cap is active on every row.
-- A3 (execution binding, MECHANISED at the store boundary, 2026-12-02). The
-  operator signs a start token binding job, reservation caps, config digest, policy
-  version and the worker's Ed25519 verifying key; the store reconciles ONLY through
-  the verified chain operator token -> token-pinned worker key -> worker-signed
-  canonical evidence, and the reported budget comes from the authenticated evidence,
-  not from a caller argument. Verified across languages:
+- A3 (execution binding, ENFORCED as a mechanism at the store and SQL boundaries,
+  2026-12-02). The operator signs a start token binding job, reservation caps,
+  config digest, policy version, the token's unique execution authorisation id
+  (auth_id), an expiry (exp) and the worker's Ed25519 verifying key; the operator
+  trust root is anchored in trusted store configuration, never fetched from the
+  request. The store reconciles ONLY through the verified chain operator token ->
+  token-pinned worker key -> worker-signed canonical evidence, requires the
+  evidence to carry the token's auth_id (binding token, run identity and evidence
+  into one authorisation), rejects expired tokens, enforces the signed policy and
+  caps against the authoritative reservation (under-covered authorisations are
+  invalid; the operator may over-grant), accepts only byte-exact canonical
+  evidence, so the signed, hashed and stored bytes are one sequence, and
+  reconciliation consumes the authorisation once (replay is rejected by the state
+  machine). The same gate is enforced at the persistence boundary:
+  schema.sql transition_job takes 'reconcile' only with a non-null evidence
+  digest and schema.sql release_check requires a committed event that carries a
+  non-null evidence digest. Verified across languages:
   crates/aorva-store/examples/binding_demo.rs produces the bundle,
   evidence-chain-demo.json holds it, and
-  examples/private-training/verify_evidence.py (Python cryptography + Opacus) checks
-  both signatures AND recomputes the epsilon estimate from the evidence parameters
-  alone: 8.73182993236997, reproduced exactly, with the ceil-at-1e-9 quantisation.
-  The production pipeline (examples/private-training/run_binding_pipeline.py) runs
-  this chain end to end in CI against a real Opacus training run.
-  Residual scope: token expiry and key rotation.
+  examples/private-training/verify_evidence.py (Python cryptography + Opacus)
+  derives every field from authenticated bytes: it parses the token payload from
+  the signed bytes, checks the worker identity against the key pinned INSIDE the
+  token, re-parses the evidence from the signed canonical bytes and compares the
+  bundle's copy against that record, recomputes the epsilon estimate from the
+  evidence parameters alone: 8.73182993236997, reproduced exactly, with the
+  ceil-at-1e-9 quantisation, and checks the token's claims and expiry. The
+  production pipeline (examples/private-training/run_binding_pipeline.py) runs
+  this chain end to end in CI against a real Opacus training run and independently
+  recomputes the accountant estimate BEFORE reconciliation, so the reconciled
+  fixed-point bound derives from the recomputation. Evidence bundles carry no
+  database credentials.
+  Residual scope: key rotation.
+- A3.1 (authenticity is not truth; 2026-12-02). The chain above authenticates a
+  REPORT: that an authorised worker produced signed evidence whose declared
+  parameters reproduce the claimed bound. A signature does not prove that the
+  worker executed the authorised mechanism with those parameters; the store
+  enforces the authorised consumption claims against the accounting envelope, and
+  the independent recomputation is a second evaluation of the declared mechanism
+  line, not execution provenance. Execution-provenance mechanisms (attested
+  runtimes, proof-of-training) are the complementary programme described in
+  docs/ROADMAP_V2.md.
 - A4 (declared caps are caps). The reservation r[j] declared at reserve time is an
   upper bound on the privacy loss any execution of that workload can cause. For the
   MVP this is an operator-supplied input on the mechanism line (Opacus with declared
@@ -166,24 +193,32 @@ be minted (A3), so no execution is possible while the ambiguity exists.
 
 - Exhaustive abstraction (proofs/check_model.py): three unit jobs, two dimensions,
   freeze flag; successors mirror transition_job. Assertions P1 (safety), P2 (freeze
-  closure) and P3 (composition of the derived bookkeeping) hold over the full
+  closure), P3 (composition of the derived bookkeeping) and P4 (independent ledger
+  counters, advanced per transition, agree with the derived representation in every
+  reachable state) hold over the full
   reachable space: 338 states, 672 edges, of which 120 are frozen-domain states.
-  The unfrozen region equals the sprint-1 abstraction exactly (218 states, 432
-  edges), so the freeze extension is conservative and additive.
+  The abstraction remains bounded: larger constants need TLC instancing (below).
 - Live execution checks (2026-12-01): 17/17 SQL semantics checks on PostgreSQL 16.4
   against a disposable cluster, then 5/5 aorva-store integration tests in CI
   (crates/aorva-store/tests/store.rs), including killed-session determinism.
-- Execution-binding chain (2026-12-02): 6/6 store tests including
-  signed_evidence_chain_binds_run_to_reservation (positive chain reconciles with
-  authenticated evidence; five negative cases reject tampered bytes, attacker-signed
-  token, foreign job, mismatched config, rogue worker key, each leaving holds intact
-  and nothing charged), plus the cross-language verifier check noted under A3.
+- Execution-binding chain (2026-12-02, security hardening sprint): 8/8 store
+  integration tests including the positive chain and the adversarial set: tampered
+  bytes, attacker-signed token, foreign job, mismatched config, rogue worker key,
+  under-covered token caps, policy mismatch, parse-equivalent non-canonical bytes,
+  wrong auth_id and expired tokens, each rejected with holds intact and nothing
+  charged; unsigned reconciliation is impossible through the public store API (no
+  reconcile without evidence) and through SQL (transition_job requires an evidence
+  digest for 'reconcile'). The cross-language verifier checks named under A3 all
+  pass, and CI runs fmt, clippy -D warnings, the store suite, the model checker and
+  the production binding pipeline.
 - Pending mechanisation: constants are a small instance; TLC instances of Budget.tla
   for larger Jobs/Caps are planned, along with the TLA extension for the frozen
   incident action. Property-based state-machine tests against aorva-store are the
   bridge between this abstraction and the implementation.
-- Not mechanised: A3 (still open), A4 validation, and the composition claim across
-  RDP; nothing in this note should be cited as a proof of differential privacy.
+- Not mechanised: a proof OF the A3 mechanism (the binding is enforced and tested,
+  not formally proved), key rotation, A4 validation, and the composition claim
+  across RDP; nothing in this note should be cited as a proof of differential
+  privacy.
 
 ## 7. Relation to published work
 
@@ -199,8 +234,9 @@ before submission.
 
 ## 8. Next steps
 
-1. T1 execution binding converts A3 from assumption to mechanism (signed worker
-   identity; the reconciliation consumes executed-step counts).
+1. T1 execution binding (signed worker identity) is now enforced as a mechanism
+   (A3); remaining T1 scope: key rotation and attested execution provenance
+   (A3.1), which converts authenticity into truth rather than assumption.
 2. TLA+ extension: add the frozen incident action to Budget.tla and instance TLC
    with larger constants; keep both explorers in CI.
 3. Property-based state-machine tests: run the successors of Section 6's model

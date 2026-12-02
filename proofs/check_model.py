@@ -14,8 +14,11 @@ Checks performed during exploration:
                            charge_uncertain may occur; freeze never lifts.
   P3 exposure composition: held is the sum of reservations in
                            {reserved, running, uncertain} and spent is the sum of
-                           charges in {committed, charged_uncertain}, by
-                           construction of the derived representation.
+                           charges in {committed, charged_uncertain}.
+  P4 ledger consistency:  independent counters, advanced only by per-transition
+                           deltas at the transition boundary, agree with the
+                           state-derived representation in every reachable
+                           state (guards against representation drift).
 
 Crash handling: between atomic transitions a crash is a durable no-op; a session
 killed mid-transition aborts the transaction server-side (verified live by
@@ -66,6 +69,12 @@ def check():
     todo: deque = deque([init])
     edges = 0
     frozen_states = 0
+    # Independent ledger counters, updated ONLY by per-transition deltas taken
+    # at the transition boundary (never by re-deriving from job states). They
+    # must agree with the state-derived representation in every reachable
+    # state; divergence would mean the derived bookkeeping has drifted from
+    # the event history.
+    indep: dict[tuple, tuple] = {init: (0, 0, 0, 0)}
     while todo:
         states, frozen = todo.popleft()
         # P1 exposure safety
@@ -75,6 +84,14 @@ def check():
         assert held_of(states, 0) == sum(
             c[0] for c, s in zip(COSTS, states) if s in ACTIVE
         )
+        # P4 independent counters agree with the derived representation
+        ihe, ida, ise, isd = indep[(states, frozen)]
+        assert (ihe, ida) == (held_of(states, 0), held_of(states, 1)), (
+            "independent held counters diverged from the derived representation"
+        )
+        assert (ise, isd) == (spent_of(states, 0), spent_of(states, 1)), (
+            "independent spent counters diverged from the derived representation"
+        )
         if frozen:
             frozen_states += 1
         for nxt, nf in successors(states, frozen):
@@ -82,9 +99,35 @@ def check():
             if frozen:
                 assert nf is True, "a frozen domain unfroze"
             edges += 1
-            if (nxt, nf) not in seen:
-                seen.add((nxt, nf))
-                todo.append((nxt, nf))
+            # advance the independent counters by the transition delta only
+            ihe, ida, ise, isd = indep[(states, frozen)]
+            nhe, nda, nse, nsd = ihe, ida, ise, isd
+            for j, (old_st, new_st) in enumerate(zip(states, nxt)):
+                c = COSTS[j]
+                if old_st == "new" and new_st == "reserved":
+                    nhe += c[0]
+                    nda += c[1]
+                elif old_st == "reserved" and new_st == "cancelled":
+                    nhe -= c[0]
+                    nda -= c[1]
+                elif old_st == "running" and new_st == "committed":
+                    nhe -= c[0]
+                    nda -= c[1]
+                    nse += c[0]
+                    nsd += c[1]
+                elif old_st == "running" and new_st == "uncertain":
+                    # uncertain remains an ACTIVE (held) state: no counter change
+                    pass
+                elif old_st == "uncertain" and new_st == "charged_uncertain":
+                    nhe -= c[0]
+                    nda -= c[1]
+                    nse += c[0]
+                    nsd += c[1]
+            key = (nxt, nf)
+            if key not in seen:
+                indep[key] = (nhe, nda, nse, nsd)
+                seen.add(key)
+                todo.append(key)
     return len(seen), edges, frozen_states
 
 
