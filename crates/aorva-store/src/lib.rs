@@ -185,6 +185,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         10,
         include_str!("../../../storage/migrations/010_race_safe_roles.sql"),
     ),
+    (
+        11,
+        include_str!("../../../storage/migrations/011_test_account_remediation.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {

@@ -140,10 +140,30 @@ fn admin_url() -> Option<String> {
     }
 }
 
-/// Grant CONNECT for the (migration-provisioned) login session roles on the
-/// test database. Roles themselves are provisioned race-safe by migration
-/// 010; no CREATE ROLE happens here.
-async fn grant_session_connect(admin_base: &str, db: &str) {
+/// Provision TEMPORARY restricted test identities exclusively through the
+/// test harness: fresh random credentials per call, membership of the
+/// NOLOGIN group roles from the authoritative schema, CONNECT on the test
+/// database only. Returns the app and verify session URLs and the cleanup
+/// closure inputs. The authoritative schema never provisions logins.
+async fn provision_test_identities(admin_base: &str, db: &str, nonce: &str) -> (String, String) {
+    let pw_app = format!(
+        "{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64
+            ^ 0x5eed
+    );
+    let pw_verify = format!(
+        "{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64
+            ^ 0xbeef
+    );
+    let app_role = format!("aorva_it_app_{nonce}");
+    let verify_role = format!("aorva_it_verify_{nonce}");
     let mut conn = sqlx::PgConnection::connect_with(
         &format!("{}/postgres", admin_base)
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -152,26 +172,45 @@ async fn grant_session_connect(admin_base: &str, db: &str) {
     .await
     .unwrap();
     sqlx::raw_sql(&format!(
-        "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session"
+        "CREATE ROLE {app_role} LOGIN PASSWORD '{pw_app}'; \
+         CREATE ROLE {verify_role} LOGIN PASSWORD '{pw_verify}'; \
+         GRANT aorva_app TO {app_role}; \
+         GRANT aorva_verify TO {verify_role}; \
+         GRANT CONNECT ON DATABASE {db} TO {app_role}, {verify_role}"
     ))
     .execute(&mut conn)
     .await
     .unwrap();
+    let hostport = admin_base
+        .split("//")
+        .nth(1)
+        .unwrap_or(admin_base)
+        .split('/')
+        .next()
+        .unwrap_or("127.0.0.1");
+    (
+        format!("postgres://{app_role}:{pw_app}@{hostport}/{db}"),
+        format!("postgres://{verify_role}:{pw_verify}@{hostport}/{db}"),
+    )
 }
 
-/// Restricted-session URLs derived from the admin base URL (no hard-coded
-/// hosts or ports; CI and local runs both work).
-fn session_url(role: &str, base: &str, db: &str) -> String {
-    let after = base.split("//").nth(1).unwrap_or(base);
-    let authority = after.split('/').next().unwrap_or("");
-    let hostport = authority.rsplit_once('@').map(|x| x.1).unwrap_or(authority);
-    format!("postgres://{role}:aorva_pw@{hostport}/{db}")
-}
-fn app_session_url(base: &str, db: &str) -> String {
-    session_url("aorva_app_session", base, db)
-}
-fn verify_session_url(base: &str, db: &str) -> String {
-    session_url("aorva_verify_session", base, db)
+/// Best-effort drop of the harness-provisioned identities.
+async fn drop_test_identities(admin_base: &str, nonce: &str) {
+    let app_role = format!("aorva_it_app_{nonce}");
+    let verify_role = format!("aorva_it_verify_{nonce}");
+    if let Ok(mut conn) = sqlx::PgConnection::connect_with(
+        &format!("{}/postgres", admin_base)
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("pg url"),
+    )
+    .await
+    {
+        let _ = sqlx::raw_sql(&format!(
+            "DROP ROLE IF EXISTS {app_role}; DROP ROLE IF EXISTS {verify_role}"
+        ))
+        .execute(&mut conn)
+        .await;
+    }
 }
 
 /// Resolve the admin database URL; when AORVA_REQUIRE_DB is set (CI), a
@@ -992,7 +1031,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1002,7 +1041,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 10,
+        versions_after, 11,
         "re-running install_schema must be a no-op"
     );
 
@@ -1268,12 +1307,19 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
 
     // Restricted (app) credentials: the authoritative reconcile is REFUSED,
     // with or without the correct authorisation, before any state change.
-    // Real login session: SET ROLE cannot emulate the definer boundary.
-    grant_session_connect(admin.rsplit_once('/').unwrap().0, &_db).await;
-    let mut c =
-        sqlx::PgConnection::connect(&app_session_url(admin.rsplit_once('/').unwrap().0, &_db))
-            .await
-            .expect("app session");
+    // Real login session, provisioned by the harness with fresh credentials.
+    let nonce = format!(
+        "lp{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, verify_url) =
+        provision_test_identities(admin.rsplit_once('/').unwrap().0, &_db, &nonce).await;
+    let mut c = sqlx::PgConnection::connect(&app_url)
+        .await
+        .expect("app session");
     for auth in [auth_id, ""] {
         let r = sqlx::query(
             "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
@@ -1293,11 +1339,10 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     assert_eq!(s.state_of("ev").await.unwrap().as_deref(), Some("running"));
 
     // Restricted (verify-boundary) credentials with the signed authorisation:
-    // the authoritative path. Real login session.
-    let mut c =
-        sqlx::PgConnection::connect(&verify_session_url(admin.rsplit_once('/').unwrap().0, &_db))
-            .await
-            .expect("verify session");
+    // the authoritative path. Real harness-provisioned login session.
+    let mut c = sqlx::PgConnection::connect(&verify_url)
+        .await
+        .expect("verify session");
     let r = sqlx::query(
         "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
     )
@@ -1314,14 +1359,12 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
         r.is_ok(),
         "verify-role reconcile with the bound authorisation must succeed: {r:?}"
     );
-    sqlx::raw_sql("RESET ROLE").execute(&mut c).await.unwrap();
     drop(c);
 
     // The receipt boundary is equally restricted (real app session).
-    let mut c =
-        sqlx::PgConnection::connect(&app_session_url(admin.rsplit_once('/').unwrap().0, &_db))
-            .await
-            .expect("app session");
+    let mut c = sqlx::PgConnection::connect(&app_url)
+        .await
+        .expect("app session");
     let r = sqlx::query(
         "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, 'pass') AS recorded",
     )
@@ -1377,43 +1420,20 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
         .map_err(|e| e.to_string())
         .unwrap();
     s.install_schema().await.unwrap();
-    {
-        // Roles exist after migration 010; grant session CONNECT per test db
-        // against the ADMIN connection to postgres.
-        let mut aconn = sqlx::PgConnection::connect_with(
-            &format!("{}/postgres", base)
-                .parse::<sqlx::postgres::PgConnectOptions>()
-                .expect("pg url"),
-        )
-        .await
-        .unwrap();
-        sqlx::raw_sql(&format!(
-            "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session"
-        ))
-        .execute(&mut aconn)
-        .await
-        .unwrap();
-    }
     s.seed(1_000_000, 1_000_000, POLICY).await.unwrap();
     s.reserve("ev", CFG_A, 1_000, 1_000).await.unwrap();
 
-    // Real restricted sessions: login memberships of the NOLOGIN group roles.
-    {
-        let mut conn = sqlx::PgConnection::connect_with(
-            &format!("{}/postgres", base)
-                .parse::<sqlx::postgres::PgConnectOptions>()
-                .expect("pg url"),
-        )
-        .await
-        .unwrap();
-        sqlx::raw_sql(
-            "GRANT aorva_app TO aorva_app_session; GRANT aorva_verify TO aorva_verify_session",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    }
-    let mut c = sqlx::PgConnection::connect(&app_session_url(&base, &db))
+    // Real restricted sessions, provisioned BY THE HARNESS with fresh random
+    // credentials (the authoritative schema provisions no logins).
+    let nonce = format!(
+        "ab{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, verify_url) = provision_test_identities(&base, &db, &nonce).await;
+    let mut c = sqlx::PgConnection::connect(&app_url)
         .await
         .expect("app session");
     // 1. Direct table mutation is refused for the application session.
@@ -1457,7 +1477,7 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
     drop(c);
 
     // 3. The verification session cannot mutate tables either.
-    let mut v = sqlx::PgConnection::connect(&verify_session_url(&base, &db))
+    let mut v = sqlx::PgConnection::connect(&verify_url)
         .await
         .expect("verify session");
     let r = sqlx::query("DELETE FROM workload WHERE id = 'app-job'")
@@ -1469,6 +1489,7 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
     );
     drop(v);
 
+    drop_test_identities(&base, &nonce).await;
     cleanup(&base, &db).await;
 }
 
@@ -1684,7 +1705,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 10, "each migration must be recorded exactly once");
+    assert_eq!(rows, 11, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -1724,6 +1745,55 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .unwrap()
         .get("n");
     assert_eq!(pre, 3, "populated workloads survive a schema upgrade");
+
+    cleanup(&base, &db).await;
+}
+
+#[tokio::test]
+async fn no_login_roles_in_authoritative_schema() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let base = admin.rsplit_once('/').unwrap().0.to_string();
+    let db = fresh_name();
+    {
+        let mut conn = sqlx::PgConnection::connect_with(
+            &format!("{}/postgres", base)
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("pg url"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let s = Store::connect(&format!("{}/{}", base, db), 4)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    s.install_schema().await.unwrap();
+
+    // P0 regression: the authoritative migrations must not create login roles
+    // under the schema's own names, and any aorva login must be a harness
+    // identity (prefix aorva_it_). Parallel tests' harness identities are
+    // tolerated; schema-provisioned logins are not.
+    // Schema-provisioned logins must either be gone (011 drops them when
+    // dependencies allow) or DISABLED (NOLOGIN fallback where cross-database
+    // dependencies prevent the drop). Harness identities are aorva_it_*.
+    let (offenders,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM pg_roles \
+         WHERE (rolname IN ('aorva_app_session', 'aorva_verify_session') AND rolcanlogin) \
+            OR (rolname LIKE 'aorva%' AND rolcanlogin AND rolname !~ '^aorva_it_')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        offenders, 0,
+        "authoritative schema left usable login accounts: {offenders} roles"
+    );
 
     cleanup(&base, &db).await;
 }
