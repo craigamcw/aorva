@@ -101,6 +101,7 @@ async fn chain_reconcile(
 
 /// Mint a well-formed operator token for a test scenario (now-relative dates,
 /// unique auth id per job) and return it WITHOUT binding.
+#[allow(clippy::too_many_arguments)]
 async fn mint_token(
     operator: &SigningKey,
     job: &str,
@@ -108,6 +109,8 @@ async fn mint_token(
     policy: &str,
     worker_vk: &str,
     auth_id: &str,
+    cap_e: u64,
+    cap_d: u64,
 ) -> String {
     use aorva_store::signing::{self, StartTokenPayload};
     let now = SystemTime::now()
@@ -119,8 +122,8 @@ async fn mint_token(
         &StartTokenPayload {
             job: job.into(),
             config_digest: config.into(),
-            cap_e: 1,
-            cap_d: 1,
+            cap_e,
+            cap_d,
             policy: policy.into(),
             worker_key: worker_vk.to_string(),
             iat: now - 1,
@@ -305,7 +308,17 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     );
     assert_eq!(s.totals().await.unwrap(), (4, 4, 0, 0));
     // A cancelled job cannot bind an execution authorisation.
-    let tok_b = mint_token(&operator, "b", CFG_B, POLICY, WK22, "bind-b-cancelled").await;
+    let tok_b = mint_token(
+        &operator,
+        "b",
+        CFG_B,
+        POLICY,
+        WK22,
+        "bind-b-cancelled",
+        0,
+        0,
+    )
+    .await;
     assert!(s.start_execution("b", &tok_b).await.is_err());
 
     cleanup(&admin, &_db).await;
@@ -587,8 +600,8 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
             &aorva_store::signing::StartTokenPayload {
                 job: job.into(),
                 config_digest: CFG_A.into(),
-                cap_e: 12,
-                cap_d: 12,
+                cap_e: RES_E,
+                cap_d: RES_D,
                 policy: POLICY.into(),
                 worker_key: worker_vk.clone(),
                 iat: 0,
@@ -695,7 +708,17 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     // ev's execution is bound through the verified chain; the direct SQL
     // probe below presents NO authorisation, which takes the incident branch.
-    let tok_ev = mint_token(&operator, "ev", CFG_A, POLICY, WK22, "unsigned-ev").await;
+    let tok_ev = mint_token(
+        &operator,
+        "ev",
+        CFG_A,
+        POLICY,
+        WK22,
+        "unsigned-ev",
+        RES_E,
+        RES_D,
+    )
+    .await;
     s.start_execution("ev", &tok_ev).await.unwrap();
     // ev2 is reserved and reconciled BEFORE the incident below: a frozen
     // domain admits no new reservations, starts or bindings, but its effect
@@ -966,7 +989,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6],
+        vec![1, 2, 3, 4, 5, 6, 7],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -976,7 +999,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 6,
+        versions_after, 7,
         "re-running install_schema must be a no-op"
     );
 
@@ -1055,7 +1078,17 @@ async fn execution_requires_bound_authorisation() {
     // Binding is the execution path: it verifies the operator token and
     // consumes the authorisation exactly once.
     let worker_vk = WK22;
-    let tok = mint_token(&operator, "ev", CFG_A, POLICY, worker_vk, "exec-auth-1").await;
+    let tok = mint_token(
+        &operator,
+        "ev",
+        CFG_A,
+        POLICY,
+        worker_vk,
+        "exec-auth-1",
+        RES_E,
+        RES_D,
+    )
+    .await;
     assert_eq!(s.start_execution("ev", &tok).await.unwrap(), "running");
 
     // Execution replay: a SECOND bind (same token) is refused at the state and
@@ -1063,7 +1096,17 @@ async fn execution_requires_bound_authorisation() {
     // because the authorisation is already bound. Duplicate settlement remains
     // a separate invariant handled by the one-way reconcile.
     assert!(s.start_execution("ev", &tok).await.is_err());
-    let tok_other = mint_token(&operator, "ev", CFG_A, POLICY, worker_vk, "exec-auth-2").await;
+    let tok_other = mint_token(
+        &operator,
+        "ev",
+        CFG_A,
+        POLICY,
+        worker_vk,
+        "exec-auth-2",
+        RES_E,
+        RES_D,
+    )
+    .await;
     assert!(s.start_execution("ev", &tok_other).await.is_err());
 }
 
@@ -1223,7 +1266,7 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     // Restricted (app) credentials: the authoritative reconcile is REFUSED,
     // with or without the correct authorisation, before any state change.
     // Real login session: SET ROLE cannot emulate the definer boundary.
-    ensure_login_memberships(&admin.rsplit_once('/').unwrap().0, &_db).await;
+    ensure_login_memberships(admin.rsplit_once('/').unwrap().0, &_db).await;
     let mut c = sqlx::PgConnection::connect(&format!(
         "postgres://aorva_app_session:aorva_pw@{}:{}/{}",
         "127.0.0.1", 54329, _db
@@ -1398,7 +1441,7 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
         "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, 'pass') AS recorded",
     )
     .bind("app-job")
-    .bind(&"a".repeat(64))
+    .bind("a".repeat(64))
     .bind(1i64)
     .bind(1i64)
     .bind("opacus-rdp")
@@ -1425,4 +1468,44 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
     drop(v);
 
     cleanup(&base, &db).await;
+}
+
+#[tokio::test]
+async fn start_rejects_claims_that_do_not_cover_the_reservation() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+
+    // RED: a token naming a different config digest currently BINDS and the
+    // job enters running; the claim is only discovered at reconciliation.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: "e".repeat(64),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: "policy-b".into(),
+            worker_key: WK22.into(),
+            iat: now_secs - 1,
+            exp: now_secs + 600,
+            auth_id: "bad-claims-auth".into(),
+        },
+    );
+    assert!(
+        s.start_execution("ev", &token).await.is_err(),
+        "authorisation claims that do not match the reservation must be refused at start"
+    );
+    assert_eq!(
+        s.state_of("ev").await.unwrap().as_deref(),
+        Some("reserved"),
+        "a rejected authorisation must leave the job reserved, not running"
+    );
+    cleanup(&admin, &_db).await;
 }

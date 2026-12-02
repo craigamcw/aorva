@@ -158,6 +158,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../../../storage/migrations/006_authoritative_boundary.sql"),
     ),
+    (
+        7,
+        include_str!("../../../storage/migrations/007_start_claims.sql"),
+    ),
 ];
 
 impl Store {
@@ -353,14 +357,20 @@ impl Store {
             .unwrap_or(0);
         validate_window(&payload, now)?;
         let token_digest = signing::digest_hex(&payload_bytes);
-        let state: String = sqlx::query("SELECT bind_execution($1, $2, $3) AS state")
-            .bind(job)
-            .bind(&payload.auth_id)
-            .bind(&token_digest)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(map_db)?
-            .get("state");
+        let state: String = sqlx::query(
+            "SELECT bind_execution($1, $2, $3, $4, $5, $6::numeric, $7::numeric) AS state",
+        )
+        .bind(job)
+        .bind(&payload.auth_id)
+        .bind(&token_digest)
+        .bind(&payload.config_digest)
+        .bind(&payload.policy)
+        .bind(pg_i64(payload.cap_e)?)
+        .bind(pg_i64(payload.cap_d)?)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?
+        .get("state");
         parse_state(&state)
     }
 
