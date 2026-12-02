@@ -162,6 +162,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         7,
         include_str!("../../../storage/migrations/007_start_claims.sql"),
     ),
+    (
+        8,
+        include_str!("../../../storage/migrations/008_receipt_semantics.sql"),
+    ),
 ];
 
 impl Store {

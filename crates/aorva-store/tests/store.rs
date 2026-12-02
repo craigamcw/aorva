@@ -581,11 +581,13 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, 0, 0));
     // Release eligibility requires the independent verification receipt bound
     // to the reconciled evidence digest.
+    // The receipt must agree with the reconciled values (the test evidence
+    // records the demo-scale epsilon, not the reservation fixture).
     s.record_verification_receipt(
         "ev",
         &aorva_store::signing::digest_hex(&canonical),
-        RES_E,
-        RES_D,
+        8731829933,
+        10000000000000,
         "opacus-rdp",
         "verify_evidence.py",
         "pass",
@@ -989,7 +991,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7],
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -999,7 +1001,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 7,
+        versions_after, 8,
         "re-running install_schema must be a no-op"
     );
 
@@ -1508,4 +1510,111 @@ async fn start_rejects_claims_that_do_not_cover_the_reservation() {
         "a rejected authorisation must leave the job reserved, not running"
     );
     cleanup(&admin, &_db).await;
+}
+
+#[tokio::test]
+async fn receipt_bounds_uniqueness_and_revocation_enforced() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: WK22.into(),
+            iat: now_secs - 1,
+            exp: now_secs + 600,
+            auth_id: "receipts-auth".into(),
+        },
+    );
+    s.start_execution("ev", &token).await.unwrap();
+
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let evidence = aorva_store::signing::Evidence {
+        auth_id: "receipts-auth".into(),
+        job: "ev".into(),
+        run_id: "receipts-run".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "opacus-rdp".into(),
+        epsilon_estimate: RES_E.to_string(),
+        epsilon_fixed: RES_E,
+        delta_fixed: RES_D,
+    };
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence);
+    let sig = aorva_store::signing::sign_evidence(&worker, &evidence);
+    assert_eq!(
+        s.reconcile_with_evidence("ev", &token, &canonical, &sig)
+            .await
+            .unwrap(),
+        "committed"
+    );
+    let digest = aorva_store::signing::digest_hex(&canonical);
+    let elig = || async { s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap() };
+
+    // RED: a receipt with an epsilon bound ABOVE the reservation must not
+    // unlock release, and one disagreeing with the reconciled values must not
+    // either.
+    s.record_verification_receipt(
+        "ev",
+        &digest,
+        RES_E * 2,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !elig().await,
+        "a receipt above the reservation bound must not unlock release"
+    );
+
+    // The honest recomputation agrees with the reconciled value.
+    s.record_verification_receipt(
+        "ev",
+        &digest,
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
+    assert!(elig().await, "the honest receipt unlocks release");
+
+    // A later verification failure for the same evidence overrides the pass.
+    s.record_verification_receipt(
+        "ev",
+        &digest,
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "fail",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !elig().await,
+        "a conflicting failure verdict must block release"
+    );
 }
