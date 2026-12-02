@@ -65,6 +65,7 @@ async fn main() {
         4,
         &aorva_store::StoreConfig {
             operator_vk_hex: operator_vk.clone(),
+            verifier_vk_hex: None,
         },
     )
     .await

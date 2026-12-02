@@ -105,12 +105,17 @@ fn map_db(e: sqlx::Error) -> Error {
 pub struct StoreConfig {
     /// Hex-encoded Ed25519 verifying key of the operator.
     pub operator_vk_hex: String,
+    /// Hex-encoded Ed25519 verifying key of the independent verifier. Receipt
+    /// ingestion requires it; anchored here so receipts cannot choose their
+    /// own trust root.
+    pub verifier_vk_hex: Option<String>,
 }
 
 /// Pools connections against one database holding the single population.
 pub struct Store {
     pool: PgPool,
     operator_vk: Option<ed25519_dalek::VerifyingKey>,
+    verifier_vk: Option<String>,
 }
 
 /// Extract the receipt signature hex from the envelope; persisted so the
@@ -206,6 +211,7 @@ impl Store {
             .map(|pool| Self {
                 pool,
                 operator_vk: None,
+                verifier_vk: None,
             })
     }
 
@@ -219,6 +225,11 @@ impl Store {
         let vk = signing::vk_from_hex(&config.operator_vk_hex).map_err(|_| {
             sqlx::Error::Configuration("AORVA operator key: invalid ed25519 hex".into())
         })?;
+        if let Some(vk_hex) = &config.verifier_vk_hex {
+            signing::vk_from_hex(vk_hex).map_err(|_| {
+                sqlx::Error::Configuration("AORVA verifier key: invalid ed25519 hex".into())
+            })?;
+        }
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect(url)
@@ -226,6 +237,7 @@ impl Store {
         Ok(Self {
             pool,
             operator_vk: Some(vk),
+            verifier_vk: config.verifier_vk_hex.clone(),
         })
     }
 
@@ -588,13 +600,14 @@ impl Store {
     /// against the trusted verifier verification key configured for this
     /// store, and the receipt's job/digest must match. Persists the signature
     /// and verifier key for the transparency ledger milestone.
-    pub async fn record_signed_receipt(
-        &self,
-        envelope_json: &str,
-        verifier_vk_hex: &str,
-    ) -> Result<(), Error> {
-        valid_digest(verifier_vk_hex)?; // 64 hex chars
-        let r = signing::parse_signed_receipt(envelope_json, verifier_vk_hex)?;
+    pub async fn record_signed_receipt(&self, envelope_json: &str) -> Result<(), Error> {
+        // The trust root comes from the store's trusted configuration, never
+        // from the receipt being ingested.
+        let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
+            return Err(Error::NotConfigured);
+        };
+        valid_digest(&verifier_vk_hex)?; // 64 hex chars
+        let r = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
         if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
             return Err(Error::Invalid);
         }
@@ -618,7 +631,7 @@ impl Store {
             "UPDATE verification_receipt SET verifier_vk = $1, receipt_sig = $2, \
              token_digest = $3 WHERE job_id = $4 AND evidence_digest = $5 AND verifier = $6",
         )
-        .bind(verifier_vk_hex)
+        .bind(&verifier_vk_hex)
         .bind(hex_envelope_sig(envelope_json)?)
         .bind(&r.token_digest)
         .bind(&r.job)
@@ -728,6 +741,7 @@ impl Store {
         Self {
             pool,
             operator_vk: None,
+            verifier_vk: None,
         }
     }
 

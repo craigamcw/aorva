@@ -280,6 +280,7 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, Signin
         24,
         &aorva_store::StoreConfig {
             operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
+            verifier_vk_hex: None,
         },
     )
     .await
@@ -1715,6 +1716,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         4,
         &aorva_store::StoreConfig {
             operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
+            verifier_vk_hex: None,
         },
     )
     .await
@@ -1796,4 +1798,48 @@ async fn no_login_roles_in_authoritative_schema() {
     );
 
     cleanup(&base, &db).await;
+}
+
+#[tokio::test]
+async fn receipt_trust_root_anchored_in_config() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s_unconfigured) = fresh_db_unconfigured(&admin).await;
+    // RED: a receipt submitted WITH a caller-supplied verifier key on an
+    // unconfigured store currently succeeds; the trust root must instead come
+    // from trusted configuration like the operator key does.
+    // (the caller-supplied verifier key is gone: ingestion uses the config anchor)
+    let envelope = r#"{"receipt":{"accountant":"opacus-rdp","auth_id":"a","delta_fixed":1,"evidence_digest":"00","epsilon_fixed":1,"job":"j","token_digest":"00","verifier_id":"v","verified_at":1,"verdict":"pass","version":1},"receipt_canonical":{"b64":"x"},"receipt_sig_hex":"00"}"#;
+    let err = s_unconfigured
+        .record_signed_receipt(envelope)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, aorva_store::Error::NotConfigured),
+        "receipt ingestion without a configured verifier key must fail at the boundary, got {err:?}"
+    );
+    cleanup(&admin, &_db).await;
+}
+
+/// Connect WITHOUT an anchored trust root (receipt/verifier not configured).
+async fn fresh_db_unconfigured(admin: &str) -> (String, aorva_store::Store) {
+    let name = fresh_name();
+    let mut conn = sqlx::PgConnection::connect_with(
+        &admin
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("postgres url"),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
+    let store = Store::connect(&url, 4)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    (name, store)
 }

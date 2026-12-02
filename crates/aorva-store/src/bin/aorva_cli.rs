@@ -114,6 +114,7 @@ async fn run_bind(url: &str, job: &str, token: &str) -> Result<(), String> {
         4,
         &StoreConfig {
             operator_vk_hex: operator_vk.clone(),
+            verifier_vk_hex: None,
         },
     )
     .await
@@ -142,6 +143,7 @@ async fn run_reconcile(
         4,
         &StoreConfig {
             operator_vk_hex: operator_vk.clone(),
+            verifier_vk_hex: None,
         },
     )
     .await
@@ -236,11 +238,12 @@ async fn run_signed_receipt(url: &str, receipt_file: &str) -> Result<(), String>
             operator_vk_hex: std::env::var("AORVA_OPERATOR_VK_HEX").map_err(|_| {
                 "AORVA_OPERATOR_VK_HEX not set: operator trust root missing".to_string()
             })?,
+            verifier_vk_hex: Some(verifier_vk),
         },
     )
     .await
     .map_err(|e| e.to_string())?;
-    s.record_signed_receipt(&envelope, verifier_vk.trim())
+    s.record_signed_receipt(&envelope)
         .await
         .map_err(|e| e.to_string())?;
     println!("aorva-receipt recorded (authenticated)");
@@ -264,6 +267,7 @@ async fn run_release(
         4,
         &StoreConfig {
             operator_vk_hex: operator_vk,
+            verifier_vk_hex: None,
         },
     )
     .await
