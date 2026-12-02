@@ -137,6 +137,24 @@ fn admin_url() -> Option<String> {
     }
 }
 
+/// Resolve the admin database URL; when AORVA_REQUIRE_DB is set (CI), a
+/// missing URL is a hard failure because integration tests must not silently
+/// skip.
+fn required_admin() -> Option<String> {
+    match admin_url() {
+        None => {
+            if std::env::var("AORVA_REQUIRE_DB").as_deref() == Ok("1") {
+                panic!(
+                    "DATABASE_URL not set; CI requires live database tests (AORVA_REQUIRE_DB=1)"
+                );
+            }
+            eprintln!("DATABASE_URL not set; skipping live-store test");
+            None
+        }
+        Some(u) => Some(u),
+    }
+}
+
 fn fresh_name() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -197,8 +215,7 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, Signin
 
 #[tokio::test]
 async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
@@ -263,8 +280,7 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
 
 #[tokio::test]
 async fn over_cap_reconcile_freezes_domain_fail_closed() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
@@ -310,8 +326,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
 
 #[tokio::test]
 async fn release_gate_negative_matrix() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
@@ -361,8 +376,7 @@ async fn release_gate_negative_matrix() {
 
 #[tokio::test]
 async fn concurrent_reservations_never_overspend() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
@@ -396,8 +410,7 @@ async fn concurrent_reservations_never_overspend() {
 
 #[tokio::test]
 async fn transaction_abort_and_persistence_after_session_kill() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
@@ -453,8 +466,7 @@ async fn transaction_abort_and_persistence_after_session_kill() {
 /// holds real checkpoints.
 #[tokio::test]
 async fn signed_evidence_chain_binds_run_to_reservation() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, _operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -642,8 +654,7 @@ fn hex32(hex_str: &str) -> [u8; 32] {
 
 #[tokio::test]
 async fn unsigned_reconcile_denied_and_release_requires_evidence() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -737,8 +748,7 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
 
 #[tokio::test]
 async fn token_claims_and_noncanonical_bytes_rejected() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -838,8 +848,7 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
 
 #[tokio::test]
 async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
 
@@ -944,8 +953,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
 
 #[tokio::test]
 async fn future_dated_tokens_rejected() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -1002,8 +1010,7 @@ async fn future_dated_tokens_rejected() {
 
 #[tokio::test]
 async fn execution_requires_bound_authorisation() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -1029,8 +1036,7 @@ async fn execution_requires_bound_authorisation() {
 
 #[tokio::test]
 async fn release_requires_independent_verification_receipt() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
@@ -1127,8 +1133,7 @@ async fn release_requires_independent_verification_receipt() {
 
 #[tokio::test]
 async fn least_privilege_reconcile_restricted_to_verify_boundary() {
-    let Some(admin) = admin_url() else {
-        eprintln!("DATABASE_URL not set; skipping live-store test");
+    let Some(admin) = required_admin() else {
         return;
     };
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;

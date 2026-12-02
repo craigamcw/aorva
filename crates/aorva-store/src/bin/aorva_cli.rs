@@ -168,6 +168,12 @@ async fn run_drop(main: &str, target_url: &str) -> Result<(), String> {
         .map(|x| x.1.to_string())
         .unwrap_or_else(|| target_url.to_string());
     validate_db_name(&name)?;
+    // Cleanup may only drop databases Aorva explicitly created.
+    if !name.starts_with("aorva_") && !name.starts_with("aorva-e2e") {
+        return Err(format!(
+            "refusing to drop {name:?}: only aorva_-prefixed databases are managed"
+        ));
+    }
     let mut conn = sqlx::PgConnection::connect_with(
         &main
             .parse::<sqlx::postgres::PgConnectOptions>()

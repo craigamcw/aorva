@@ -119,9 +119,15 @@ def main() -> int:
         print("VERDICT: FAIL")
         return 1
 
-    # 3. evidence parsed from the authenticated bytes only.
+    # 3. evidence parsed from the authenticated bytes only; the worker's
+    # Ed25519 signature MUST verify over exactly these bytes under the
+    # token-pinned key (the store checks the same thing independently).
     canonical = b64d(bundle["canonical_b64"]["b64"])
     ev = json.loads(canonical)
+    ok = check(
+        ed25519_verify(worker_key, canonical, bundle["worker_sig_hex"]),
+        "3 worker signature over the authenticated canonical bytes",
+    ) and ok
     if "evidence" in bundle:
         ok = check(ev == bundle["evidence"], "3 bundle evidence object equals the authenticated record") and ok
     digest = hashlib.sha256(canonical).hexdigest()

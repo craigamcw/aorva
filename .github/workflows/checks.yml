@@ -18,6 +18,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      AORVA_REQUIRE_DB: "1"
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +26,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Required integration tests must actually run: the store suite and
+      # every workspace suite report as ok, none skipped by a missing URL.
+      - run: |
+          output=$(DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1)
+          echo "$output" | grep -F "test result: ok. 13 passed"
+          if echo "$output" | grep -q "skipping live-store test"; then
+            echo "database integration tests silently skipped"; exit 1
+          fi
 
   binding-e2e:
     runs-on: ubuntu-latest
@@ -44,9 +53,16 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
-      - run: pip install --quiet cryptography opacus
-      - run: pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install pinned Python dependencies
+        run: |
+          python -m pip install --quiet --upgrade pip
+          pip install --quiet -r examples/private-training/requirements.txt
       - run: python examples/private-training/run_binding_pipeline.py
+      # Adversarial verifier tests: trust root, tampering, identity binding,
+      # audit mode and cross-language canonicalisation vectors.
+      - run: python examples/private-training/test_verifier.py
+      # Canonicalisation vectors must also hold for the Rust canonicaliser.
+      - run: cargo test -p aorva-store --test canonical_vectors
   model:
     runs-on: ubuntu-latest
     steps:

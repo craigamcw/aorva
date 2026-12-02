@@ -71,6 +71,37 @@ def make_bundle(operator: Ed25519PrivateKey, worker: Ed25519PrivateKey):
     }
 
 
+
+def serde_canonical(obj) -> str:
+    r"""Byte-compatible with the Rust (serde_json) escape rules for aorva's
+    canonical material: every control char < 0x20 as \uXXXX; unicode raw."""
+    if isinstance(obj, str):
+        out = []
+        for ch in obj:
+            o = ord(ch)
+            if ch == '"':
+                out.append('\\"')
+            elif ch == '\\':
+                out.append('\\\\')
+            elif o < 0x20:
+                out.append('\\u%04x' % o)
+            else:
+                out.append(ch)
+        return '"' + ''.join(out) + '"'
+    if isinstance(obj, bool):
+        return 'true' if obj else 'false'
+    if obj is None:
+        return 'null'
+    if isinstance(obj, int):
+        return str(obj)
+    if isinstance(obj, dict):
+        return '{' + ','.join(
+            '"' + serde_canonical(k)[1:-1] + '":' + serde_canonical(obj[k])
+            for k in sorted(obj)
+        ) + '}'
+    raise TypeError(repr(type(obj)))
+
+
 def run_verifier(bundle, *extra_args):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(bundle, f)
@@ -142,6 +173,49 @@ def main() -> int:
     a4 = r.returncode != 0 and "FAIL  6" in r.stdout
     print(("PASS" if a4 else "FAIL"), "A4 audit rejects post-hoc (after-the-run) authorisation")
     ok &= a4
+
+    # A5: tampered canonical bytes flip the worker signature to FAIL.
+    tam = make_bundle(honest_op, worker)
+    import base64 as _b
+    canonical = _b.urlsafe_b64decode(tam["canonical_b64"]["b64"] + "===")
+    tampered = canonical.replace(b"opacus", b"opacusX", 1)
+    tam["canonical_b64"]["b64"] = _b.urlsafe_b64encode(tampered).decode().rstrip("=")
+    tam["evidence_digest_hex"] = __import__("hashlib").sha256(tampered).hexdigest()
+    r = run_verifier(tam, "--operator-key", honest_op.public_key().public_bytes_raw().hex())
+    a5 = r.returncode != 0 and "FAIL  3" in r.stdout
+    print(("PASS" if a5 else "FAIL"), "A5 tampered canonical evidence rejected (signature + record equality)")
+    ok &= a5
+
+    # A6: an adjusted evidence digest fails the digest recomputation.
+    tam = make_bundle(honest_op, worker)
+    tam["evidence_digest_hex"] = "e" * 64
+    r = run_verifier(tam, "--operator-key", honest_op.public_key().public_bytes_raw().hex())
+    a6 = r.returncode != 0 and "FAIL  3" in r.stdout
+    print(("PASS" if a6 else "FAIL"), "A6 tampered evidence digest rejected")
+    ok &= a6
+
+    # A7: a spoofed bundle worker key (different from the token-pinned key)
+    # fails the identity binding.
+    other = Ed25519PrivateKey.generate()
+    tam = make_bundle(honest_op, worker)
+    tam["worker_vk_hex"] = other.public_key().public_bytes_raw().hex()
+    r = run_verifier(tam, "--operator-key", honest_op.public_key().public_bytes_raw().hex())
+    a7 = r.returncode != 0 and "FAIL  2" in r.stdout
+    print(("PASS" if a7 else "FAIL"), "A7 foreign bundle worker key rejected by token binding")
+    ok &= a7
+
+    # A8: cross-language canonicalisation vectors - the Python canonicaliser
+    # must byte-match the committed (Rust-produced) vectors.
+    vec_path = os.path.join(HERE, "canonical_vectors.json")
+    vectors = json.load(open(vec_path))
+    for case in vectors["cases"]:
+        py = serde_canonical(case["evidence"])
+        a8 = py == case["expected_canonical"]
+        print(
+            ("PASS" if a8 else "FAIL"),
+            f"A8 canonicalisation agrees with Rust ({case['name']})",
+        )
+        ok &= a8
 
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

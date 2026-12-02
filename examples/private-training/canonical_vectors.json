@@ -1,0 +1,48 @@
+{
+  "note": "Cross-language canonicalisation vectors: expected canonical bytes follow the Rust (serde_json) escape rules, in which EVERY control character below 0x20 is rendered as \\uXXXX. The Python reference canonicaliser in test_verifier.py (serde_canonical) replicates this rule set. DEL (0x7f) is left raw by both engines and is excluded from the vectors.",
+  "python_reference": "test_verifier.py:serde_canonical",
+  "cases": [
+    {
+      "name": "unicode-and-emoji",
+      "evidence": {
+        "accountant": "opacus-rdp",
+        "artifact": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "auth_id": "授权-αβγ-🔒",
+        "config_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "delta_fixed": 1,
+        "epsilon_estimate": "1.5",
+        "epsilon_fixed": 2,
+        "finished_at": "2026-12-02T00:01:00Z",
+        "job": "jób-日本",
+        "noise_multiplier": "0.8",
+        "run_id": "run-é-lol",
+        "sample_rate": "0.05",
+        "seed": 42,
+        "started_at": "2026-12-02T00:00:00Z",
+        "steps": 1
+      },
+      "expected_canonical": "{\"accountant\":\"opacus-rdp\",\"artifact\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"auth_id\":\"授权-αβγ-🔒\",\"config_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"delta_fixed\":1,\"epsilon_estimate\":\"1.5\",\"epsilon_fixed\":2,\"finished_at\":\"2026-12-02T00:01:00Z\",\"job\":\"jób-日本\",\"noise_multiplier\":\"0.8\",\"run_id\":\"run-é-lol\",\"sample_rate\":\"0.05\",\"seed\":42,\"started_at\":\"2026-12-02T00:00:00Z\",\"steps\":1}"
+    },
+    {
+      "name": "escapes-and-control-chars",
+      "evidence": {
+        "accountant": "opacus-rdp",
+        "artifact": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "auth_id": "auth-\"quote\"-\\-\u0001",
+        "config_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "delta_fixed": 3,
+        "epsilon_estimate": "1.5",
+        "epsilon_fixed": 4,
+        "finished_at": "2026-12-02T00:01:00Z",
+        "job": "job-\u0001-\n",
+        "noise_multiplier": "0.8",
+        "run_id": "run-\t-x",
+        "sample_rate": "0.05",
+        "seed": 0,
+        "started_at": "2026-12-02T00:00:00Z",
+        "steps": 2
+      },
+      "expected_canonical": "{\"accountant\":\"opacus-rdp\",\"artifact\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"auth_id\":\"auth-\\\"quote\\\"-\\\\-\\u0001\",\"config_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"delta_fixed\":3,\"epsilon_estimate\":\"1.5\",\"epsilon_fixed\":4,\"finished_at\":\"2026-12-02T00:01:00Z\",\"job\":\"job-\\u0001-\\u000a\",\"noise_multiplier\":\"0.8\",\"run_id\":\"run-\\u0009-x\",\"sample_rate\":\"0.05\",\"seed\":0,\"started_at\":\"2026-12-02T00:00:00Z\",\"steps\":2}"
+    }
+  ]
+}
