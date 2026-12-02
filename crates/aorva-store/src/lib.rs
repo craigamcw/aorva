@@ -227,42 +227,56 @@ impl Store {
     /// install predating the migration runner is stamped at the baseline
     /// version. Each migration runs inside its own transaction.
     pub async fn install_schema(&self) -> sqlx::Result<()> {
-        raw_sql(
-            "CREATE TABLE IF NOT EXISTS schema_migrations \
-             (version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
-        )
-        .execute(&self.pool)
-        .await?;
-        let legacy: bool =
-            sqlx::query("SELECT to_regclass('public.privacy_domain') IS NOT NULL AS ok")
-                .fetch_one(&self.pool)
-                .await?
-                .get("ok");
-        let current: Option<i64> = sqlx::query("SELECT MAX(version) AS v FROM schema_migrations")
-            .fetch_one(&self.pool)
-            .await?
-            .get("v");
-        if legacy && current.is_none() {
-            raw_sql("INSERT INTO schema_migrations(version) VALUES (1)")
-                .execute(&self.pool)
-                .await?;
-        }
-        let current: i64 =
-            sqlx::query("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
-                .fetch_one(&self.pool)
-                .await?
-                .get("v");
-        for (version, sql) in MIGRATIONS {
-            if *version <= current {
-                continue;
-            }
+        // Concurrent startup: every step runs inside a transaction holding
+        // the migration advisory lock; the version table is re-read AFTER the
+        // lock so competing runners serialise and each migration lands
+        // exactly once.
+        loop {
             let mut tx = self.pool.begin().await?;
-            raw_sql(sql).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO schema_migrations(version) VALUES ($1)")
-                .bind(*version)
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('aorva_schema_migrations'))")
                 .execute(&mut *tx)
                 .await?;
-            tx.commit().await?;
+            raw_sql(
+                "CREATE TABLE IF NOT EXISTS schema_migrations \
+                 (version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+            )
+            .execute(&mut *tx)
+            .await?;
+            let legacy: bool =
+                sqlx::query("SELECT to_regclass('public.privacy_domain') IS NOT NULL AS ok")
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .get("ok");
+            let current: Option<i64> =
+                sqlx::query("SELECT MAX(version) AS v FROM schema_migrations")
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .get("v");
+            if legacy && current.is_none() {
+                sqlx::query("INSERT INTO schema_migrations(version) VALUES (1)")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let current: i64 =
+                sqlx::query("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .get("v");
+            let next = MIGRATIONS.iter().find(|(v, _)| *v > current).copied();
+            match next {
+                Some((version, sql)) => {
+                    raw_sql(sql).execute(&mut *tx).await?;
+                    sqlx::query("INSERT INTO schema_migrations(version) VALUES ($1)")
+                        .bind(version)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                }
+                None => {
+                    tx.commit().await?;
+                    break;
+                }
+            }
         }
         Ok(())
     }

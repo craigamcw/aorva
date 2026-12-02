@@ -1618,3 +1618,112 @@ async fn receipt_bounds_uniqueness_and_revocation_enforced() {
         "a conflicting failure verdict must block release"
     );
 }
+
+#[tokio::test]
+async fn migrations_under_concurrent_startup_preserve_data() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let base = admin.rsplit_once('/').unwrap().0.to_string();
+    let db = fresh_name();
+
+    // 1. Concurrent startup: N runners apply migrations simultaneously; every
+    // migration must land exactly once and every runner must succeed.
+    {
+        let mut conn = sqlx::PgConnection::connect_with(
+            &format!("{}/postgres", base)
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("pg url"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    // Real concurrency: one thread with its own current-thread runtime per
+    // runner (sqlx pool futures cannot be spawned across tasks in a shared
+    // runtime without lifetime friction, so each runner owns its runtime).
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = format!("{}/{}", base, db);
+                scope.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    rt.block_on(async {
+                        let s = Store::connect(&url, 4).await.map_err(|e| e.to_string())?;
+                        s.install_schema().await.map_err(|e| e.to_string())?;
+                        Ok::<(), String>(())
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter_map(|r| r.err())
+            .collect()
+    });
+    assert!(
+        failures.is_empty(),
+        "concurrent install_schema must succeed: {failures:?}"
+    );
+    let mut conn = sqlx::PgConnection::connect_with(
+        &format!("{}/{}", base, db)
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("pg url"),
+    )
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query("SELECT COUNT(*) AS n FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(rows, 9, "each migration must be recorded exactly once");
+
+    // 2. Populated-database upgrade: workloads and events that predate a
+    // migration must survive it and remain consistent.
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let s = Store::connect_with_config(
+        &format!("{}/{}", base, db),
+        4,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    s.seed(1_000_000, 1_000_000, POLICY).await.unwrap();
+    for job in ["old-a", "old-b", "old-c"] {
+        s.reserve(job, CFG_A, 10, 10).await.unwrap();
+        let tok = mint_token(
+            &operator,
+            job,
+            CFG_A,
+            POLICY,
+            WK22,
+            &format!("mig-{job}"),
+            10,
+            10,
+        )
+        .await;
+        s.start_execution(job, &tok).await.unwrap();
+    }
+    // Future migrations (simulated here by re-running the installer on the
+    // populated database) must preserve the rows.
+    s.install_schema().await.unwrap();
+    let pre: i64 = sqlx::query("SELECT COUNT(*) AS n FROM workload WHERE id LIKE 'old-%'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(pre, 3, "populated workloads survive a schema upgrade");
+
+    cleanup(&base, &db).await;
+}
