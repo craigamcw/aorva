@@ -198,7 +198,8 @@ def main() -> int:
     json.dump(bundle, open(bundle_path, "w"), indent=2)
 
     # 8. reconcile through the verified chain (Rust store)
-    out = run_cli("reconcile", db_url, "prod-run", token, operator_vk, canonical_path, ev_sig)
+    os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk  # trusted config of the CLI process
+    out = run_cli("reconcile", db_url, "prod-run", token, canonical_path, ev_sig)
     if "state=committed" not in out:
         raise RuntimeError(f"reconcile did not commit: {out}")
 

@@ -17,7 +17,7 @@
 //! clusters only).
 
 use aorva_store::signing::{verify_start_token, vk_from_hex};
-use aorva_store::Store;
+use aorva_store::{Store, StoreConfig};
 use sqlx::Connection as _;
 
 fn db_url_of(main: &str, name: &str) -> String {
@@ -34,10 +34,13 @@ async fn main() {
         [cmd, url, job, cfg, e, d] if cmd == "reserve" => run_reserve(url, job, cfg, e, d).await,
         [cmd, url, job] if cmd == "start" => run_start(url, job).await,
         [cmd, main, target] if cmd == "drop" => run_drop(main, target).await,
-        [cmd, url, job, token, operator_vk, evidence_file, sig_hex] if cmd == "reconcile" => {
-            run_reconcile(url, job, token, operator_vk, evidence_file, sig_hex).await
+        [cmd, url, job, token, evidence_file, sig_hex] if cmd == "reconcile" => {
+            run_reconcile(url, job, token, evidence_file, sig_hex).await
         }
-        _ => Err("usage: aorva_cli bootstrap|reserve|start|reconcile|drop ...".to_string()),
+        _ => Err(
+            "usage: aorva_cli bootstrap|reserve|start|reconcile|drop ... (reconcile reads the operator key from AORVA_OPERATOR_VK_HEX)"
+                .to_string(),
+        ),
     };
     match result {
         Ok(()) => {}
@@ -108,18 +111,32 @@ async fn run_reconcile(
     url: &str,
     job: &str,
     token: &str,
-    operator_vk: &str,
     evidence_file: &str,
     sig_hex: &str,
 ) -> Result<(), String> {
-    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
+    // The trust root comes from trusted configuration (environment of THIS
+    // process), never from the reconciliation request.
+    let operator_vk = std::env::var("AORVA_OPERATOR_VK_HEX")
+        .map_err(|_| "AORVA_OPERATOR_VK_HEX not set: operator trust root missing".to_string())?;
+    let s = Store::connect_with_config(
+        url,
+        4,
+        &StoreConfig {
+            operator_vk_hex: operator_vk.clone(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     // chain pre-check to surface a human-readable failure before reconcile
-    let _ = verify_start_token(token, &vk_from_hex(operator_vk).map_err(|e| e.to_string())?)
-        .map_err(|_| "start token failed operator verification".to_string())?;
+    let _ = verify_start_token(
+        token,
+        &vk_from_hex(&operator_vk).map_err(|e| e.to_string())?,
+    )
+    .map_err(|_| "start token failed operator verification".to_string())?;
     let evidence_bytes =
         std::fs::read(evidence_file).map_err(|_| format!("cannot read {evidence_file}"))?;
     let state = s
-        .reconcile_with_evidence(job, token, &evidence_bytes, &hex_dec(sig_hex)?, operator_vk)
+        .reconcile_with_evidence(job, token, &evidence_bytes, &hex_dec(sig_hex)?)
         .await
         .map_err(|e| e.to_string())?;
     println!("aorva-reconcile state={state}");

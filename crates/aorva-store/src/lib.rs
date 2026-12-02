@@ -36,6 +36,8 @@ pub enum Error {
     Exhausted,
     Missing,
     Transition,
+    /// The operator verification key is not configured in trusted config.
+    NotConfigured,
     Db(String),
 }
 
@@ -47,6 +49,7 @@ impl std::fmt::Display for Error {
             Error::Exhausted => write!(f, "reservation denied (cap or frozen domain)"),
             Error::Missing => write!(f, "unknown job"),
             Error::Transition => write!(f, "transition denied"),
+            Error::NotConfigured => write!(f, "operator verification key not configured"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -91,20 +94,54 @@ fn map_db(e: sqlx::Error) -> Error {
     Error::Db(e.to_string())
 }
 
+/// Trusted configuration of the store process. The operator verification key
+/// lives here, NOT in reconciliation arguments: callers cannot choose the
+/// trust root, they can only operate a store whose trust root the operator
+/// provisioned.
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    /// Hex-encoded Ed25519 verifying key of the operator.
+    pub operator_vk_hex: String,
+}
+
 /// Pools connections against one database holding the single population.
 pub struct Store {
     pool: PgPool,
+    operator_vk: Option<ed25519_dalek::VerifyingKey>,
 }
 
 impl Store {
     /// Connect with a bounded pool. Call [`Store::install_schema`] and
     /// [`Store::seed`] on a fresh database before use.
     pub async fn connect(url: &str, max_connections: u32) -> sqlx::Result<Self> {
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .connect(url)
+            .await
+            .map(|pool| Self {
+                pool,
+                operator_vk: None,
+            })
+    }
+
+    /// Connect with the operator trust root anchored in configuration. The key
+    /// is parsed here, at the trust boundary, so an invalid key fails loudly.
+    pub async fn connect_with_config(
+        url: &str,
+        max_connections: u32,
+        config: &StoreConfig,
+    ) -> sqlx::Result<Self> {
+        let vk = signing::vk_from_hex(&config.operator_vk_hex).map_err(|_| {
+            sqlx::Error::Configuration("AORVA operator key: invalid ed25519 hex".into())
+        })?;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            operator_vk: Some(vk),
+        })
     }
 
     /// Execute storage/schema.sql if the domain table does not exist yet.
@@ -224,9 +261,10 @@ impl Store {
         token: &str,
         evidence_bytes: &[u8],
         evidence_sig: &[u8],
-        operator_vk_hex: &str,
     ) -> Result<String, Error> {
-        let operator_vk = signing::vk_from_hex(operator_vk_hex)?;
+        let Some(operator_vk) = self.operator_vk else {
+            return Err(Error::NotConfigured);
+        };
         let payload = signing::verify_start_token(token, &operator_vk)?;
         if payload.job != job {
             return Err(Error::Invalid);
@@ -313,9 +351,14 @@ impl Store {
         self.pool.clone()
     }
 
-    /// Wrap an existing pool handle (cheap Arc clone) in a store.
+    /// Wrap an existing pool handle (cheap Arc clone) in a store. The trust
+    /// root stays unconfigured: reconcile returns NotConfigured until a store
+    /// is built through connect_with_config.
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            operator_vk: None,
+        }
     }
 
     pub async fn state_of(&self, job: &str) -> Result<Option<String>, Error> {

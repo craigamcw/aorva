@@ -37,6 +37,7 @@ const RES_D: u64 = 12_000_000_000_000;
 #[allow(clippy::too_many_arguments)]
 async fn chain_reconcile(
     s: &Store,
+    operator: &SigningKey,
     job: &str,
     config: &str,
     policy: &str,
@@ -47,7 +48,6 @@ async fn chain_reconcile(
     use aorva_store::signing::{self, Evidence, StartTokenPayload};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let operator = SigningKey::from_bytes(&[0x11; 32]);
     let worker = SigningKey::from_bytes(&[0x22; 32]);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,7 +84,7 @@ async fn chain_reconcile(
     let canonical = signing::evidence_canonical_bytes(&evidence);
     let sig = signing::sign_evidence(&worker, &evidence);
     let operator_vk = signing::vk_hex(&operator.verifying_key());
-    s.reconcile_with_evidence(job, &token, &canonical, &sig, &operator_vk)
+    s.reconcile_with_evidence(job, &token, &canonical, &sig)
         .await
 }
 
@@ -122,7 +122,7 @@ async fn cleanup(admin: &str, name: &str) {
 /// Creates an isolated database with the reference schema and a seeded
 /// (cap_e, cap_d) domain. Panics on infrastructure failures; a missing
 /// DATABASE_URL is handled by the caller as a skip.
-async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store) {
+async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, SigningKey) {
     let name = fresh_name();
     let mut conn = sqlx::PgConnection::connect_with(
         &admin
@@ -136,10 +136,21 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store) {
         .await
         .unwrap();
     let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
-    let store = Store::connect(&url, 24).await.unwrap();
+    // Deterministic demo trust root: every test database is anchored to the
+    // same operator key, which the tests receive here.
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let store = Store::connect_with_config(
+        &url,
+        24,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
+        },
+    )
+    .await
+    .unwrap();
     store.install_schema().await.unwrap();
     store.seed(cap_e, cap_d, POLICY).await.unwrap();
-    (name, store)
+    (name, store, operator)
 }
 
 #[tokio::test]
@@ -148,7 +159,7 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
 
     assert_eq!(s.reserve("a", CFG_A, 4, 4).await.unwrap(), "reserved");
     assert_eq!(s.reserve("a", CFG_A, 4, 4).await.unwrap(), "reserved"); // idempotent
@@ -179,7 +190,7 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     ));
     // ...and the signed chain commits the run.
     assert_eq!(
-        chain_reconcile(&s, "a", CFG_A, POLICY, 4, 4, ART_OK)
+        chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
             .await
             .unwrap(),
         "committed"
@@ -217,7 +228,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
 
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     s.reserve("b", CFG_B, 2, 2).await.unwrap();
@@ -226,7 +237,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
     // Reported bound above the job's reserved cap: the incident converts the
     // job to uncertain, freezes the domain and returns a state, not an error.
     assert_eq!(
-        chain_reconcile(&s, "a", CFG_A, POLICY, 5, 4, ART_OK)
+        chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 5, 4, ART_OK)
             .await
             .unwrap(),
         "uncertain"
@@ -265,14 +276,14 @@ async fn release_gate_negative_matrix() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
 
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     // Uncommitted job: release denied regardless of digests.
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     s.transition("a", "start", None, None, None).await.unwrap();
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
-    chain_reconcile(&s, "a", CFG_A, POLICY, 4, 4, ART_OK)
+    chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
         .await
         .unwrap();
     assert!(s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
@@ -297,7 +308,7 @@ async fn concurrent_reservations_never_overspend() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
 
     let mut handles = Vec::new();
     let pool = s.pool();
@@ -332,7 +343,7 @@ async fn transaction_abort_and_persistence_after_session_kill() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
 
     // Phase 1: session killed with an open transaction. The server aborts it:
     // no reservation, no hold, job record gone.
@@ -389,7 +400,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     // Demo-fixture keys, deterministically derived from fixed seeds. Real
     // deployments generate operator and worker keys outside the repository.
@@ -441,7 +452,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
 
     // Positive: the full chain reconciles the run.
     assert_eq!(
-        s.reconcile_with_evidence("ev", &token, &canonical, &sig, &operator_vk)
+        s.reconcile_with_evidence("ev", &token, &canonical, &sig)
             .await
             .unwrap(),
         "committed"
@@ -473,7 +484,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     let mut tampered = canonical.clone();
     tampered[0] ^= 0x01;
     assert!(matches!(
-        s.reconcile_with_evidence("n1", &tok_n("n1"), &tampered, &sig, &operator_vk)
+        s.reconcile_with_evidence("n1", &tok_n("n1"), &tampered, &sig)
             .await,
         Err(Error::Invalid)
     ));
@@ -492,14 +503,14 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
         },
     );
     assert!(matches!(
-        s.reconcile_with_evidence("n2", &attacker, &canonical, &sig, &operator_vk)
+        s.reconcile_with_evidence("n2", &attacker, &canonical, &sig)
             .await,
         Err(Error::Invalid)
     ));
 
     // n3: token minted for another job.
     assert!(matches!(
-        s.reconcile_with_evidence("n3", &tok_n("other"), &canonical, &sig, &operator_vk)
+        s.reconcile_with_evidence("n3", &tok_n("other"), &canonical, &sig)
             .await,
         Err(Error::Invalid)
     ));
@@ -512,7 +523,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     let mm_sig = aorva_store::signing::sign_evidence(&worker, &mismatched);
     let mm_canonical = aorva_store::signing::evidence_canonical_bytes(&mismatched);
     assert!(matches!(
-        s.reconcile_with_evidence("n4", &tok_n("n4"), &mm_canonical, &mm_sig, &operator_vk)
+        s.reconcile_with_evidence("n4", &tok_n("n4"), &mm_canonical, &mm_sig)
             .await,
         Err(Error::Invalid)
     ));
@@ -520,7 +531,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     // n5: worker signature by a key other than the one pinned in the token.
     let rogue_sig = aorva_store::signing::sign_evidence(&rogue, &evidence);
     assert!(matches!(
-        s.reconcile_with_evidence("n5", &tok_n("n5"), &canonical, &rogue_sig, &operator_vk)
+        s.reconcile_with_evidence("n5", &tok_n("n5"), &canonical, &rogue_sig)
             .await,
         Err(Error::Invalid)
     ));
@@ -548,7 +559,7 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     s.transition("ev", "start", None, None, None).await.unwrap();
@@ -563,9 +574,18 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     // Phase 2 (before the incident): the verified chain is the only committed
     // path, and release stays tied to a persisted evidence digest: strip the
     // digest and release flips false.
-    chain_reconcile(&s, "ev2", CFG_A, POLICY, RES_E, RES_D, ART_OK)
-        .await
-        .unwrap();
+    chain_reconcile(
+        &s,
+        &operator.clone(),
+        "ev2",
+        CFG_A,
+        POLICY,
+        RES_E,
+        RES_D,
+        ART_OK,
+    )
+    .await
+    .unwrap();
     assert!(s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap());
     let mut c2 = s.acquire().await.unwrap();
     sqlx::query("UPDATE accounting_event SET evidence_digest = NULL WHERE job_id = 'ev2'")

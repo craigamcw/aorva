@@ -56,7 +56,15 @@ async fn main() {
         .await
         .unwrap();
     let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
-    let s = Store::connect(&url, 4).await.unwrap();
+    let s = Store::connect_with_config(
+        &url,
+        4,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: operator_vk.clone(),
+        },
+    )
+    .await
+    .unwrap();
     s.install_schema().await.unwrap();
     s.seed(1_000_000_000_000, 100_000_000_000_000, POLICY)
         .await
@@ -110,7 +118,7 @@ async fn main() {
     );
 
     let state = s
-        .reconcile_with_evidence("ev", &token, &canonical, &sig, &operator_vk)
+        .reconcile_with_evidence("ev", &token, &canonical, &sig)
         .await
         .expect("reconcile");
     println!("[6] reconciled: state={state}");
