@@ -23,6 +23,7 @@ Exit 0 with PASS lines on success; nonzero on any failure.
 """
 import base64
 import hashlib
+import os
 import json
 import sys
 import time
@@ -58,17 +59,45 @@ def check(passed: bool, label: str, detail: str = "") -> bool:
 
 
 def main() -> int:
-    bundle = json.load(open(sys.argv[1]))
+    # 0. TRUST ROOT: the operator key comes from the verifier invocation
+    # (--operator-key HEX) or the environment (AORVA_OPERATOR_VK_HEX). It is
+    # NEVER taken from the bundle: a third party cannot authenticate a document
+    # with a key the document itself supplies.
+    args = sys.argv[1:]
+    operator_vk = None
+    if "--operator-key" in args:
+        i = args.index("--operator-key")
+        try:
+            operator_vk = args[i + 1]
+        except IndexError:
+            print("USAGE: --operator-key requires a hex argument")
+            return 2
+        del args[i : i + 2]
+    if operator_vk is None:
+        operator_vk = os.environ.get("AORVA_OPERATOR_VK_HEX")
+    if not operator_vk:
+        print("USAGE: verify_evidence.py <bundle> --operator-key <hex>")
+        print("  or set AORVA_OPERATOR_VK_HEX. The trusted key is REQUIRED;")
+        print("  bundle-supplied keys are never trusted.")
+        return 2
+    if len(operator_vk) != 64 or any(c not in "0123456789abcdef" for c in operator_vk):
+        print(f"INVALID trusted operator key format: {operator_vk[:16]}...")
+        return 2
+    paths = [a for a in args if not a.startswith("--")]
+    if not paths:
+        print("USAGE: verify_evidence.py <bundle.json> --operator-key <hex>")
+        return 2
+    bundle = json.load(open(paths[0]))
     ok = True
 
-    # 1. decode + parse the token payload from the signed material.
+    # 1. decode + parse the token payload from the signed material. The
+    # bundle's operator_vk_hex (if any) is informational only.
     parts = bundle["token"].split(".")
     payload_bytes = b64d(parts[1])
     payload = json.loads(payload_bytes)
-    operator_vk = bundle["operator_vk_hex"]
     ok = check(
         ed25519_verify(operator_vk, payload_bytes, b64d(parts[2]).hex()),
-        "1 operator signature over token payload",
+        "1 operator signature over token payload (key: verifier argument)",
     ) and ok
 
     # 2. worker identity: pinned by the token, not by the bundle.

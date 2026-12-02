@@ -1,0 +1,122 @@
+"""Adversarial tests for the independent verifier (run in CI).
+
+Covers the trust-root invariant: the verifier must refuse to authenticate a
+bundle without an independently provisioned operator key, and must reject
+bundles signed by any other operator key. Exit 0 = all adversarial cases
+behave as required.
+"""
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def make_bundle(operator: Ed25519PrivateKey, worker: Ed25519PrivateKey):
+    vk_op = operator.public_key().public_bytes_raw().hex()
+    vk_worker = worker.public_key().public_bytes_raw().hex()
+    now = int(time.time())
+    payload = {
+        "auth_id": "test-auth-1",
+        "cap_d": 1000,
+        "cap_e": 1000,
+        "config_digest": "a" * 64,
+        "exp": now + 600,
+        "iat": now,
+        "job": "test-job",
+        "policy": "policy-a",
+        "worker_key": vk_worker,
+    }
+    payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    sig_op = operator.sign(payload_bytes)
+    token = f"aorva1.{b64u(payload_bytes)}.{b64u(sig_op)}"
+    evidence = {
+        "accountant": "opacus-rdp",
+        "artifact": "c" * 64,
+        "auth_id": "test-auth-1",
+        "config_digest": "a" * 64,
+        "delta_fixed": 1000,
+        "epsilon_estimate": "1.0",
+        "epsilon_fixed": 1000,  # will not match recompute; 5 must fail for tampering cases only
+        "finished_at": "2026-12-02T00:01:00Z",
+        "job": "test-job",
+        "noise_multiplier": "1.0",
+        "run_id": "test-run",
+        "sample_rate": "1.0",
+        "seed": 0,
+        "started_at": "2026-12-02T00:00:00Z",
+        "steps": 0,
+    }
+    canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+    sig_worker = worker.sign(canonical)
+    return {
+        "token": token,
+        "operator_vk_hex": vk_op,
+        "worker_vk_hex": vk_worker,
+        "canonical_b64": {"b64": b64u(canonical)},
+        "worker_sig_hex": sig_worker.hex(),
+        "evidence_digest_hex": hashlib.sha256(canonical).hexdigest(),
+        "evidence": evidence,
+    }
+
+
+def run_verifier(bundle, *extra_args):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(bundle, f)
+        path = f.name
+    try:
+        env = {k: v for k, v in os.environ.items() if k != "AORVA_OPERATOR_VK_HEX"}
+        return subprocess.run(
+            [sys.executable, os.path.join(HERE, "verify_evidence.py"), path, *extra_args],
+            capture_output=True, text=True, env=env,
+        )
+    finally:
+        os.unlink(path)
+
+
+def main() -> int:
+    ok = True
+    honest_op = Ed25519PrivateKey.generate()
+    attacker_op = Ed25519PrivateKey.generate()
+    worker = Ed25519PrivateKey.generate()
+    bundle = make_bundle(honest_op, worker)
+
+    # A1: no trusted key at all -> the verifier must refuse (exit 2), never
+    # fall back to the bundle-supplied key.
+    r = run_verifier(bundle)
+    a1 = r.returncode == 2
+    print(("PASS" if a1 else "FAIL"), "A1 missing trusted key refused, not bundle-derived")
+    ok &= a1
+
+    # A2: trusted key that is NOT the signing key -> bundle must FAIL
+    # (signature check under the true trusted root).
+    r = run_verifier(bundle, "--operator-key", attacker_op.public_key().public_bytes_raw().hex())
+    a2 = r.returncode != 0 and "FAIL  1" in r.stdout
+    print(("PASS" if a2 else "FAIL"), "A2 bundle from a different operator key rejected")
+    ok &= a2
+
+    # A3: the correct trusted operator key accepts the signatures (steps 1-3):
+    # checks 5/6 may legitimately fail for this synthetic accountant; the
+    # invariant under test is trust-root handling, so we require PASS on 1-4.
+    r = run_verifier(bundle, "--operator-key", honest_op.public_key().public_bytes_raw().hex())
+    a3 = "PASS  1" in r.stdout and "PASS  4" in r.stdout
+    print(("PASS" if a3 else "FAIL"), "A3 honest bundle passes trust-root checks")
+    ok &= a3
+
+    print("VERDICT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

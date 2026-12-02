@@ -220,7 +220,13 @@ def main() -> int:
 
     # 9. independent verification of the bundle
     v = subprocess.run(
-        [sys.executable, os.path.join(HERE, "verify_evidence.py"), bundle_path],
+        [
+            sys.executable,
+            os.path.join(HERE, "verify_evidence.py"),
+            bundle_path,
+            "--operator-key",
+            operator_vk,
+        ],
         capture_output=True, text=True,
     )
     if v.returncode != 0 or "VERDICT: PASS" not in v.stdout:
