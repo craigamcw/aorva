@@ -13,6 +13,10 @@ Assets: protected data, checkpoints, gradients, accounting state, policy, creden
 | Crash after publish | Charge before export; never refund on ambiguous state | Availability loss |
 | Numerical understatement | Checked fixed point and conservative validated conversion | Upstream numerical error |
 | Sensitive telemetry | Public metadata only; separately account data-derived outputs | Accidental disclosure |
+| Forged verifier receipts | The verifier's Ed25519 key is anchored in the store's trusted configuration (StoreConfig); ingestion verifies the envelope over canonical bytes and persists verdict, signature, verifier key and canonical-hash atomically in one definer INSERT; the unsigned record_receipt path is removed | Compromised database owner stays out of scope until the transparency-ledger milestone |
+| Receipt replay undoing revocation | Receipts are append-only with a unique canonical-hash; verified_at monotonicity across verifiers; release reads the LATEST row per evidence and any newer failure or revocation dominates | Ledger history is preserved, but a still-later genuine failure after a pass keeps the artifact blocked as designed |
+| Schema-provisioned test credentials | Migrations create NOLOGIN roles only; migration 011 drops or disables accounts left by earlier schemas; test identities come exclusively from the harness with fresh random credentials | A superuser on the cluster remains able to create roles (trusted database) |
+| Privileged-function shadowing (pg_temp, schema pollution) | SECURITY DEFINER functions pin search_path = pg_catalog, public, pg_temp explicitly last; authoritative relations and function calls are schema-qualified; runtime roles hold no CREATE on public | Trusted database owner can still replace DDL (trusted component) |
 
 Duplicate settlement and execution replay are distinct enforced invariants: a
 committed job cannot reconcile again, and a bound authorisation cannot be

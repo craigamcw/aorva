@@ -1,3 +1,14 @@
 # Development instructions
 
 Maintainer Craig Allan-McWilliams (craigamcw). AI-assisted development is disclosed. Every security invariant must be enforced across all reachable interfaces, not merely the intended happy path, and every security fix must include a negative regression test. Do not commit or push automatically, add AI co-author trailers, or change Git identity. Maintainer reviews and commits locally with verified email. Do not claim tests, proofs, benchmark results or guarantees that have not been established. Link work to issues; use public/synthetic data. Review privacy specification and threat model before code. Do not log raw records, gradients or sensitive telemetry. Use established privacy mechanisms, fail closed, test negative cases and concurrency. Document assumptions and limitations.
+
+## Guardrails for security fixes under CI pressure
+
+When a CI failure invites a change that would weaken, bypass or complicate an
+architectural decision already made (trust-root anchoring, least privilege,
+append-only accounting), the agent must surface the conflict and the design
+question in the report instead of "fixing" it locally. CI is a signal that the
+design is incomplete; it is not more important than the boundary. Test-only
+mechanisms (fixtures, harness identities, test logins, debug switches) never
+belong in authoritative schema migrations, library APIs or CI workflows: they
+are provisioned exclusively by the test harness and removed afterwards.
