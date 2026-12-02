@@ -269,21 +269,38 @@ impl Store {
         if payload.job != job {
             return Err(Error::Invalid);
         }
+        // Byte-exact canonical input required: the signed, hashed and stored
+        // bytes are one and the same sequence. Parse-equivalent but
+        // differently-encoded submissions are rejected before signature checks.
         let evidence = signing::parse_evidence(evidence_bytes)?;
+        if evidence_bytes != signing::evidence_canonical_bytes(&evidence) {
+            return Err(Error::Invalid);
+        }
         signing::verify_evidence(&payload.worker_key, &evidence, evidence_sig)?;
         if evidence.job != job || evidence.config_digest != payload.config_digest {
             return Err(Error::Invalid);
         }
-        let cfg: Option<String> = sqlx::query("SELECT config_digest FROM workload WHERE id = $1")
-            .bind(job)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_db)?
-            .map(|r| r.get("config_digest"));
-        match cfg {
-            None => return Err(Error::Missing),
-            Some(c) if c != evidence.config_digest => return Err(Error::Invalid),
-            _ => {}
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT config_digest, policy, e::text AS e, d::text AS d FROM workload WHERE id = $1",
+        )
+        .bind(job)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db)?;
+        let Some((cfg, policy, e_text, d_text)) = row else {
+            return Err(Error::Missing);
+        };
+        if cfg != evidence.config_digest {
+            return Err(Error::Invalid);
+        }
+        // Signed token claims must COVER the authoritative reservation (the
+        // operator may over-grant, but may not under-cover it); policy must
+        // match exactly. Reservations remain the accounting bound in SQL.
+        let authorized_e: u64 = e_text.parse().map_err(|_| Error::Db("e parse".into()))?;
+        let authorized_d: u64 = d_text.parse().map_err(|_| Error::Db("d parse".into()))?;
+        if payload.policy != policy || payload.cap_e < authorized_e || payload.cap_d < authorized_d
+        {
+            return Err(Error::Invalid);
         }
         let digest = signing::digest_hex(evidence_bytes);
         self.do_transition(

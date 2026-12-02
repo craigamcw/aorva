@@ -37,7 +37,7 @@ const RES_D: u64 = 12_000_000_000_000;
 #[allow(clippy::too_many_arguments)]
 async fn chain_reconcile(
     s: &Store,
-    operator: &SigningKey,
+    operator: SigningKey,
     job: &str,
     config: &str,
     policy: &str,
@@ -83,7 +83,6 @@ async fn chain_reconcile(
     };
     let canonical = signing::evidence_canonical_bytes(&evidence);
     let sig = signing::sign_evidence(&worker, &evidence);
-    let operator_vk = signing::vk_hex(&operator.verifying_key());
     s.reconcile_with_evidence(job, &token, &canonical, &sig)
         .await
 }
@@ -190,7 +189,7 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     ));
     // ...and the signed chain commits the run.
     assert_eq!(
-        chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
+        chain_reconcile(&s, operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
             .await
             .unwrap(),
         "committed"
@@ -237,7 +236,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
     // Reported bound above the job's reserved cap: the incident converts the
     // job to uncertain, freezes the domain and returns a state, not an error.
     assert_eq!(
-        chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 5, 4, ART_OK)
+        chain_reconcile(&s, operator.clone(), "a", CFG_A, POLICY, 5, 4, ART_OK)
             .await
             .unwrap(),
         "uncertain"
@@ -283,7 +282,7 @@ async fn release_gate_negative_matrix() {
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     s.transition("a", "start", None, None, None).await.unwrap();
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
-    chain_reconcile(&s, &operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
+    chain_reconcile(&s, operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
         .await
         .unwrap();
     assert!(s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
@@ -308,7 +307,7 @@ async fn concurrent_reservations_never_overspend() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
 
     let mut handles = Vec::new();
     let pool = s.pool();
@@ -343,7 +342,7 @@ async fn transaction_abort_and_persistence_after_session_kill() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
 
     // Phase 1: session killed with an open transaction. The server aborts it:
     // no reservation, no hold, job record gone.
@@ -400,7 +399,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
         eprintln!("DATABASE_URL not set; skipping live-store test");
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, _operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     // Demo-fixture keys, deterministically derived from fixed seeds. Real
     // deployments generate operator and worker keys outside the repository.
@@ -413,7 +412,6 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     let rogue = SigningKey::from_bytes(&hex32(
         "3333333333333333333333333333333333333333333333333333333333333333",
     ));
-    let operator_vk = aorva_store::signing::vk_hex(&operator.verifying_key());
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
@@ -576,7 +574,7 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     // digest and release flips false.
     chain_reconcile(
         &s,
-        &operator.clone(),
+        operator.clone(),
         "ev2",
         CFG_A,
         POLICY,
@@ -623,6 +621,93 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     );
     assert!(!s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
     assert!(!s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    cleanup(&admin, &_db).await;
+}
+
+#[tokio::test]
+async fn token_claims_and_noncanonical_bytes_rejected() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
+
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    s.transition("ev", "start", None, None, None).await.unwrap();
+
+    let mint = |cap_e: u64, cap_d: u64, policy: &str| {
+        aorva_store::signing::mint_start_token(
+            &operator,
+            &aorva_store::signing::StartTokenPayload {
+                job: "ev".into(),
+                config_digest: CFG_A.into(),
+                cap_e,
+                cap_d,
+                policy: policy.into(),
+                worker_key: worker_vk.clone(),
+                iat: 0,
+            },
+        )
+    };
+    let evidence = |eps_fixed: u64, d_fixed: u64| aorva_store::signing::Evidence {
+        job: "ev".into(),
+        run_id: "test-claims".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "test-fixture".into(),
+        epsilon_estimate: eps_fixed.to_string(),
+        epsilon_fixed: eps_fixed,
+        delta_fixed: d_fixed,
+    };
+
+    // Under-covered authorisation: token caps below the authoritative
+    // reservation are rejected before the SQL boundary.
+    let under = mint(RES_E - 1, RES_D, POLICY);
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence(RES_E, RES_D));
+    let sig = aorva_store::signing::sign_evidence(&worker, &evidence(RES_E, RES_D));
+    assert!(matches!(
+        s.reconcile_with_evidence("ev", &under, &canonical, &sig)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // Policy mismatch: the signed authorisation must carry the domain policy.
+    let wrong_policy = mint(RES_E, RES_D, "policy-b");
+    assert!(matches!(
+        s.reconcile_with_evidence("ev", &wrong_policy, &canonical, &sig)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // Non-canonical bytes: parse-equivalent JSON with extra spacing is
+    // rejected so the signed, hashed and stored bytes are one sequence.
+    let spaced = String::from_utf8_lossy(&canonical)
+        .replace(":", ": ")
+        .into_bytes();
+    let _unused_spaced_marker = 0;
+    let spaced_sig = aorva_store::signing::sign_evidence(&worker, &evidence(RES_E, RES_D));
+    assert!(matches!(
+        s.reconcile_with_evidence("ev", &mint(RES_E, RES_D, POLICY), &spaced, &spaced_sig)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // For contrast: the exact canonical bytes reconcile cleanly.
+    assert_eq!(
+        s.reconcile_with_evidence("ev", &mint(RES_E, RES_D, POLICY), &canonical, &sig)
+            .await
+            .unwrap(),
+        "committed"
+    );
 
     cleanup(&admin, &_db).await;
 }
