@@ -34,11 +34,11 @@ async fn main() {
         [cmd, url, job, cfg, e, d] if cmd == "reserve" => run_reserve(url, job, cfg, e, d).await,
         [cmd, url, job, token] if cmd == "bind" => run_bind(url, job, token).await,
         [cmd, main, target] if cmd == "drop" => run_drop(main, target).await,
-        [cmd, url, job, digest, eps, delta, accountant, verifier, verdict] if cmd == "receipt" => {
-            run_receipt(url, job, digest, eps, delta, accountant, verifier, verdict).await
-        }
         [cmd, url, job, artifact, cfg, policy] if cmd == "release" => {
             run_release(url, job, artifact, cfg, policy).await
+        }
+        [cmd, url, receipt_file] if cmd == "receipt" => {
+            run_signed_receipt(url, receipt_file).await
         }
         [cmd, url, job, token, evidence_file, sig_hex] if cmd == "reconcile" => {
             run_reconcile(url, job, token, evidence_file, sig_hex).await
@@ -222,32 +222,28 @@ fn hex_dec(s: &str) -> Result<Vec<u8>, String> {
 
 // Mirrors the store/SQL receipt signature.
 #[allow(clippy::too_many_arguments)]
-async fn run_receipt(
-    url: &str,
-    job: &str,
-    digest: &str,
-    eps: &str,
-    delta: &str,
-    accountant: &str,
-    verifier: &str,
-    verdict: &str,
-) -> Result<(), String> {
-    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
-    s.record_verification_receipt(
-        job,
-        digest,
-        eps.parse::<u64>()
-            .map_err(|_| "epsilon not u64".to_string())?,
-        delta
-            .parse::<u64>()
-            .map_err(|_| "delta not u64".to_string())?,
-        accountant,
-        verifier,
-        verdict,
+async fn run_signed_receipt(url: &str, receipt_file: &str) -> Result<(), String> {
+    // Consuming boundary: the verifier's key is trusted configuration; the
+    // envelope is verified before anything touches the store.
+    let verifier_vk = std::env::var("AORVA_VERIFIER_VK_HEX")
+        .map_err(|_| "AORVA_VERIFIER_VK_HEX not set: verifier trust root missing".to_string())?;
+    let envelope =
+        std::fs::read_to_string(receipt_file).map_err(|_| format!("cannot read {receipt_file}"))?;
+    let s = Store::connect_with_config(
+        url,
+        4,
+        &StoreConfig {
+            operator_vk_hex: std::env::var("AORVA_OPERATOR_VK_HEX").map_err(|_| {
+                "AORVA_OPERATOR_VK_HEX not set: operator trust root missing".to_string()
+            })?,
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
-    println!("aorva-receipt recorded={verdict} job={job}");
+    s.record_signed_receipt(&envelope, verifier_vk.trim())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("aorva-receipt recorded (authenticated)");
     Ok(())
 }
 

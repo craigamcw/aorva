@@ -48,3 +48,21 @@ fn canonicaliser_matches_python_across_vectors() {
         );
     }
 }
+
+#[test]
+fn receipt_canonical_dump() {
+    let r = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: "a".into(),
+        delta_fixed: 1,
+        evidence_digest: "dddd".into(),
+        epsilon_fixed: 2,
+        job: "j".into(),
+        token_digest: "tttt".into(),
+        verifier_id: "v".into(),
+        verified_at: 5,
+        verdict: "pass".into(),
+        version: 1,
+    };
+    println!("RENDER={}", aorva_store::signing::receipt_canonical(&r));
+}

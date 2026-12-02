@@ -991,7 +991,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1001,7 +1001,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 8,
+        versions_after, 9,
         "re-running install_schema must be a no-op"
     );
 

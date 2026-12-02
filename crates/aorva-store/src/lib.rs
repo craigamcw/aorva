@@ -113,6 +113,17 @@ pub struct Store {
     operator_vk: Option<ed25519_dalek::VerifyingKey>,
 }
 
+/// Extract the receipt signature hex from the envelope; persisted so the
+/// ledger milestone can re-verify without the generating process.
+fn hex_envelope_sig(envelope_json: &str) -> Result<String, Error> {
+    use serde_json::Value;
+    let env: Value = serde_json::from_str(envelope_json).map_err(|_| Error::Invalid)?;
+    env.get("receipt_sig_hex")
+        .and_then(|x| x.as_str())
+        .map(|x| x.to_string())
+        .ok_or(Error::Invalid)
+}
+
 /// Shared execution-time token window checks: internal window consistency,
 /// expiry, and future-dating beyond clock skew.
 fn validate_window(payload: &signing::StartTokenPayload, now: u64) -> Result<(), Error> {
@@ -165,6 +176,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         8,
         include_str!("../../../storage/migrations/008_receipt_semantics.sql"),
+    ),
+    (
+        9,
+        include_str!("../../../storage/migrations/009_signed_receipts.sql"),
     ),
 ];
 
@@ -506,6 +521,53 @@ impl Store {
             Some(&signing::digest_hex(&payload_bytes)),
         )
         .await
+    }
+
+    /// Record an authenticated receipt envelope produced by the independent
+    /// verifier: the signature over the canonical receipt payload must verify
+    /// against the trusted verifier verification key configured for this
+    /// store, and the receipt's job/digest must match. Persists the signature
+    /// and verifier key for the transparency ledger milestone.
+    pub async fn record_signed_receipt(
+        &self,
+        envelope_json: &str,
+        verifier_vk_hex: &str,
+    ) -> Result<(), Error> {
+        valid_digest(verifier_vk_hex)?; // 64 hex chars
+        let r = signing::parse_signed_receipt(envelope_json, verifier_vk_hex)?;
+        if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
+            return Err(Error::Invalid);
+        }
+        sqlx::query(
+            "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, $7) AS recorded",
+        )
+        .bind(&r.job)
+        .bind(&r.evidence_digest)
+        .bind(pg_i64(r.epsilon_fixed)?)
+        .bind(pg_i64(r.delta_fixed)?)
+        .bind(&r.accountant)
+        .bind(&r.verifier_id)
+        .bind(&r.verdict)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?
+        .get::<bool, _>("recorded");
+        // Persist the authentication material for the ledger: the envelope and
+        // its signature, hex-encoded, keyed to the receipt identity.
+        sqlx::query(
+            "UPDATE verification_receipt SET verifier_vk = $1, receipt_sig = $2, \
+             token_digest = $3 WHERE job_id = $4 AND evidence_digest = $5 AND verifier = $6",
+        )
+        .bind(verifier_vk_hex)
+        .bind(hex_envelope_sig(envelope_json)?)
+        .bind(&r.token_digest)
+        .bind(&r.job)
+        .bind(&r.evidence_digest)
+        .bind(&r.verifier_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db)?;
+        Ok(())
     }
 
     /// Record an independent verification receipt produced OUTSIDE the

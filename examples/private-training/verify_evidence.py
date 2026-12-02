@@ -58,6 +58,37 @@ def check(passed: bool, label: str, detail: str = "") -> bool:
     return passed
 
 
+
+def serde_canonical(obj) -> str:
+    r"""Byte-compatible with the Rust (serde_json) escape rules for aorva's
+    canonical material: every control char < 0x20 as \uXXXX; unicode raw."""
+    if isinstance(obj, str):
+        out = []
+        for ch in obj:
+            o = ord(ch)
+            if ch == '"':
+                out.append(r'\"')
+            elif ch == '\\':
+                out.append(r'\\')
+            elif o < 0x20:
+                out.append("\\u%04x" % o)
+            else:
+                out.append(ch)
+        return '"' + "".join(out) + '"'
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if obj is None:
+        return "null"
+    if isinstance(obj, int):
+        return str(obj)
+    if isinstance(obj, dict):
+        return "{" + ",".join(
+            '"' + serde_canonical(k)[1:-1] + '":' + serde_canonical(obj[k])
+            for k in sorted(obj)
+        ) + "}"
+    raise TypeError(repr(type(obj)))
+
+
 def main() -> int:
     # 0. TRUST ROOT: the operator key comes from the verifier invocation
     # (--operator-key HEX) or the environment (AORVA_OPERATOR_VK_HEX). It is
@@ -191,6 +222,45 @@ def main() -> int:
             f"6 token within execution-time validity window (exp={exp}, now={now})",
         ) and ok
 
+    # Structured authenticated receipt: emitted ONLY for a full PASS. The
+    # receipt is signed by the verifier's own Ed25519 key (independently
+    # provisioned through --receipt-key / AORVA_VERIFIER_SK_HEX); the
+    # consuming boundary verifies it against the verifier's public key. The
+    # receipt binds evidence digest, authorisation id, recomputed bounds,
+    # accountant and verifier identity, and the token payload digest.
+    receipt_payload = {
+        "accountant": ev.get("accountant", ""),
+        "auth_id": ev.get("auth_id", ""),
+        "delta_fixed": int(ev.get("delta_fixed", 0)),
+        "evidence_digest": digest,
+        "epsilon_fixed": fixed,  # the RECOMPUTED bound, not the worker claim
+        "job": ev.get("job", ""),
+        "token_digest": hashlib.sha256(payload_bytes).hexdigest(),
+        "verifier_id": "verify_evidence.py",
+        "verified_at": int(time.time()),
+        "verdict": "pass",
+        "version": 1,
+    }
+    receipt_key_hex = os.environ.get("AORVA_VERIFIER_SK_HEX")
+    if ok and "--emit-receipt" in args:
+        i = args.index("--emit-receipt")
+        receipt_path = args[i + 1] if i + 1 < len(args) else None
+        if not receipt_key_hex:
+            print("FAIL: --emit-receipt requires AORVA_VERIFIER_SK_HEX in the environment")
+            return 2
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as _K
+        rkey = _K.from_private_bytes(bytes.fromhex(receipt_key_hex))
+        receipt_bytes = serde_canonical(receipt_payload)
+        receipt_sig = rkey.sign(receipt_bytes.encode())
+        envelope = {
+            "receipt": receipt_payload,
+            "receipt_canonical": {"b64": base64.urlsafe_b64encode(receipt_bytes.encode()).decode().rstrip("=")},
+            "receipt_sig_hex": receipt_sig.hex(),
+            "verifier_vk_hex": rkey.public_key().public_bytes_raw().hex(),
+        }
+        with open(receipt_path, "w") as f:
+            json.dump(envelope, f, indent=2)
+        print(f"RECIPT emitted: {receipt_path}")
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

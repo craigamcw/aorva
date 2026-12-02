@@ -97,7 +97,7 @@ pub struct StartTokenPayload {
     pub auth_id: String,
 }
 
-fn token_canonical(p: &StartTokenPayload) -> String {
+pub fn token_canonical(p: &StartTokenPayload) -> String {
     format!(
         concat!(
             "{{\"auth_id\":{},\"cap_d\":{},\"cap_e\":{},\"config_digest\":{},\"exp\":{},",
@@ -139,7 +139,7 @@ pub struct Evidence {
     pub delta_fixed: u64,
 }
 
-fn evidence_canonical(e: &Evidence) -> String {
+pub fn evidence_canonical(e: &Evidence) -> String {
     format!(
         concat!(
             "{{\"accountant\":{},\"artifact\":{},\"auth_id\":{},\"config_digest\":{},\"delta_fixed\":{},",
@@ -278,4 +278,122 @@ pub fn evidence_canonical_bytes(e: &Evidence) -> Vec<u8> {
 /// sha256 of arbitrary evidence bytes, hex-encoded (stored with the receipt).
 pub fn digest_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
+}
+
+/// Structured compliance receipt from the independent verifier (version 1).
+/// Canonical encoding follows the same serde-compatible rules as the token
+/// and evidence material; the verifier signs the canonical bytes with its own
+/// key and the consuming boundary verifies against the trusted verifier key.
+#[derive(Debug, Clone)]
+pub struct ReceiptPayload {
+    pub accountant: String,
+    pub auth_id: String,
+    pub delta_fixed: u64,
+    pub evidence_digest: String,
+    pub epsilon_fixed: u64,
+    pub job: String,
+    pub token_digest: String,
+    pub verifier_id: String,
+    pub verified_at: u64,
+    pub verdict: String,
+    pub version: u64,
+}
+
+pub fn receipt_canonical(r: &ReceiptPayload) -> String {
+    // Field order is ascending Python sort order matching the verifier:
+    // accountant, auth_id, delta_fixed, epsilon_fixed, evidence_digest, job,
+    // token_digest, verdict, verified_at, verifier_id, version.
+    format!(
+        concat!(
+            "{{\"accountant\":{},\"auth_id\":{},\"delta_fixed\":{},\"epsilon_fixed\":{},",
+            "\"evidence_digest\":{},\"job\":{},\"token_digest\":{},\"verdict\":{},",
+            "\"verified_at\":{},\"verifier_id\":{},\"version\":{}}}"
+        ),
+        json_str(&r.accountant),
+        json_str(&r.auth_id),
+        r.delta_fixed,
+        r.epsilon_fixed,
+        json_str(&r.evidence_digest),
+        json_str(&r.job),
+        json_str(&r.token_digest),
+        json_str(&r.verdict),
+        r.verified_at,
+        json_str(&r.verifier_id),
+        r.version
+    )
+}
+
+/// Parse and fully verify a signed receipt envelope against the trusted
+/// verifier key: the envelope must match the canonical payload exactly and
+/// the signature must verify over those bytes.
+pub fn parse_signed_receipt(
+    envelope_json: &str,
+    verifier_vk_hex: &str,
+) -> Result<ReceiptPayload, Error> {
+    use serde_json::Value;
+    let env: Value = serde_json::from_str(envelope_json).map_err(|_| Error::Invalid)?;
+    let payload = env
+        .get("receipt")
+        .and_then(|x| x.as_object())
+        .ok_or(Error::Invalid)?;
+    let s = |k: &str| -> Result<String, Error> {
+        payload
+            .get(k)
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string())
+            .ok_or(Error::Invalid)
+    };
+    let n = |k: &str| -> Result<u64, Error> {
+        payload
+            .get(k)
+            .and_then(|x| x.as_u64())
+            .ok_or(Error::Invalid)
+    };
+    let canonical_b64 = env
+        .get("receipt_canonical")
+        .and_then(|x| x.get("b64"))
+        .and_then(|x| x.as_str())
+        .ok_or(Error::Invalid)?;
+    let canonical = b64u_dec(canonical_b64)?;
+    let sig_hex = env
+        .get("receipt_sig_hex")
+        .and_then(|x| x.as_str())
+        .ok_or(Error::Invalid)?;
+    // The envelope must carry the canonical bytes of exactly this payload.
+    let payload_obj = ReceiptPayload {
+        accountant: s("accountant")?,
+        auth_id: s("auth_id")?,
+        delta_fixed: n("delta_fixed")?,
+        evidence_digest: s("evidence_digest")?,
+        epsilon_fixed: n("epsilon_fixed")?,
+        job: s("job")?,
+        token_digest: s("token_digest")?,
+        verifier_id: s("verifier_id")?,
+        verified_at: n("verified_at")?,
+        verdict: s("verdict")?,
+        version: n("version")?,
+    };
+    if canonical.as_slice() != receipt_canonical(&payload_obj).as_bytes() {
+        return Err(Error::Invalid);
+    }
+    verify_bytes(verifier_vk_hex, &canonical, sig_hex)?;
+    Ok(payload_obj)
+}
+
+/// Ed25519 verification of arbitrary signed bytes under a hex public key.
+pub fn verify_bytes(vk_hex: &str, message: &[u8], sig_hex: &str) -> Result<(), Error> {
+    let vk = vk_from_hex(vk_hex)?;
+    let bytes = hex_dec_bytes(sig_hex).ok_or(Error::Invalid)?;
+    let sig = Signature::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    vk.verify(message, &sig).map_err(|_| Error::Invalid)
+}
+
+fn hex_dec_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }

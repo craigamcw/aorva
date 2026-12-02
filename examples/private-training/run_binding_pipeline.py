@@ -110,11 +110,20 @@ def main() -> int:
         return 1
     noise, epochs, seed = 0.8, 10, 42
 
-    # 1. keys
+    # 1. keys (operator, worker and the independent verifier's signing key;
+    # in production the verifier key is provisioned out-of-band to the
+    # consuming boundary, not shared with the worker or the pipeline)
     operator = Ed25519PrivateKey.generate()
     worker = Ed25519PrivateKey.generate()
+    verifier_key = Ed25519PrivateKey.generate()
+    verifier_vk = ed_pub_hex(verifier_key)
     operator_vk = ed_pub_hex(operator)
     worker_vk = ed_pub_hex(worker)
+    os.environ["AORVA_VERIFIER_SK_HEX"] = (verifier_key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )).hex()
 
     # 2. bootstrap a fresh disposable database
     out = run_cli("bootstrap", main_url, "100000000000000000", "100000000000000000", "policy-a")
@@ -225,6 +234,10 @@ def main() -> int:
         raise RuntimeError(f"reconcile did not commit: {out}")
 
     # 9. independent verification of the bundle
+    operator_sk = os.environ.get("AORVA_VERIFIER_SK_HEX")
+    if not operator_sk:
+        raise RuntimeError("AORVA_VERIFIER_SK_HEX not set: verifier signing key required")
+    receipt_path = os.path.join(out_dir, "verification-receipt.json")
     v = subprocess.run(
         [
             sys.executable,
@@ -232,34 +245,32 @@ def main() -> int:
             bundle_path,
             "--operator-key",
             operator_vk,
+            "--emit-receipt",
+            receipt_path,
         ],
         capture_output=True, text=True,
+        env={**os.environ, "AORVA_VERIFIER_SK_HEX": operator_sk},
     )
     if v.returncode != 0 or "VERDICT: PASS" not in v.stdout:
         raise RuntimeError(f"independent verification failed:\n{v.stdout}{v.stderr}")
     print(v.stdout)
 
-    # 10. record the independent verification receipt (the receipt is produced
-    # OUTSIDE the accounting store) and require release eligibility to depend
-    # on it: release must REJECT before the receipt and ACCEPT after it.
+    # 10. the verifier PRODUCES a structured authenticated receipt (signed
+    # with its own key); the store boundary verifies the signature against the
+    # trusted verifier key and records it. Release must block before the
+    # receipt and become eligible after it.
+    if "VERDICT: PASS" not in v.stdout:
+        raise RuntimeError("receipts are only emitted for fully verified bundles")
+    receipt_path = os.path.join(out_dir, "verification-receipt.json")
     ev_digest = sha256_hex(evidence_bytes)
     out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
     if "eligible=false" not in out:
         raise RuntimeError(f"release must stay blocked without a verification receipt: {out}")
-    run_cli(
-        "receipt",
-        db_url,
-        "prod-run",
-        ev_digest,
-        str(epsilon_fixed),
-        str(res_d),
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
+    os.environ["AORVA_VERIFIER_VK_HEX"] = verifier_vk  # trusted verifier root
+    run_cli("receipt", db_url, receipt_path)
     out = run_cli("release", db_url, "prod-run", artifact, cfg_digest, "policy-a")
     if "eligible=true" not in out:
-        raise RuntimeError(f"release eligibility should follow the pass receipt: {out}")
+        raise RuntimeError(f"release eligibility should follow the authenticated receipt: {out}")
 
     # cleanup the disposable database; on failure the name is printed
     try:
