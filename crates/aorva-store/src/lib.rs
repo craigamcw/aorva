@@ -194,6 +194,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         11,
         include_str!("../../../storage/migrations/011_test_account_remediation.sql"),
     ),
+    (
+        12,
+        include_str!("../../../storage/migrations/012_compliance_receipts.sql"),
+    ),
+    (
+        13,
+        include_str!("../../../storage/migrations/013_definer_hardening.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -596,88 +604,71 @@ impl Store {
     }
 
     /// Record an authenticated receipt envelope produced by the independent
-    /// verifier: the signature over the canonical receipt payload must verify
-    /// against the trusted verifier verification key configured for this
-    /// store, and the receipt's job/digest must match. Persists the signature
-    /// and verifier key for the transparency ledger milestone.
+    /// verifier: the signature must verify against the verifying key anchored
+    /// in this store's configuration, the receipt must match the
+    /// authoritative workload (authorisation id and token digest), its
+    /// bounds must sit inside the reservation, and its verified_at must be
+    /// monotonic against everything already recorded for the evidence
+    /// digest. Persistence is a SINGLE atomic insert of the verdict plus the
+    /// canonical payload, signature, verifier key and receipt hash;
+    /// submissions are append-only (a replayed identical receipt is refused
+    /// by the unique receipt hash) and historical verdicts are preserved.
     pub async fn record_signed_receipt(&self, envelope_json: &str) -> Result<(), Error> {
-        // The trust root comes from the store's trusted configuration, never
-        // from the receipt being ingested.
         let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
             return Err(Error::NotConfigured);
         };
-        valid_digest(&verifier_vk_hex)?; // 64 hex chars
-        let r = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
+        valid_digest(&verifier_vk_hex)?;
+        let (r, canonical) = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
         if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
             return Err(Error::Invalid);
         }
-        sqlx::query(
-            "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, $7) AS recorded",
+        valid_digest(&r.evidence_digest)?;
+        valid_digest(&r.token_digest)?;
+        if r.job.is_empty() || r.auth_id.is_empty() {
+            return Err(Error::Invalid);
+        }
+        // Monotonic time across ALL verifiers for this evidence: an older
+        // submission cannot supersede a newer failure or revocation.
+        let (latest,): (Option<i64>,) = sqlx::query_as(
+            "SELECT COALESCE(EXTRACT(EPOCH FROM MAX(verified_at))::bigint, 0) \
+             FROM verification_receipt WHERE job_id = $1 AND evidence_digest = $2",
         )
         .bind(&r.job)
+        .bind(&r.evidence_digest)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?;
+        if let Some(earlier) = latest {
+            if (i64::try_from(r.verified_at).unwrap_or(i64::MAX)) < earlier {
+                return Err(Error::Invalid);
+            }
+        }
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT store_authenticated_receipt(\
+                 $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
+                 $9::bigint, $10, $11, $12, $13)",
+        )
+        .bind(&r.job)
+        .bind(&r.auth_id)
         .bind(&r.evidence_digest)
         .bind(pg_i64(r.epsilon_fixed)?)
         .bind(pg_i64(r.delta_fixed)?)
         .bind(&r.accountant)
         .bind(&r.verifier_id)
         .bind(&r.verdict)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_db)?
-        .get::<bool, _>("recorded");
-        // Persist the authentication material for the ledger: the envelope and
-        // its signature, hex-encoded, keyed to the receipt identity.
-        sqlx::query(
-            "UPDATE verification_receipt SET verifier_vk = $1, receipt_sig = $2, \
-             token_digest = $3 WHERE job_id = $4 AND evidence_digest = $5 AND verifier = $6",
-        )
-        .bind(&verifier_vk_hex)
-        .bind(hex_envelope_sig(envelope_json)?)
+        .bind(i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?)
         .bind(&r.token_digest)
-        .bind(&r.job)
-        .bind(&r.evidence_digest)
-        .bind(&r.verifier_id)
-        .execute(&self.pool)
+        .bind(verifier_vk_hex)
+        .bind(hex_envelope_sig(envelope_json)?)
+        .bind(signing::digest_hex(canonical.as_bytes()))
+        .fetch_one(&self.pool)
         .await
         .map_err(map_db)?;
-        Ok(())
-    }
-
-    /// Record an independent verification receipt produced OUTSIDE the
-    /// store: the verifier recomputed the accountant estimate from the
-    /// authenticated evidence and recorded its verdict against the evidence
-    /// digest. Only matching pass receipts gate release (see release_check).
-    // Mirrors the SQL record_receipt signature 1:1.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_verification_receipt(
-        &self,
-        job: &str,
-        evidence_digest: &str,
-        epsilon_fixed: u64,
-        delta_fixed: u64,
-        accountant: &str,
-        verifier: &str,
-        verdict: &str,
-    ) -> Result<(), Error> {
-        valid_digest(evidence_digest)?;
-        if accountant.is_empty() || verifier.is_empty() || !matches!(verdict, "pass" | "fail") {
-            return Err(Error::Invalid);
+        if recorded {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
         }
-        sqlx::query(
-            "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, $7) AS recorded",
-        )
-        .bind(job)
-        .bind(evidence_digest)
-        .bind(pg_i64(epsilon_fixed)?)
-        .bind(pg_i64(delta_fixed)?)
-        .bind(accountant)
-        .bind(verifier)
-        .bind(verdict)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_db)?
-        .get::<bool, _>("recorded");
-        Ok(())
     }
 
     /// Decision only: actual publication must be mediated by controlled

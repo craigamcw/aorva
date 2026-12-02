@@ -148,3 +148,8 @@ RETURNS boolean LANGUAGE sql AS $$
         WHERE r.job_id=w.id AND r.evidence_digest=a.evidence_digest AND r.verdict='pass')
    FROM workload w JOIN privacy_domain d ON d.id=w.domain_id WHERE w.id=job),false)
 $$;
+
+-- The store's reconcile implementation reads authoritative state (read-only)
+-- from the verification boundary; every MUTATION remains definer-only.
+GRANT SELECT ON privacy_domain, workload, accounting_event, verification_receipt
+TO aorva_verify;

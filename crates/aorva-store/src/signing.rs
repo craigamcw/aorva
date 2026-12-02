@@ -329,7 +329,7 @@ pub fn receipt_canonical(r: &ReceiptPayload) -> String {
 pub fn parse_signed_receipt(
     envelope_json: &str,
     verifier_vk_hex: &str,
-) -> Result<ReceiptPayload, Error> {
+) -> Result<(ReceiptPayload, String), Error> {
     use serde_json::Value;
     let env: Value = serde_json::from_str(envelope_json).map_err(|_| Error::Invalid)?;
     let payload = env
@@ -377,7 +377,10 @@ pub fn parse_signed_receipt(
         return Err(Error::Invalid);
     }
     verify_bytes(verifier_vk_hex, &canonical, sig_hex)?;
-    Ok(payload_obj)
+    Ok((
+        payload_obj,
+        String::from_utf8_lossy(&canonical).into_owned(),
+    ))
 }
 
 /// Ed25519 verification of arbitrary signed bytes under a hex public key.
@@ -396,4 +399,34 @@ fn hex_dec_bytes(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+/// Build and sign a receipt envelope for tests and tooling: returns the
+/// canonical payload bytes and the Ed25519 signature over them.
+pub fn receipt_envelope_for_test(
+    verifier: &ed25519_dalek::SigningKey,
+    payload: &ReceiptPayload,
+) -> (String, String) {
+    let canonical = receipt_canonical(payload);
+    let sig = verifier.sign(canonical.as_bytes()).to_bytes();
+    let envelope = serde_json::json!({
+        "receipt": {
+            "accountant": payload.accountant,
+            "auth_id": payload.auth_id,
+            "delta_fixed": payload.delta_fixed,
+            "evidence_digest": payload.evidence_digest,
+            "epsilon_fixed": payload.epsilon_fixed,
+            "job": payload.job,
+            "token_digest": payload.token_digest,
+            "verifier_id": payload.verifier_id,
+            "verified_at": payload.verified_at,
+            "verdict": payload.verdict,
+            "version": payload.version,
+        },
+        "receipt_canonical": {
+            "b64": b64u(canonical.as_bytes()),
+        },
+        "receipt_sig_hex": hex(&sig),
+    });
+    (canonical, envelope.to_string())
 }

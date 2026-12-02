@@ -258,7 +258,7 @@ async fn cleanup(admin: &str, name: &str) {
 /// Creates an isolated database with the reference schema and a seeded
 /// (cap_e, cap_d) domain. Panics on infrastructure failures; a missing
 /// DATABASE_URL is handled by the caller as a skip.
-async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, SigningKey) {
+async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, SigningKey, SigningKey) {
     let name = fresh_name();
     let mut conn = sqlx::PgConnection::connect_with(
         &admin
@@ -275,19 +275,20 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, Signin
     // Deterministic demo trust root: every test database is anchored to the
     // same operator key, which the tests receive here.
     let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
     let store = Store::connect_with_config(
         &url,
         24,
         &aorva_store::StoreConfig {
             operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
-            verifier_vk_hex: None,
+            verifier_vk_hex: Some(aorva_store::signing::vk_hex(&verifier.verifying_key())),
         },
     )
     .await
     .unwrap();
     store.install_schema().await.unwrap();
     store.seed(cap_e, cap_d, POLICY).await.unwrap();
-    (name, store, operator)
+    (name, store, operator, verifier)
 }
 
 #[tokio::test]
@@ -295,7 +296,7 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 10, 10).await;
 
     assert_eq!(s.reserve("a", CFG_A, 4, 4).await.unwrap(), "reserved");
     assert_eq!(s.reserve("a", CFG_A, 4, 4).await.unwrap(), "reserved"); // idempotent
@@ -370,7 +371,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 10, 10).await;
 
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     s.reserve("b", CFG_B, 2, 2).await.unwrap();
@@ -416,7 +417,7 @@ async fn release_gate_negative_matrix() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, operator, verifier) = fresh_db(&admin, 10, 10).await;
 
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     // Uncommitted job: release denied regardless of digests.
@@ -434,17 +435,9 @@ async fn release_gate_negative_matrix() {
     .unwrap()
     .get::<Option<String>, _>("evidence_digest")
     .unwrap();
-    s.record_verification_receipt(
-        "a",
-        &ev_digest,
-        4,
-        4,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "a", &ev_digest, 4, 4, "pass")
+        .await
+        .unwrap();
     assert!(s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     // Substitution attempts, one mismatched dimension at a time, all false.
     assert!(!s.release_check("a", ART_ALT, CFG_A, POLICY).await.unwrap());
@@ -466,7 +459,7 @@ async fn concurrent_reservations_never_overspend() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, _operator, __verifier) = fresh_db(&admin, 10, 10).await;
 
     let mut handles = Vec::new();
     let pool = s.pool();
@@ -500,7 +493,7 @@ async fn transaction_abort_and_persistence_after_session_kill() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, _operator) = fresh_db(&admin, 10, 10).await;
+    let (_db, s, _operator, __verifier) = fresh_db(&admin, 10, 10).await;
 
     // Phase 1: session killed with an open transaction. The server aborts it:
     // no reservation, no hold, job record gone.
@@ -556,7 +549,8 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, _operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (db, s, _operator, verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     // Demo-fixture keys, deterministically derived from fixed seeds. Real
     // deployments generate operator and worker keys outside the repository.
@@ -624,13 +618,13 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     // to the reconciled evidence digest.
     // The receipt must agree with the reconciled values (the test evidence
     // records the demo-scale epsilon, not the reservation fixture).
-    s.record_verification_receipt(
+    record_test_receipt(
+        &s,
+        &verifier,
         "ev",
         &aorva_store::signing::digest_hex(&canonical),
         8731829933,
         10000000000000,
-        "opacus-rdp",
-        "verify_evidence.py",
         "pass",
     )
     .await
@@ -730,7 +724,7 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
         (RES_E, RES_D, 5 * RES_E, 5 * RES_D)
     );
 
-    cleanup(&admin, &_db).await;
+    cleanup(&admin, &db).await;
 }
 
 fn hex32(hex_str: &str) -> [u8; 32] {
@@ -746,7 +740,8 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     // ev's execution is bound through the verified chain; the direct SQL
@@ -793,17 +788,9 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     .unwrap()
     .get::<Option<String>, _>("evidence_digest")
     .unwrap();
-    s.record_verification_receipt(
-        "ev2",
-        &ev2_digest,
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev2", &ev2_digest, RES_E, RES_D, "pass")
+        .await
+        .unwrap();
     assert!(s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap());
     let mut c2 = s.acquire().await.unwrap();
     sqlx::query("UPDATE accounting_event SET evidence_digest = NULL WHERE job_id = 'ev2'")
@@ -850,7 +837,8 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, _verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     let worker = SigningKey::from_bytes(&[0x22; 32]);
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
     let now_secs = SystemTime::now()
@@ -1032,7 +1020,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1042,7 +1030,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 11,
+        versions_after, 13,
         "re-running install_schema must be a no-op"
     );
 
@@ -1055,7 +1043,8 @@ async fn future_dated_tokens_rejected() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, _verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     let worker = SigningKey::from_bytes(&[0x22; 32]);
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
 
@@ -1112,7 +1101,8 @@ async fn execution_requires_bound_authorisation() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, _verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
 
     // Plain start without a bound authorisation must not be an execution path.
@@ -1158,7 +1148,8 @@ async fn release_requires_independent_verification_receipt() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     let auth_id = "receipt-auth-1";
     let now_secs = SystemTime::now()
@@ -1220,31 +1211,15 @@ async fn release_requires_independent_verification_receipt() {
     );
 
     // A receipt for a DIFFERENT evidence digest does not unlock release.
-    s.record_verification_receipt(
-        "ev",
-        &"a".repeat(64),
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev", &"a".repeat(64), RES_E, RES_D, "pass")
+        .await
+        .unwrap();
     assert!(!s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     // The matching receipt, recompute-bound, makes the artifact eligible.
-    s.record_verification_receipt(
-        "ev",
-        &digest,
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev", &digest, RES_E, RES_D, "pass")
+        .await
+        .unwrap();
     assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     cleanup(&admin, &_db).await;
@@ -1255,7 +1230,8 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     let auth_id = "least-priv-auth";
     let now_secs = SystemTime::now()
@@ -1379,17 +1355,9 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     .await;
     assert!(r.is_err(), "app-role receipts must be refused");
     drop(c);
-    s.record_verification_receipt(
-        "ev",
-        &digest,
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev", &digest, RES_E, RES_D, "pass")
+        .await
+        .unwrap();
     assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     cleanup(&admin, &_db).await;
@@ -1499,7 +1467,8 @@ async fn start_rejects_claims_that_do_not_cover_the_reservation() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, _verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
 
     // RED: a token naming a different config digest currently BINDS and the
@@ -1539,7 +1508,8 @@ async fn receipt_bounds_uniqueness_and_revocation_enforced() {
     let Some(admin) = required_admin() else {
         return;
     };
-    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let (_db, s, operator, verifier) =
+        fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1590,51 +1560,27 @@ async fn receipt_bounds_uniqueness_and_revocation_enforced() {
     let digest = aorva_store::signing::digest_hex(&canonical);
     let elig = || async { s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap() };
 
-    // RED: a receipt with an epsilon bound ABOVE the reservation must not
-    // unlock release, and one disagreeing with the reconciled values must not
-    // either.
-    s.record_verification_receipt(
-        "ev",
-        &digest,
-        RES_E * 2,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    // An over-bounds receipt is refused at ingestion (fail closed at the
+    // authenticated path, not merely blocked at release).
+    let err = record_test_receipt(&s, &verifier, "ev", &digest, RES_E * 2, RES_D, "pass")
+        .await
+        .unwrap_err();
     assert!(
-        !elig().await,
-        "a receipt above the reservation bound must not unlock release"
+        matches!(err, aorva_store::Error::Db(_)),
+        "an over-bounds receipt must be refused, got {err:?}"
     );
+    assert!(!elig().await, "refusal leaves the artifact release-blocked");
 
     // The honest recomputation agrees with the reconciled value.
-    s.record_verification_receipt(
-        "ev",
-        &digest,
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "pass",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev", &digest, RES_E, RES_D, "pass")
+        .await
+        .unwrap();
     assert!(elig().await, "the honest receipt unlocks release");
 
     // A later verification failure for the same evidence overrides the pass.
-    s.record_verification_receipt(
-        "ev",
-        &digest,
-        RES_E,
-        RES_D,
-        "opacus-rdp",
-        "verify_evidence.py",
-        "fail",
-    )
-    .await
-    .unwrap();
+    record_test_receipt(&s, &verifier, "ev", &digest, RES_E, RES_D, "fail")
+        .await
+        .unwrap();
     assert!(
         !elig().await,
         "a conflicting failure verdict must block release"
@@ -1706,17 +1652,18 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 11, "each migration must be recorded exactly once");
+    assert_eq!(rows, 13, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
     let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
     let s = Store::connect_with_config(
         &format!("{}/{}", base, db),
         4,
         &aorva_store::StoreConfig {
             operator_vk_hex: aorva_store::signing::vk_hex(&operator.verifying_key()),
-            verifier_vk_hex: None,
+            verifier_vk_hex: Some(aorva_store::signing::vk_hex(&verifier.verifying_key())),
         },
     )
     .await
@@ -1784,10 +1731,15 @@ async fn no_login_roles_in_authoritative_schema() {
     // Schema-provisioned logins must either be gone (011 drops them when
     // dependencies allow) or DISABLED (NOLOGIN fallback where cross-database
     // dependencies prevent the drop). Harness identities are aorva_it_*.
+    // Harness identities use disambiguated prefixes (aorva_it_ in the
+    // integration tests, aorva_rt_ in the end-to-end pipeline); every other
+    // aorva login, or either fixed-name session role still able to login,
+    // is a schema regression.
     let (offenders,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM pg_roles \
          WHERE (rolname IN ('aorva_app_session', 'aorva_verify_session') AND rolcanlogin) \
-            OR (rolname LIKE 'aorva%' AND rolcanlogin AND rolname !~ '^aorva_it_')",
+            OR (rolname LIKE 'aorva%' AND rolcanlogin \
+                AND rolname !~ '^aorva_it_' AND rolname !~ '^aorva_rt_')",
     )
     .fetch_one(s.pool_ref())
     .await
@@ -1842,4 +1794,165 @@ async fn fresh_db_unconfigured(admin: &str) -> (String, aorva_store::Store) {
         .map_err(|e| e.to_string())
         .unwrap();
     (name, store)
+}
+
+#[tokio::test]
+async fn unsigned_receipts_cannot_unlock_release() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, _operator, _verifier_sk) = fresh_db(&admin, 1_000, 1_000).await;
+
+    // RED 1: the SQL record_receipt function currently carries EXECUTE grants
+    // to runtime roles; the authoritative receipt path must be internal-only.
+    let (grants,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM information_schema.role_routine_grants \
+         WHERE specific_name LIKE 'record_receipt%'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(grants, 0, "record_receipt must have no EXECUTE grants");
+}
+/// Record an AUTHENTICATED receipt through the signed path, using the
+/// receipt fixture derived from the authoritative workload (auth id and
+/// token digest are read from it; the envelope is signed by the verifier key
+/// anchored in the store's config).
+async fn record_test_receipt(
+    s: &Store,
+    verifier: &SigningKey,
+    job: &str,
+    digest: &str,
+    epsilon_fixed: u64,
+    delta_fixed: u64,
+    verdict: &str,
+) -> Result<(), aorva_store::Error> {
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') \
+         FROM workload WHERE id = $1",
+    )
+    .bind(job)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id,
+        delta_fixed,
+        evidence_digest: digest.into(),
+        epsilon_fixed,
+        job: job.into(),
+        token_digest,
+        verifier_id: "test-verifier".into(),
+        verified_at: now,
+        verdict: verdict.into(),
+        version: 1,
+    };
+    let (_canonical, envelope) =
+        aorva_store::signing::receipt_envelope_for_test(verifier, &payload);
+    s.record_signed_receipt(&envelope).await
+}
+
+#[tokio::test]
+async fn replay_cannot_undo_revocation() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let elig = || async { s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap() };
+
+    // Build the PASS envelope once and keep its exact bytes: replaying means
+    // resubmitting THESE bytes after a later revocation.
+    let pass_envelope = {
+        let (auth_id, token_digest): (String, String) = sqlx::query_as(
+            "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') \
+             FROM workload WHERE id = 'ev'",
+        )
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        let payload = aorva_store::signing::ReceiptPayload {
+            accountant: "opacus-rdp".into(),
+            auth_id,
+            delta_fixed: RES_D,
+            evidence_digest: digest.clone(),
+            epsilon_fixed: RES_E,
+            job: "ev".into(),
+            token_digest,
+            verifier_id: "test-verifier".into(),
+            verified_at: std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            verdict: "pass".into(),
+            version: 1,
+        };
+        aorva_store::signing::receipt_envelope_for_test(&verifier, &payload).1
+    };
+    s.record_signed_receipt(&pass_envelope).await.unwrap();
+    assert!(elig().await, "the honest pass unlocks release");
+
+    // A later revocation overrides it.
+    record_test_receipt(&s, &verifier, "ev", &digest, RES_E, RES_D, "revoked")
+        .await
+        .unwrap();
+    assert!(!elig().await, "revocation blocks release");
+
+    // REPLAY the pass byte-for-byte: refused by the unique receipt hash, and
+    // release stays blocked.
+    let err = s.record_signed_receipt(&pass_envelope).await.unwrap_err();
+    assert!(
+        matches!(err, aorva_store::Error::Db(_)),
+        "replayed receipt must be refused, got {err:?}"
+    );
+    assert!(!elig().await, "replay cannot undo revocation");
+
+    // A FRESHLY signed copy with the same OLD timestamp is refused too: the
+    // monotonic verified_at dominates all submissions for the evidence.
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let stale = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id,
+        delta_fixed: RES_D,
+        evidence_digest: digest.clone(),
+        epsilon_fixed: RES_E,
+        job: "ev".into(),
+        token_digest,
+        verifier_id: "test-verifier".into(),
+        verified_at: std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 5,
+        verdict: "pass".into(),
+        version: 1,
+    };
+    let (_canonical, stale_envelope) =
+        aorva_store::signing::receipt_envelope_for_test(&verifier, &stale);
+    let err = s.record_signed_receipt(&stale_envelope).await.unwrap_err();
+    assert!(
+        matches!(err, aorva_store::Error::Invalid),
+        "a stale signed pass must be refused by monotonicity, got {err:?}"
+    );
+    assert!(!elig().await, "stale passes stay blocked");
 }
