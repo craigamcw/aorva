@@ -137,6 +137,39 @@ fn admin_url() -> Option<String> {
     }
 }
 
+/// Ensure LOGIN member roles for the NOLOGIN group roles, so tests exercise
+/// real restricted sessions (mirroring how deployments map credentials).
+async fn ensure_login_memberships(admin_base: &str, db: &str) {
+    let mut conn = sqlx::PgConnection::connect_with(
+        &format!("{}/postgres", admin_base)
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("pg url"),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN \
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_app_session') THEN \
+            CREATE ROLE aorva_app_session LOGIN PASSWORD 'aorva_pw'; \
+          END IF; \
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_verify_session') THEN \
+            CREATE ROLE aorva_verify_session LOGIN PASSWORD 'aorva_pw'; \
+          END IF; \
+         END $$;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!(
+        "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session; \
+         GRANT aorva_app TO aorva_app_session; \
+         GRANT aorva_verify TO aorva_verify_session"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
 /// Resolve the admin database URL; when AORVA_REQUIRE_DB is set (CI), a
 /// missing URL is a hard failure because integration tests must not silently
 /// skip.
@@ -933,7 +966,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 6],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -943,7 +976,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 5,
+        versions_after, 6,
         "re-running install_schema must be a no-op"
     );
 
@@ -1189,11 +1222,14 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
 
     // Restricted (app) credentials: the authoritative reconcile is REFUSED,
     // with or without the correct authorisation, before any state change.
-    let mut c = s.acquire().await.unwrap();
-    sqlx::raw_sql("SET ROLE aorva_app")
-        .execute(&mut *c)
-        .await
-        .unwrap();
+    // Real login session: SET ROLE cannot emulate the definer boundary.
+    ensure_login_memberships(&admin.rsplit_once('/').unwrap().0, &_db).await;
+    let mut c = sqlx::PgConnection::connect(&format!(
+        "postgres://aorva_app_session:aorva_pw@{}:{}/{}",
+        "127.0.0.1", 54329, _db
+    ))
+    .await
+    .expect("app session");
     for auth in [auth_id, ""] {
         let r = sqlx::query(
             "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
@@ -1205,21 +1241,21 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
         .bind(&digest)
         .bind(if auth.is_empty() { None } else { Some(auth_id.to_string()) })
         .bind(if auth.is_empty() { None } else { Some(payload_digest.clone()) })
-        .fetch_optional(&mut *c)
+        .fetch_optional(&mut c)
         .await;
         assert!(r.is_err(), "app-role reconcile must be refused");
     }
-    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
     drop(c);
     assert_eq!(s.state_of("ev").await.unwrap().as_deref(), Some("running"));
 
     // Restricted (verify-boundary) credentials with the signed authorisation:
-    // the authoritative path.
-    let mut c = s.acquire().await.unwrap();
-    sqlx::raw_sql("SET ROLE aorva_verify")
-        .execute(&mut *c)
-        .await
-        .unwrap();
+    // the authoritative path. Real login session.
+    let mut c = sqlx::PgConnection::connect(&format!(
+        "postgres://aorva_verify_session:aorva_pw@{}:{}/{}",
+        "127.0.0.1", 54329, _db
+    ))
+    .await
+    .expect("verify session");
     let r = sqlx::query(
         "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
     )
@@ -1230,21 +1266,22 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     .bind(&digest)
     .bind(auth_id)
     .bind(&payload_digest)
-    .fetch_one(&mut *c)
+    .fetch_one(&mut c)
     .await;
     assert!(
         r.is_ok(),
         "verify-role reconcile with the bound authorisation must succeed: {r:?}"
     );
-    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
+    sqlx::raw_sql("RESET ROLE").execute(&mut c).await.unwrap();
     drop(c);
 
-    // The receipt boundary is equally restricted.
-    let mut c = s.acquire().await.unwrap();
-    sqlx::raw_sql("SET ROLE aorva_app")
-        .execute(&mut *c)
-        .await
-        .unwrap();
+    // The receipt boundary is equally restricted (real app session).
+    let mut c = sqlx::PgConnection::connect(&format!(
+        "postgres://aorva_app_session:aorva_pw@{}:{}/{}",
+        "127.0.0.1", 54329, _db
+    ))
+    .await
+    .expect("app session");
     let r = sqlx::query(
         "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, 'pass') AS recorded",
     )
@@ -1254,10 +1291,9 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     .bind(RES_D as i64)
     .bind("opacus-rdp")
     .bind("verify_evidence.py")
-    .fetch_optional(&mut *c)
+    .fetch_optional(&mut c)
     .await;
     assert!(r.is_err(), "app-role receipts must be refused");
-    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
     drop(c);
     s.record_verification_receipt(
         "ev",
@@ -1273,4 +1309,120 @@ async fn least_privilege_reconcile_restricted_to_verify_boundary() {
     assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     cleanup(&admin, &_db).await;
+}
+
+#[tokio::test]
+async fn authoritative_boundary_enforced_with_real_sessions() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let base = admin.rsplit_once('/').unwrap().0.to_string();
+    let db = fresh_name();
+    {
+        let mut conn = sqlx::PgConnection::connect_with(
+            &format!("{}/postgres", base)
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("pg url"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(&format!(
+            "GRANT CONNECT ON DATABASE {db} TO aorva_app_session, aorva_verify_session"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let url = format!("{}/{}", base, db);
+    let s = Store::connect(&url, 4)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    s.install_schema().await.unwrap();
+    s.seed(1_000_000, 1_000_000, POLICY).await.unwrap();
+    s.reserve("ev", CFG_A, 1_000, 1_000).await.unwrap();
+
+    // Real restricted sessions: login memberships of the NOLOGIN group roles.
+    {
+        let mut conn = sqlx::PgConnection::connect_with(
+            &format!("{}/postgres", base)
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("pg url"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "GRANT aorva_app TO aorva_app_session; GRANT aorva_verify TO aorva_verify_session",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let mut c = sqlx::PgConnection::connect(&format!(
+        "postgres://aorva_app_session:aorva_pw@{}:{}/{}",
+        "127.0.0.1", 54329, db
+    ))
+    .await
+    .expect("app session");
+    // 1. Direct table mutation is refused for the application session.
+    let r = sqlx::query("UPDATE workload SET state = 'committed' WHERE id = 'ev'")
+        .execute(&mut c)
+        .await;
+    assert!(
+        r.is_err(),
+        "app session must not mutate authoritative tables"
+    );
+    let r = sqlx::query("INSERT INTO accounting_event(job_id, event) VALUES ('ev', 'forged')")
+        .execute(&mut c)
+        .await;
+    assert!(r.is_err(), "app session must not insert accounting events");
+
+    // 2. Lifecycle operations go through the granted functions.
+    let state: String =
+        sqlx::query("SELECT reserve_job($1, $2, $3::numeric, $4::numeric) AS state")
+            .bind("app-job")
+            .bind(CFG_A)
+            .bind(100i64)
+            .bind(100i64)
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+            .get("state");
+    assert_eq!(state, "reserved");
+    // Receipt invocation is refused: that boundary belongs to verification.
+    let r = sqlx::query(
+        "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, 'pass') AS recorded",
+    )
+    .bind("app-job")
+    .bind(&"a".repeat(64))
+    .bind(1i64)
+    .bind(1i64)
+    .bind("opacus-rdp")
+    .bind("verify_evidence.py")
+    .fetch_optional(&mut c)
+    .await;
+    assert!(r.is_err(), "app session must not record receipts");
+    drop(c);
+
+    // 3. The verification session cannot mutate tables either.
+    let mut v = sqlx::PgConnection::connect(&format!(
+        "postgres://aorva_verify_session:aorva_pw@{}:{}/{}",
+        "127.0.0.1", 54329, db
+    ))
+    .await
+    .expect("verify session");
+    let r = sqlx::query("DELETE FROM workload WHERE id = 'app-job'")
+        .execute(&mut v)
+        .await;
+    assert!(
+        r.is_err(),
+        "verify session must not mutate authoritative tables"
+    );
+    drop(v);
+
+    cleanup(&base, &db).await;
 }

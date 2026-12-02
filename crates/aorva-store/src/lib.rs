@@ -154,6 +154,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         5,
         include_str!("../../../storage/migrations/005_least_privilege.sql"),
     ),
+    (
+        6,
+        include_str!("../../../storage/migrations/006_authoritative_boundary.sql"),
+    ),
 ];
 
 impl Store {
