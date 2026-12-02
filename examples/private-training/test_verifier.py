@@ -217,6 +217,27 @@ def main() -> int:
         )
         ok &= a8
 
+    # A9 (audit, interval): evidence whose recorded execution STARTS before
+    # the token's issuance must be rejected as post-hoc authorisation, and
+    # timestamps without a timezone are refused outright.
+    tam = make_bundle(honest_op, worker)
+    tam["evidence"]["started_at"] = "2020-01-01T00:00:00Z"
+    tam["evidence"]["finished_at"] = "2020-01-01T00:05:00Z"
+    r = run_verifier(tam, "--mode", "audit", "--operator-key",
+                     honest_op.public_key().public_bytes_raw().hex())
+    a9a = r.returncode != 0 and "FAIL  6" in r.stdout
+    print(("PASS" if a9a else "FAIL"), "A9 audit rejects a run predating its authorisation")
+    ok &= a9a
+
+    tz_bundle = make_bundle(honest_op, worker)
+    tz_bundle["evidence"]["started_at"] = "2026-12-02T00:00:00"
+    tz_bundle["evidence"]["finished_at"] = "2026-12-02T01:00:00"
+    r = run_verifier(tz_bundle, "--mode", "audit", "--operator-key",
+                     honest_op.public_key().public_bytes_raw().hex())
+    a9b = r.returncode != 0 and "FAIL  6" in r.stdout
+    print(("PASS" if a9b else "FAIL"), "A9 audit refuses timezone-less timestamps")
+    ok &= a9b
+
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

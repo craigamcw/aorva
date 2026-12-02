@@ -203,18 +203,34 @@ def main() -> int:
     exp, iat = int(payload.get("exp", 0)), int(payload.get("iat", 0))
     if mode == "audit":
         import datetime  # noqa: PLC0415
+
+        def audit_epoch(ts: str, label: str) -> int:
+            # Timezone requirement: only RFC3339 UTC instants are accepted;
+            # naive timestamps are refused rather than resolved against the
+            # verifying machine's local clock.
+            if not isinstance(ts, str) or not ts.endswith("Z") and ts[-3:].isalpha():
+                raise ValueError(f"{label} lacks an explicit timezone suffix")
+            if not (len(ts) >= 20):
+                raise ValueError(f"{label} is not an RFC3339 timestamp")
+            dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+                raise ValueError(f"{label} is not a UTC instant")
+            return int(dt.timestamp())
+
         try:
-            finished = int(
-                datetime.datetime.fromisoformat(
-                    ev["finished_at"].replace("Z", "+00:00")
-                ).timestamp()
-            )
-        except (KeyError, ValueError):
-            print("FAIL  6 audit requires a parseable finished_at in the authenticated evidence")
+            started = audit_epoch(ev.get("started_at"), "started_at")
+            finished = audit_epoch(ev.get("finished_at"), "finished_at")
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"FAIL  6 audit interval unusable: {exc}")
             return 1
+        # Interval ordering, then the token must COVER the whole execution:
+        # issued before the recorded start (skew-allowed) and unexpired at the
+        # recorded finish. A run starting before its authorisation is post-hoc.
+        interval_ok = started <= finished and iat <= started + 300 and exp > finished
         ok = check(
-            exp > iat and iat <= finished + 300 and exp > finished,
-            f"6 token historically valid at recorded finish (exp={exp}, finish={finished})",
+            interval_ok,
+            f"6 token covers the recorded interval "
+            f"(token=[{iat},{exp}] execution=[{started},{finished}])",
         ) and ok
     else:
         ok = check(
