@@ -1,3 +1,7 @@
-# Persistence reference (not executed)
+# Persistence (executed)
 
-Run `psql -v ON_ERROR_STOP=1 -f storage/schema.sql` on a disposable database. Insert the single domain with policy and caps in fixed-point units. Only trusted operator calls may access functions; direct table access must be excluded in a production deployment. All mutations lock the domain row, then access jobs. A PostgreSQL exception rolls back a transaction; over-cap reconciliation intentionally returns `uncertain` and must be committed, not raised as an error by the client. `release_check` is a decision, not atomic publication. A real Rust/SQLx service, roles, authentication, immutable artifact storage, durable release outbox and integration/concurrency tests are outstanding. Do not deploy with sensitive data.
+`storage/schema.sql` has been executed on PostgreSQL 16.4 (disposable local cluster, Zonky binaries): three tables, three functions, all function semantics verified live. The authoritative accessor is the SQLx store in `crates/aorva-store` with integration tests (`tests/store.rs`) covering idempotency, conflict, over-cap denial, reconciliation, the fail-closed incident freeze, the release-check negative matrix, 100-task concurrent reservations under cap 10, and crash behaviour (open-transaction abort; committed state survives session termination). CI runs the same tests against a PostgreSQL 16 service.
+
+Run locally: `export DATABASE_URL=postgres://postgres@127.0.0.1:54329/postgres` (point at any disposable cluster), then `cargo test -p aorva-store`.
+
+Still outstanding for a production deployment: operator authentication and roles, immutable artifact storage behind `release_check`, a durable release outbox, and deployment validation. Do not deploy with sensitive data. Reconciliation values remain trusted operator inputs.

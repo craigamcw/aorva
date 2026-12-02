@@ -1,0 +1,8 @@
+[package]
+name = "aorva-store"
+version = "0.1.0-alpha.0"
+edition = "2021"
+license = "Apache-2.0"
+[dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }

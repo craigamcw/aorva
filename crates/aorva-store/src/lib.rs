@@ -1,0 +1,268 @@
+//! SQLx-backed authoritative store for the aorva privacy domain.
+//! Experimental: executes the reference schema from storage/schema.sql on the
+//! connected database. Reconciliation values remain trusted operator inputs;
+//! accountant evidence is not validated here. Use only on disposable or
+//! operator-controlled databases with synthetic or approved data.
+#![forbid(unsafe_code)]
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{raw_sql, PgPool, Row};
+
+/// Budget state of a workload, mirroring the SQL domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Reserved,
+    Running,
+    Cancelled,
+    Uncertain,
+    Committed,
+    ChargedUncertain,
+}
+
+fn parse_state(s: &str) -> Result<String, Error> {
+    match s {
+        "reserved" | "running" | "cancelled" | "uncertain" | "committed" | "charged_uncertain" => {
+            Ok(s.to_string())
+        }
+        other => Err(Error::Db(format!("unknown state {other}"))),
+    }
+}
+
+/// Errors are typed at the SQL boundary; anything unmapped is reported verbatim.
+#[derive(Debug)]
+pub enum Error {
+    Invalid,
+    Conflict,
+    Exhausted,
+    Missing,
+    Transition,
+    Db(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Invalid => write!(f, "invalid budget or digest"),
+            Error::Conflict => write!(f, "conflicting retry"),
+            Error::Exhausted => write!(f, "reservation denied (cap or frozen domain)"),
+            Error::Missing => write!(f, "unknown job"),
+            Error::Transition => write!(f, "transition denied"),
+            Error::Db(m) => write!(f, "database error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn pg_i64(v: u64) -> Result<i64, Error> {
+    i64::try_from(v).map_err(|_| Error::Invalid)
+}
+
+fn valid_digest(s: &str) -> Result<(), Error> {
+    if s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+fn map_db(e: sqlx::Error) -> Error {
+    if let sqlx::Error::Database(db) = &e {
+        let msg = db.message().to_string();
+        if msg.contains("invalid budget") {
+            return Error::Invalid;
+        }
+        if msg.contains("conflicting retry") {
+            return Error::Conflict;
+        }
+        if msg.contains("reservation denied") {
+            return Error::Exhausted;
+        }
+        if msg.contains("transition denied") {
+            return Error::Transition;
+        }
+        if msg.contains("query returned no rows") {
+            return Error::Missing;
+        }
+    }
+    Error::Db(e.to_string())
+}
+
+/// Pools connections against one database holding the single population.
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    /// Connect with a bounded pool. Call [`Store::install_schema`] and
+    /// [`Store::seed`] on a fresh database before use.
+    pub async fn connect(url: &str, max_connections: u32) -> sqlx::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .connect(url)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    /// Execute storage/schema.sql if the domain table does not exist yet.
+    pub async fn install_schema(&self) -> sqlx::Result<()> {
+        let exists: bool =
+            sqlx::query("SELECT to_regclass('public.privacy_domain') IS NOT NULL AS ok")
+                .fetch_one(&self.pool)
+                .await?
+                .get("ok");
+        if !exists {
+            raw_sql(include_str!("../../../storage/schema.sql"))
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Bootstrap the single population (operator-controlled, immutable policy).
+    pub async fn seed(&self, cap_e: u64, cap_d: u64, policy: &str) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO privacy_domain (id, policy, cap_e, cap_d)
+             VALUES ('population-v1', $1, $2::numeric, $3::numeric)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(policy)
+        .bind(pg_i64(cap_e)?)
+        .bind(pg_i64(cap_d)?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db)?;
+        Ok(())
+    }
+
+    /// Reserve a workload budget. Idempotent on identical (job, config, budget).
+    pub async fn reserve(
+        &self,
+        job: &str,
+        config_digest: &str,
+        budget_e: u64,
+        budget_d: u64,
+    ) -> Result<String, Error> {
+        valid_digest(config_digest)?;
+        let state: String =
+            sqlx::query("SELECT reserve_job($1, $2, $3::numeric, $4::numeric) AS state")
+                .bind(job)
+                .bind(config_digest)
+                .bind(pg_i64(budget_e)?)
+                .bind(pg_i64(budget_d)?)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_db)?
+                .get("state");
+        parse_state(&state)
+    }
+
+    /// start | cancel | uncertain | charge_uncertain | reconcile.
+    /// `reconcile` takes the trusted reported budget and the artifact digest.
+    pub async fn transition(
+        &self,
+        job: &str,
+        action: &str,
+        reported_e: Option<u64>,
+        reported_d: Option<u64>,
+        artifact: Option<&str>,
+    ) -> Result<String, Error> {
+        if let Some(a) = artifact {
+            valid_digest(a)?;
+        }
+        let re = reported_e.map(pg_i64).transpose()?;
+        let rd = reported_d.map(pg_i64).transpose()?;
+        let state: String =
+            sqlx::query("SELECT transition_job($1, $2, $3::numeric, $4::numeric, $5) AS state")
+                .bind(job)
+                .bind(action)
+                .bind(re)
+                .bind(rd)
+                .bind(artifact)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_db)?
+                .get("state");
+        parse_state(&state)
+    }
+
+    /// Decision only: actual publication must be mediated by controlled
+    /// artifact storage. All mismatch dimensions return false, not errors.
+    pub async fn release_check(
+        &self,
+        job: &str,
+        artifact: &str,
+        config_digest: &str,
+        policy: &str,
+    ) -> Result<bool, Error> {
+        let ok: bool = sqlx::query("SELECT release_check($1, $2, $3, $4) AS ok")
+            .bind(job)
+            .bind(artifact)
+            .bind(config_digest)
+            .bind(policy)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?
+            .get("ok");
+        Ok(ok)
+    }
+
+    /// (spent_e, spent_d, held_e, held_d), parsed from numeric text to u64.
+    pub async fn totals(&self) -> Result<(u64, u64, u64, u64), Error> {
+        let row = sqlx::query(
+            "SELECT spent_e::text AS se, spent_d::text AS sd, held_e::text AS he,
+                    held_d::text AS hd
+             FROM privacy_domain WHERE id = 'population-v1'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?;
+        let numeric = |k: &str| {
+            row.get::<String, _>(k)
+                .parse::<u64>()
+                .map_err(|_| Error::Db("totals parse".into()))
+        };
+        Ok((
+            numeric("se")?,
+            numeric("sd")?,
+            numeric("he")?,
+            numeric("hd")?,
+        ))
+    }
+
+    /// Acquire a dedicated connection for transactions and maintenance.
+    pub async fn acquire(&self) -> sqlx::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.pool.acquire().await
+    }
+
+    /// Clone a handle to the shared pool, for spawning owned concurrent tasks.
+    pub fn pool(&self) -> PgPool {
+        self.pool.clone()
+    }
+
+    /// Wrap an existing pool handle (cheap Arc clone) in a store.
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn state_of(&self, job: &str) -> Result<Option<String>, Error> {
+        let row = sqlx::query("SELECT state FROM workload WHERE id = $1")
+            .bind(job)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_db)?;
+        row.map(|r| parse_state(&r.get::<String, _>("state")))
+            .transpose()
+    }
+
+    pub async fn frozen(&self) -> Result<bool, Error> {
+        let ok: bool = sqlx::query("SELECT frozen FROM privacy_domain WHERE id = 'population-v1'")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?
+            .get("frozen");
+        Ok(ok)
+    }
+}
