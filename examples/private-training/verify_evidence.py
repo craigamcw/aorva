@@ -83,6 +83,14 @@ def main() -> int:
     if len(operator_vk) != 64 or any(c not in "0123456789abcdef" for c in operator_vk):
         print(f"INVALID trusted operator key format: {operator_vk[:16]}...")
         return 2
+    mode = "execution"
+    if "--mode" in args:
+        i = args.index("--mode")
+        mode = args[i + 1]
+        del args[i : i + 2]
+    if mode not in ("execution", "audit"):
+        print(f"UNKNOWN mode {mode!r}: execution | audit")
+        return 2
     paths = [a for a in args if not a.startswith("--")]
     if not paths:
         print("USAGE: verify_evidence.py <bundle.json> --operator-key <hex>")
@@ -146,10 +154,36 @@ def main() -> int:
     )
     ok = check(fixed == int(ev["epsilon_fixed"]), f"5 quantisation == epsilon_fixed {fixed}") and ok
 
-    # 6. token expiry against wall-clock time.
+    # 6. validity window, mode-dependent.
+    # execution: the token must be valid right now (this is what the store
+    # enforces; a verifier checking a live pipeline runs this mode).
+    # audit: RETROSPECTIVE validity at the recorded execution time: the token
+    # must have covered the interval in which the run finished. A long-expired
+    # token may still be valid evidence for an audit of a completed run; a
+    # valid-looking token dated AFTER the run must be rejected (post-hoc
+    # authorisation forgery).
     now = int(time.time())
     exp, iat = int(payload.get("exp", 0)), int(payload.get("iat", 0))
-    ok = check(exp > iat and now < exp, f"6 token within validity window (exp={exp}, now={now})") and ok
+    if mode == "audit":
+        import datetime  # noqa: PLC0415
+        try:
+            finished = int(
+                datetime.datetime.fromisoformat(
+                    ev["finished_at"].replace("Z", "+00:00")
+                ).timestamp()
+            )
+        except (KeyError, ValueError):
+            print("FAIL  6 audit requires a parseable finished_at in the authenticated evidence")
+            return 1
+        ok = check(
+            exp > iat and iat <= finished + 300 and exp > finished,
+            f"6 token historically valid at recorded finish (exp={exp}, finish={finished})",
+        ) and ok
+    else:
+        ok = check(
+            exp > iat and now < exp and iat <= now + 300,
+            f"6 token within execution-time validity window (exp={exp}, now={now})",
+        ) and ok
 
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

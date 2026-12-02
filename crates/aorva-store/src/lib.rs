@@ -113,6 +113,9 @@ pub struct Store {
     operator_vk: Option<ed25519_dalek::VerifyingKey>,
 }
 
+/// Wall-clock allowance for token dating at the execution boundary.
+pub const TOKEN_CLOCK_SKEW_SECS: u64 = 300;
+
 /// Versioned schema migrations, applied in ascending order by
 /// [`Store::install_schema`]. New DDL lands as the next numbered file.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -346,6 +349,12 @@ impl Store {
         }
         if now >= payload.exp {
             return Err(Error::Expired);
+        }
+        // Execution-time clock discipline: a token dated in the future beyond
+        // a small skew allowance is refused outright (audit-time inspection of
+        // such tokens happens in the verifier, not here).
+        if payload.iat > now + TOKEN_CLOCK_SKEW_SECS {
+            return Err(Error::Invalid);
         }
         // Byte-exact canonical input required: the signed, hashed and stored
         // bytes are one and the same sequence. Parse-equivalent but

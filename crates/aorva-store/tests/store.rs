@@ -839,3 +839,61 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
     cleanup(&a, &db).await;
     cleanup(&a, &db2).await;
 }
+
+#[tokio::test]
+async fn future_dated_tokens_rejected() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
+
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    s.transition("ev", "start", None, None, None).await.unwrap();
+
+    // Token dated in the future beyond clock skew: rejected at execution time.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token_far = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: worker_vk.clone(),
+            iat: now + 3600,
+            exp: now + 7200,
+            auth_id: "future-auth".into(),
+        },
+    );
+    let ev = aorva_store::signing::Evidence {
+        auth_id: "future-auth".into(),
+        job: "ev".into(),
+        run_id: "future-run".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "test-fixture".into(),
+        epsilon_estimate: RES_E.to_string(),
+        epsilon_fixed: RES_E,
+        delta_fixed: RES_D,
+    };
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&ev);
+    let sig = aorva_store::signing::sign_evidence(&worker, &ev);
+    assert!(matches!(
+        s.reconcile_with_evidence("ev", &token_far, &canonical, &sig)
+            .await,
+        Err(Error::Invalid)
+    ));
+}

@@ -114,6 +114,35 @@ def main() -> int:
     print(("PASS" if a3 else "FAIL"), "A3 honest bundle passes trust-root checks")
     ok &= a3
 
+    # A4 (audit mode): a token dated AFTER the recorded run must be rejected
+    # as post-hoc authorisation, while an expired-but-contemporary token must
+    # still verify historically.
+    post_op = honest_op
+    now = int(time.time())
+    payload = {
+        "auth_id": "post-hoc",
+        "cap_d": 1000,
+        "cap_e": 1000,
+        "config_digest": "a" * 64,
+        "exp": now + 600,  # valid NOW, but dated after the run ended
+        "iat": now - 10,
+        "job": "test-job",
+        "policy": "policy-a",
+        "worker_key": worker.public_key().public_bytes_raw().hex(),
+    }
+    payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    sig_op = post_op.sign(payload_bytes)
+    post_bundle = json.loads(json.dumps(bundle))
+    post_bundle["token"] = f"aorva1.{b64u(payload_bytes)}.{b64u(sig_op)}"
+    post_bundle["operator_vk_hex"] = post_op.public_key().public_bytes_raw().hex()
+    # evidence finished_at is in the past (2026-12-02), token iat = now:
+    # audit must reject this re-signed authorisation.
+    r = run_verifier(post_bundle, "--mode", "audit", "--operator-key",
+                     post_op.public_key().public_bytes_raw().hex())
+    a4 = r.returncode != 0 and "FAIL  6" in r.stdout
+    print(("PASS" if a4 else "FAIL"), "A4 audit rejects post-hoc (after-the-run) authorisation")
+    ok &= a4
+
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
