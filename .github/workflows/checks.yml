@@ -22,6 +22,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace
+
+  binding-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet cryptography opacus
+      - run: pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python examples/private-training/run_binding_pipeline.py
   model:
     runs-on: ubuntu-latest
     steps:

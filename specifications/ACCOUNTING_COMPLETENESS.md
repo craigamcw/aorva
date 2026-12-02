@@ -59,7 +59,9 @@ either matches the charged state or returns false.
   examples/private-training/verify_evidence.py (Python cryptography + Opacus) checks
   both signatures AND recomputes the epsilon estimate from the evidence parameters
   alone: 8.73182993236997, reproduced exactly, with the ceil-at-1e-9 quantisation.
-  Residual scope: production Python worker adapter, token expiry and key rotation.
+  The production pipeline (examples/private-training/run_binding_pipeline.py) runs
+  this chain end to end in CI against a real Opacus training run.
+  Residual scope: token expiry and key rotation.
 - A4 (declared caps are caps). The reservation r[j] declared at reserve time is an
   upper bound on the privacy loss any execution of that workload can cause. For the
   MVP this is an operator-supplied input on the mechanism line (Opacus with declared

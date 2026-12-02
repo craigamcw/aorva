@@ -1,0 +1,28 @@
+{
+  "token": "aorva1.eyJjYXBfZCI6MTAwMDAwMDAwMDAwMDAsImNhcF9lIjoxMDAwMDAwMDAwMCwiY29uZmlnX2RpZ2VzdCI6IjZiMDAzMTJmZjk0M2Q5MDhjMTkwNTBhNjk2NzRkYmNkMTZjZjY5M2UyMjI1YzAzMDIwMDYxNTZjY2YzMmI4NzQiLCJpYXQiOjE3OTYyMjg2NjAsImpvYiI6InByb2QtcnVuIiwicG9saWN5IjoicG9saWN5LWEiLCJ3b3JrZXJfa2V5IjoiNWU0NjM3YjhkMjMzMDgwM2NiMDAyNzdiYTYyZmRkYTljMTBmZWRjNDE0ZmJmNjc3ZmVmNzhjYzhjMzRhNzRiNiJ9.nCTEWeKUDzQZJrBNJkAqzIsMj2oY4RVQmVQI5rz-KvLUUbfiwWNn57DwmAgcwvtFKctMstaVTJMz_ysr1E6UBg",
+  "operator_vk_hex": "94bca19d311d35e871e4f06b933aea72feba9a6767601b5e65c5bdfab41f9ea4",
+  "worker_vk_hex": "5e4637b8d2330803cb00277ba62fdda9c10fedc414fbf677fef78cc8c34a74b6",
+  "canonical_b64": {
+    "note": "canonical bytes covered by the worker signature",
+    "b64": "eyJhY2NvdW50YW50Ijoib3BhY3VzLXJkcCIsImFydGlmYWN0IjoiYzk5ZjBkODQ1ZDM4MjIwZjMxYTdmN2E2MWEzNWVkMWRhYWVjZjgyMjI3YjM4NmNmMzJiNWJiZThkNGI2YTY5ZiIsImNvbmZpZ19kaWdlc3QiOiI2YjAwMzEyZmY5NDNkOTA4YzE5MDUwYTY5Njc0ZGJjZDE2Y2Y2OTNlMjIyNWMwMzAyMDA2MTU2Y2NmMzJiODc0IiwiZGVsdGFfZml4ZWQiOjEwMDAwMDAwMDAwMDAwLCJlcHNpbG9uX2VzdGltYXRlIjoiOC43MzE4Mjk5MzIzNjk5NyIsImVwc2lsb25fZml4ZWQiOjg3MzE4Mjk5MzMsImZpbmlzaGVkX2F0IjoiMjAyNi0xMi0wMlQxNjoyNDoyOFoiLCJqb2IiOiJwcm9kLXJ1biIsIm5vaXNlX211bHRpcGxpZXIiOiIwLjgiLCJydW5faWQiOiJwcm9kLTQyLTE3OTYyMjg2NjAiLCJzYW1wbGVfcmF0ZSI6IjAuMDUiLCJzZWVkIjo0Miwic3RhcnRlZF9hdCI6IjIwMjYtMTItMDJUMTY6MjQ6MjBaIiwic3RlcHMiOjIwMH0"
+  },
+  "worker_sig_hex": "02e162bf53bcf7001c8537aa84dbd6eabd35785a0a6e6c1e5cf7d4b743e10a5255f1e3b1e3c1a9807ef5b6b5566de6dcedb38815c233d2c4d7d7f5f5cf76160e",
+  "evidence_digest_hex": "47137e0ba21004c1b63e8214a745661637e2ea8f4ca3362bd478730736cce6b5",
+  "evidence": {
+    "accountant": "opacus-rdp",
+    "artifact": "c99f0d845d38220f31a7f7a61a35ed1daaecf82227b386cf32b5bbe8d4b6a69f",
+    "config_digest": "6b00312ff943d908c19050a69674dbcd16cf693e2225c0302006156ccf32b874",
+    "delta_fixed": 10000000000000,
+    "epsilon_estimate": "8.73182993236997",
+    "epsilon_fixed": 8731829933,
+    "finished_at": "2026-12-02T16:24:28Z",
+    "job": "prod-run",
+    "noise_multiplier": "0.8",
+    "run_id": "prod-42-1796228660",
+    "sample_rate": "0.05",
+    "seed": 42,
+    "started_at": "2026-12-02T16:24:20Z",
+    "steps": 200
+  },
+  "db_url": "postgres://postgres@127.0.0.1:54329/aorva_e2e_2985642_18ed7c73125de328"
+}

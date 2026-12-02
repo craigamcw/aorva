@@ -1,0 +1,167 @@
+//! Operator CLI for the aorva store: bootstrap, reserve, start, reconcile.
+//!
+//! The reconciliation subcommand walks the full verified execution-binding
+//! chain (operator start token -> pinned worker key -> worker evidence) and
+//! exists so language-agnostic worker pipelines (Python today) never touch raw
+//! SQL: every path into the store runs through the same verified functions the
+//! tests exercise.
+//!
+//! Subcommands:
+//!   bootstrap <MAIN_URL> <CAP_E> <CAP_D> <POLICY>   create + schema + seed; prints DB=<URL>
+//!   reserve   <DB_URL> <JOB> <CFG> <E> <D>
+//!   start     <DB_URL> <JOB>
+//!   reconcile <DB_URL> <JOB> <TOKEN> <OPERATOR_VK_HEX> <EVIDENCE_FILE> <SIG_HEX>
+//!
+//! Prints one line: aorva-<op> state=<...> on success; exits 1 with the error
+//! on failure. Databases left behind are the caller's to drop (disposable
+//! clusters only).
+
+use aorva_store::signing::{verify_start_token, vk_from_hex};
+use aorva_store::Store;
+use sqlx::Connection as _;
+
+fn db_url_of(main: &str, name: &str) -> String {
+    format!("{}/{}", main.rsplit_once('/').unwrap_or((main, "")).0, name)
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [cmd, main, cap_e, cap_d, policy] if cmd == "bootstrap" => {
+            run_bootstrap(main, cap_e, cap_d, policy).await
+        }
+        [cmd, url, job, cfg, e, d] if cmd == "reserve" => run_reserve(url, job, cfg, e, d).await,
+        [cmd, url, job] if cmd == "start" => run_start(url, job).await,
+        [cmd, main, target] if cmd == "drop" => run_drop(main, target).await,
+        [cmd, url, job, token, operator_vk, evidence_file, sig_hex] if cmd == "reconcile" => {
+            run_reconcile(url, job, token, operator_vk, evidence_file, sig_hex).await
+        }
+        _ => Err("usage: aorva_cli bootstrap|reserve|start|reconcile|drop ...".to_string()),
+    };
+    match result {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("aorva_cli error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_bootstrap(main: &str, cap_e: &str, cap_d: &str, policy: &str) -> Result<(), String> {
+    let cap_e: u64 = cap_e.parse().map_err(|_| "bad cap_e".to_string())?;
+    let cap_d: u64 = cap_d.parse().map_err(|_| "bad cap_d".to_string())?;
+    let name = format!(
+        "aorva_e2e_{}_{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let mut conn = sqlx::PgConnection::connect_with(
+        &main
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|e| e.to_string())?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let url = db_url_of(main, &name);
+    let s = Store::connect(&url, 4).await.map_err(|e| e.to_string())?;
+    s.install_schema().await.map_err(|e| e.to_string())?;
+    s.seed(cap_e, cap_d, policy)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("DB={url}");
+    Ok(())
+}
+
+async fn run_reserve(url: &str, job: &str, cfg: &str, e: &str, d: &str) -> Result<(), String> {
+    let e: u64 = e.parse().map_err(|_| "bad e".to_string())?;
+    let d: u64 = d.parse().map_err(|_| "bad d".to_string())?;
+    let s = Store::connect(url, 4)
+        .await
+        .map_err(|err| err.to_string())?;
+    let state = s
+        .reserve(job, cfg, e, d)
+        .await
+        .map_err(|err| err.to_string())?;
+    println!("aorva-reserve state={state}");
+    Ok(())
+}
+
+async fn run_start(url: &str, job: &str) -> Result<(), String> {
+    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
+    let state = s
+        .transition(job, "start", None, None, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("aorva-start state={state}");
+    Ok(())
+}
+
+async fn run_reconcile(
+    url: &str,
+    job: &str,
+    token: &str,
+    operator_vk: &str,
+    evidence_file: &str,
+    sig_hex: &str,
+) -> Result<(), String> {
+    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
+    // chain pre-check to surface a human-readable failure before reconcile
+    let _ = verify_start_token(token, &vk_from_hex(operator_vk).map_err(|e| e.to_string())?)
+        .map_err(|_| "start token failed operator verification".to_string())?;
+    let evidence_bytes =
+        std::fs::read(evidence_file).map_err(|_| format!("cannot read {evidence_file}"))?;
+    let state = s
+        .reconcile_with_evidence(job, token, &evidence_bytes, &hex_dec(sig_hex)?, operator_vk)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("aorva-reconcile state={state}");
+    Ok(())
+}
+
+async fn run_drop(main: &str, target_url: &str) -> Result<(), String> {
+    let name = target_url
+        .rsplit_once('/')
+        .map(|x| x.1)
+        .unwrap_or(target_url)
+        .to_string();
+    let mut conn = sqlx::PgConnection::connect_with(
+        &main
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|e| e.to_string())?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::raw_sql(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{name}';"
+    ))
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {name}"))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("aorva-drop database={name}");
+    Ok(())
+}
+
+fn hex_dec(s: &str) -> Result<Vec<u8>, String> {
+    if !s.len().is_multiple_of(2)
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("bad hex signature".to_string());
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}

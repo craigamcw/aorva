@@ -55,10 +55,12 @@ gate decision checks negative-tested). Execution binding landed 2026-12-02 (comm
 22911d1+): operator-signed start tokens, worker-signed canonical evidence, reconcile
 through the verified chain, and a cross-language verifier that recomputes the epsilon
 estimate from the evidence parameters alone (exact match on the recorded Opacus run).
-What remains: production Python worker adapter, token expiry and key rotation,
-checkpoint digests from controlled storage.
-Done when: the production adapter produces the chain in CI, not only in the test
-harness.
+The production adapter (run_binding_pipeline.py) now produces the chain in CI
+(binding-e2e job): real Opacus training, worker-signed evidence, store-verified
+reconcile, independent recomputation.
+Done when (met 2026-12-02): the production adapter produces the chain in CI.
+What remains: token expiry and rotation; checkpoint digests from controlled
+storage.
 
 ### T2. Compliance receipts (regulatory article -> predicate -> signed artifact)
 
