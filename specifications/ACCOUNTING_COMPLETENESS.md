@@ -250,6 +250,30 @@ vectors (the verifier's worker-signature check was restored after the
 adversarial suite caught its absence); CI hard-fails silently skipped database
 tests. Interface-level enforcement is tabulated in docs/INTERFACE_MATRIX.md.
 
+## 7b. Third hardening sprint (2026-12-02)
+
+The persistence layer holds the boundary, not the roles alone: runtime roles
+hold no direct table mutations (SELECT only), every privileged function is
+revoked from PUBLIC, is owned by a dedicated non-login role and runs as
+SECURITY DEFINER with a hardened search path, and the reconcile restriction
+keys on session_user. Permission validation now happens over REAL restricted
+login sessions (mutation denial, unauthorised invocation, legitimate
+lifecycle). The binding validates the full claim set (config digest, policy,
+cap coverage) atomically at start, so an execution whose authorisation does
+not cover its reservation never enters running state. Receipts carry identity
+and revision semantics (a later fail or revocation overrides a pass) and their
+recomputed bounds must agree with the reservation and the reconciled values
+before release. The verifier produces a structured, authenticated receipt
+(version 1, Ed25519 over canonical receipt bytes) that the consuming boundary
+verifies against its own trusted key before recording; the signature and
+verifier key persist for the transparency ledger programme. Audit mode checks
+the complete recorded execution interval with UTC-timezone discipline. The
+migration runner takes an advisory lock so concurrent startups serialise.
+Consume-of-authorisation is an accounting control: it does not, by itself,
+prevent physical execution replay, which requires enforcement in the execution
+environment; claims that suggested otherwise were corrected in code comments
+and docs/INTERFACE_MATRIX.md.
+
 ## 8. Next steps
 
 1. T1 execution binding (signed worker identity) is now enforced as a mechanism
