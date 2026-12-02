@@ -76,8 +76,7 @@ async fn main() {
     println!("[2] schema installed in database {name}");
 
     s.reserve("ev", CFG, RES_E, RES_D).await.unwrap();
-    s.transition("ev", "start", None, None, None).await.unwrap();
-    println!("[3] reserved and started");
+    println!("[2] reserved");
 
     let token = mint_start_token(
         &operator,
@@ -95,9 +94,14 @@ async fn main() {
     );
     let payload = verify_start_token(&token, &operator.verifying_key()).expect("token verify");
     println!(
-        "[4] operator token verified: job={} worker={}",
+        "[3] operator token verified: job={} worker={}",
         payload.job, payload.worker_key
     );
+    // Execution START binds the authorisation atomically; reconciliation must
+    // settle the SAME signed authorisation.
+    let running = s.start_execution("ev", &token).await.expect("bind");
+    assert_eq!(running, "running");
+    println!("[4] execution authorisation bound (auth_id {AUTH_ID})");
 
     let evidence = aorva_store::signing::Evidence {
         auth_id: AUTH_ID.into(),

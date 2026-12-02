@@ -31,6 +31,7 @@ const POLICY: &str = "policy-a";
 const RES_E: u64 = 12_000_000_000;
 const RES_D: u64 = 12_000_000_000_000;
 const AUTH_ID_TEST: &str = "claims-auth-0001";
+const WK22: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 /// Reconcile through the verified evidence chain with freshly generated demo
 /// keys (tests are the operator; the operator key and worker key are minted
@@ -74,6 +75,7 @@ async fn chain_reconcile(
             auth_id: auth_id.clone(),
         },
     );
+    s.start_execution(job, &token).await?;
     let evidence = Evidence {
         auth_id: auth_id.clone(),
         job: job.into(),
@@ -95,6 +97,37 @@ async fn chain_reconcile(
     let sig = signing::sign_evidence(&worker, &evidence);
     s.reconcile_with_evidence(job, &token, &canonical, &sig)
         .await
+}
+
+/// Mint a well-formed operator token for a test scenario (now-relative dates,
+/// unique auth id per job) and return it WITHOUT binding.
+async fn mint_token(
+    operator: &SigningKey,
+    job: &str,
+    config: &str,
+    policy: &str,
+    worker_vk: &str,
+    auth_id: &str,
+) -> String {
+    use aorva_store::signing::{self, StartTokenPayload};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    signing::mint_start_token(
+        operator,
+        &StartTokenPayload {
+            job: job.into(),
+            config_digest: config.into(),
+            cap_e: 1,
+            cap_d: 1,
+            policy: policy.into(),
+            worker_key: worker_vk.to_string(),
+            iat: now - 1,
+            exp: now + 600,
+            auth_id: auth_id.into(),
+        },
+    )
 }
 
 fn admin_url() -> Option<String> {
@@ -183,10 +216,8 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     assert_eq!(s.reserve("b", CFG_B, 6, 0).await.unwrap(), "reserved");
     assert_eq!(s.totals().await.unwrap(), (0, 0, 10, 4));
 
-    assert_eq!(
-        s.transition("a", "start", None, None, None).await.unwrap(),
-        "running"
-    );
+    // No unsigned execution start: binding through the verified chain below
+    // is the only way a job reaches running.
     assert!(matches!(
         s.transition("a", "start", None, None, None).await,
         Err(Error::Transition)
@@ -207,10 +238,10 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
     assert_eq!(s.totals().await.unwrap(), (4, 4, 6, 0));
     assert_eq!(s.state_of("a").await.unwrap().as_deref(), Some("committed"));
 
-    // Unknown job and malformed digest fail closed at the boundary.
+    // Unknown job fails closed; 'start' itself is denied before any lookup.
     assert!(matches!(
         s.transition("zz", "start", None, None, None).await,
-        Err(Error::Missing)
+        Err(Error::Transition)
     ));
     assert!(matches!(
         s.reserve("q", "not-a-digest", 1, 1).await,
@@ -223,10 +254,9 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
         "cancelled"
     );
     assert_eq!(s.totals().await.unwrap(), (4, 4, 0, 0));
-    assert!(matches!(
-        s.transition("b", "start", None, None, None).await,
-        Err(Error::Transition)
-    ));
+    // A cancelled job cannot bind an execution authorisation.
+    let tok_b = mint_token(&operator, "b", CFG_B, POLICY, WK22, "bind-b-cancelled").await;
+    assert!(s.start_execution("b", &tok_b).await.is_err());
 
     cleanup(&admin, &_db).await;
 }
@@ -241,7 +271,6 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
 
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     s.reserve("b", CFG_B, 2, 2).await.unwrap();
-    s.transition("a", "start", None, None, None).await.unwrap();
 
     // Reported bound above the job's reserved cap: the incident converts the
     // job to uncertain, freezes the domain and returns a state, not an error.
@@ -290,7 +319,6 @@ async fn release_gate_negative_matrix() {
     s.reserve("a", CFG_A, 4, 4).await.unwrap();
     // Uncommitted job: release denied regardless of digests.
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
-    s.transition("a", "start", None, None, None).await.unwrap();
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     chain_reconcile(&s, operator.clone(), "a", CFG_A, POLICY, 4, 4, ART_OK)
         .await
@@ -425,7 +453,10 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
-    s.transition("ev", "start", None, None, None).await.unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let token = aorva_store::signing::mint_start_token(
         &operator,
         &aorva_store::signing::StartTokenPayload {
@@ -435,11 +466,12 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
             cap_d: RES_D,
             policy: POLICY.into(),
             worker_key: worker_vk.clone(),
-            iat: 0,
-            exp: 1796233341,
+            iat: now_secs - 1,
+            exp: now_secs + 3600,
             auth_id: AUTH_ID_TEST.into(),
         },
     );
+    s.start_execution("ev", &token).await.unwrap();
 
     let evidence = aorva_store::signing::Evidence {
         auth_id: AUTH_ID_TEST.into(),
@@ -471,11 +503,6 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
     assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, 0, 0));
     assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
-    // Negatives, each on its own fresh reservation with its own token.
-    for job in ["n1", "n2", "n3", "n4", "n5"] {
-        s.reserve(job, CFG_A, RES_E, RES_D).await.unwrap();
-        s.transition(job, "start", None, None, None).await.unwrap();
-    }
     let tok_n = |job: &str| {
         aorva_store::signing::mint_start_token(
             &operator,
@@ -487,11 +514,23 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
                 policy: POLICY.into(),
                 worker_key: worker_vk.clone(),
                 iat: 0,
-                exp: 1796233341,
-                auth_id: AUTH_ID_TEST.into(),
+                exp: std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 600,
+                auth_id: format!("{AUTH_ID_TEST}-{job}"),
             },
         )
     };
+
+    // Negatives, each on its own fresh reservation, bound with the exact
+    // token the negative reconcile presents (deterministic payload bytes make
+    // repeated minting byte-identical, so the binding match still holds).
+    for job in ["n1", "n2", "n3", "n4", "n5"] {
+        s.reserve(job, CFG_A, RES_E, RES_D).await.unwrap();
+        s.start_execution(job, &tok_n(job)).await.unwrap();
+    }
 
     // n1: single flipped byte in the canonical evidence breaks the signature.
     let mut tampered = canonical.clone();
@@ -577,14 +616,15 @@ async fn unsigned_reconcile_denied_and_release_requires_evidence() {
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
-    s.transition("ev", "start", None, None, None).await.unwrap();
-    // ev2 is reserved and started BEFORE the incident below: a frozen domain
-    // admits no new reservations or starts, but clean reconciliation of
-    // already-running jobs remains possible (SQL gates start, not reconcile).
+    // ev's execution is bound through the verified chain; the direct SQL
+    // probe below presents NO authorisation, which takes the incident branch.
+    let tok_ev = mint_token(&operator, "ev", CFG_A, POLICY, WK22, "unsigned-ev").await;
+    s.start_execution("ev", &tok_ev).await.unwrap();
+    // ev2 is reserved and reconciled BEFORE the incident below: a frozen
+    // domain admits no new reservations, starts or bindings, but its effect
+    // on already-committed jobs is settled history (SQL gates start, not
+    // reconcile).
     s.reserve("ev2", CFG_A, RES_E, RES_D).await.unwrap();
-    s.transition("ev2", "start", None, None, None)
-        .await
-        .unwrap();
 
     // Phase 2 (before the incident): the verified chain is the only committed
     // path, and release stays tied to a persisted evidence digest: strip the
@@ -651,10 +691,12 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
     let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
     let worker = SigningKey::from_bytes(&[0x22; 32]);
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
-    s.transition("ev", "start", None, None, None).await.unwrap();
-
     let mint = |cap_e: u64, cap_d: u64, policy: &str| {
         aorva_store::signing::mint_start_token(
             &operator,
@@ -665,12 +707,19 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
                 cap_d,
                 policy: policy.into(),
                 worker_key: worker_vk.clone(),
-                iat: 0,
-                exp: 1796233341,
+                iat: now_secs - 1,
+                exp: now_secs + 600,
                 auth_id: AUTH_ID_TEST.into(),
             },
         )
     };
+    // Bind with the well-formed authorisation; the negatives that follow
+    // reconcile with semantically wrong tokens (rejected on their claims
+    // defect, which is checked before the binding match). The final positive
+    // reconcile reuses this exact token.
+    let base = mint(RES_E, RES_D, POLICY);
+    s.start_execution("ev", &base).await.unwrap();
+
     let evidence = |auth: &str, eps_fixed: u64, d_fixed: u64| aorva_store::signing::Evidence {
         auth_id: auth.into(),
         job: "ev".into(),
@@ -822,7 +871,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2],
+        vec![1, 2, 3],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -832,7 +881,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 2,
+        versions_after, 3,
         "re-running install_schema must be a no-op"
     );
 
@@ -851,9 +900,9 @@ async fn future_dated_tokens_rejected() {
     let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
 
     s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
-    s.transition("ev", "start", None, None, None).await.unwrap();
 
-    // Token dated in the future beyond clock skew: rejected at execution time.
+    // Token dated in the future beyond clock skew: rejected at execution time
+    // before any database access (the same check guards binding at start).
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -896,4 +945,31 @@ async fn future_dated_tokens_rejected() {
             .await,
         Err(Error::Invalid)
     ));
+}
+
+#[tokio::test]
+async fn execution_requires_bound_authorisation() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+
+    // Plain start without a bound authorisation must not be an execution path.
+    assert!(s.transition("ev", "start", None, None, None).await.is_err());
+
+    // Binding is the execution path: it verifies the operator token and
+    // consumes the authorisation exactly once.
+    let worker_vk = WK22;
+    let tok = mint_token(&operator, "ev", CFG_A, POLICY, worker_vk, "exec-auth-1").await;
+    assert_eq!(s.start_execution("ev", &tok).await.unwrap(), "running");
+
+    // Execution replay: a SECOND bind (same token) is refused at the state and
+    // authorisation checks; a distinct token for the same job is refused
+    // because the authorisation is already bound. Duplicate settlement remains
+    // a separate invariant handled by the one-way reconcile.
+    assert!(s.start_execution("ev", &tok).await.is_err());
+    let tok_other = mint_token(&operator, "ev", CFG_A, POLICY, worker_vk, "exec-auth-2").await;
+    assert!(s.start_execution("ev", &tok_other).await.is_err());
 }

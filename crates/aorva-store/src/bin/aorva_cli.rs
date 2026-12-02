@@ -32,7 +32,7 @@ async fn main() {
             run_bootstrap(main, cap_e, cap_d, policy).await
         }
         [cmd, url, job, cfg, e, d] if cmd == "reserve" => run_reserve(url, job, cfg, e, d).await,
-        [cmd, url, job] if cmd == "start" => run_start(url, job).await,
+        [cmd, url, job, token] if cmd == "bind" => run_bind(url, job, token).await,
         [cmd, main, target] if cmd == "drop" => run_drop(main, target).await,
         [cmd, url, job, token, evidence_file, sig_hex] if cmd == "reconcile" => {
             run_reconcile(url, job, token, evidence_file, sig_hex).await
@@ -97,10 +97,23 @@ async fn run_reserve(url: &str, job: &str, cfg: &str, e: &str, d: &str) -> Resul
     Ok(())
 }
 
-async fn run_start(url: &str, job: &str) -> Result<(), String> {
-    let s = Store::connect(url, 4).await.map_err(|e| e.to_string())?;
+async fn run_bind(url: &str, job: &str, token: &str) -> Result<(), String> {
+    // The trust root comes from trusted configuration (environment of THIS
+    // process), never from caller arguments; binding is the authorisation
+    // event, so it verifies the token exactly as reconciliation does.
+    let operator_vk = std::env::var("AORVA_OPERATOR_VK_HEX")
+        .map_err(|_| "AORVA_OPERATOR_VK_HEX not set: operator trust root missing".to_string())?;
+    let s = Store::connect_with_config(
+        url,
+        4,
+        &StoreConfig {
+            operator_vk_hex: operator_vk.clone(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let state = s
-        .transition(job, "start", None, None, None)
+        .start_execution(job, token)
         .await
         .map_err(|e| e.to_string())?;
     println!("aorva-start state={state}");

@@ -113,6 +113,21 @@ pub struct Store {
     operator_vk: Option<ed25519_dalek::VerifyingKey>,
 }
 
+/// Shared execution-time token window checks: internal window consistency,
+/// expiry, and future-dating beyond clock skew.
+fn validate_window(payload: &signing::StartTokenPayload, now: u64) -> Result<(), Error> {
+    if payload.exp <= payload.iat {
+        return Err(Error::Invalid);
+    }
+    if now >= payload.exp {
+        return Err(Error::Expired);
+    }
+    if payload.iat > now + TOKEN_CLOCK_SKEW_SECS {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 /// Wall-clock allowance for token dating at the execution boundary.
 pub const TOKEN_CLOCK_SKEW_SECS: u64 = 300;
 
@@ -126,6 +141,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         2,
         include_str!("../../../storage/migrations/002_evidence_digest_format.sql"),
+    ),
+    (
+        3,
+        include_str!("../../../storage/migrations/003_execution_authorisation.sql"),
     ),
 ];
 
@@ -286,10 +305,56 @@ impl Store {
         if action == "reconcile" {
             return Err(Error::Invalid);
         }
-        self.do_transition(job, action, reported_e, reported_d, artifact, None)
-            .await
+        if action == "start" {
+            // Execution REQUIRES a bound, operator-signed authorisation (see
+            // start_execution). A plain start would decouple the state
+            // machine from the authorisation the reconciliation later settles.
+            return Err(Error::Transition);
+        }
+        self.do_transition(
+            job, action, reported_e, reported_d, artifact, None, None, None,
+        )
+        .await
     }
 
+    /// Atomically bind a UNIQUE execution authorisation to a reserved
+    /// workload and move it to running. The operator-signed token is verified
+    /// against the configured trust root at binding time; its canonical
+    /// payload digest is persisted, and reconciliation must present the SAME
+    /// authorisation (auth_id + payload digest) to settle. Distinct
+    /// invariants: binding is consumed exactly once (execution replay is
+    /// impossible); settlement stays one-way (duplicate settlement is
+    /// impossible for committed jobs). Repeated EXECUTION therefore requires
+    /// a fresh reservation and a fresh authorisation, and is covered by the
+    /// budget caps.
+    pub async fn start_execution(&self, job: &str, token: &str) -> Result<String, Error> {
+        let Some(operator_vk) = self.operator_vk else {
+            return Err(Error::NotConfigured);
+        };
+        let (payload, payload_bytes) = signing::verify_start_token_full(token, &operator_vk)?;
+        if payload.job != job || payload.auth_id.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        validate_window(&payload, now)?;
+        let token_digest = signing::digest_hex(&payload_bytes);
+        let state: String = sqlx::query("SELECT bind_execution($1, $2, $3) AS state")
+            .bind(job)
+            .bind(&payload.auth_id)
+            .bind(&token_digest)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?
+            .get("state");
+        parse_state(&state)
+    }
+
+    // do_transition mirrors SQL transition_job's parameter list 1:1; grouping
+    // into a struct would add churn without changing the boundary contract.
+    #[allow(clippy::too_many_arguments)]
     async fn do_transition(
         &self,
         job: &str,
@@ -298,24 +363,29 @@ impl Store {
         reported_d: Option<u64>,
         artifact: Option<&str>,
         evidence_digest: Option<&str>,
+        bound_auth_id: Option<&str>,
+        bound_token_digest: Option<&str>,
     ) -> Result<String, Error> {
         if let Some(a) = artifact {
             valid_digest(a)?;
         }
         let re = reported_e.map(pg_i64).transpose()?;
         let rd = reported_d.map(pg_i64).transpose()?;
-        let state: String =
-            sqlx::query("SELECT transition_job($1, $2, $3::numeric, $4::numeric, $5, $6) AS state")
-                .bind(job)
-                .bind(action)
-                .bind(re)
-                .bind(rd)
-                .bind(artifact)
-                .bind(evidence_digest)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(map_db)?
-                .get("state");
+        let state: String = sqlx::query(
+            "SELECT transition_job($1, $2, $3::numeric, $4::numeric, $5, $6, $7, $8) AS state",
+        )
+        .bind(job)
+        .bind(action)
+        .bind(re)
+        .bind(rd)
+        .bind(artifact)
+        .bind(evidence_digest)
+        .bind(bound_auth_id)
+        .bind(bound_token_digest)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?
+        .get("state");
         parse_state(&state)
     }
 
@@ -336,7 +406,7 @@ impl Store {
         let Some(operator_vk) = self.operator_vk else {
             return Err(Error::NotConfigured);
         };
-        let payload = signing::verify_start_token(token, &operator_vk)?;
+        let (payload, payload_bytes) = signing::verify_start_token_full(token, &operator_vk)?;
         if payload.job != job || payload.auth_id.is_empty() {
             return Err(Error::Invalid);
         }
@@ -344,18 +414,7 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if payload.exp <= payload.iat {
-            return Err(Error::Invalid);
-        }
-        if now >= payload.exp {
-            return Err(Error::Expired);
-        }
-        // Execution-time clock discipline: a token dated in the future beyond
-        // a small skew allowance is refused outright (audit-time inspection of
-        // such tokens happens in the verifier, not here).
-        if payload.iat > now + TOKEN_CLOCK_SKEW_SECS {
-            return Err(Error::Invalid);
-        }
+        validate_window(&payload, now)?;
         // Byte-exact canonical input required: the signed, hashed and stored
         // bytes are one and the same sequence. Parse-equivalent but
         // differently-encoded submissions are rejected before signature checks.
@@ -373,14 +432,16 @@ impl Store {
         if evidence.job != job || evidence.config_digest != payload.config_digest {
             return Err(Error::Invalid);
         }
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT config_digest, policy, e::text AS e, d::text AS d FROM workload WHERE id = $1",
+        let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT config_digest, policy, e::text AS e, d::text AS d, \
+             COALESCE(auth_id, '') AS auth_id, COALESCE(token_digest, '') AS token_digest \
+             FROM workload WHERE id = $1",
         )
         .bind(job)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_db)?;
-        let Some((cfg, policy, e_text, d_text)) = row else {
+        let Some((cfg, policy, e_text, d_text, bound_auth, bound_digest)) = row else {
             return Err(Error::Missing);
         };
         if cfg != evidence.config_digest {
@@ -389,9 +450,21 @@ impl Store {
         // Signed token claims must COVER the authoritative reservation (the
         // operator may over-grant, but may not under-cover it); policy must
         // match exactly. Reservations remain the accounting bound in SQL.
+        // (Claims are checked before the binding match so a semantically wrong
+        // authorisation reports its actual defect.)
         let authorized_e: u64 = e_text.parse().map_err(|_| Error::Db("e parse".into()))?;
         let authorized_d: u64 = d_text.parse().map_err(|_| Error::Db("d parse".into()))?;
         if payload.policy != policy || payload.cap_e < authorized_e || payload.cap_d < authorized_d
+        {
+            return Err(Error::Invalid);
+        }
+        // The reconciling token must be THE authorisation bound at execution
+        // start: same auth id, same signed payload bytes. This closes the gap
+        // between authorisation (start) and settlement (reconcile); the SQL
+        // transition enforces the same equality at the persistence boundary.
+        if bound_auth.is_empty()
+            || bound_auth != payload.auth_id
+            || bound_digest != signing::digest_hex(&payload_bytes)
         {
             return Err(Error::Invalid);
         }
@@ -403,6 +476,8 @@ impl Store {
             Some(evidence.delta_fixed),
             Some(&evidence.artifact),
             Some(&digest),
+            Some(&payload.auth_id),
+            Some(&signing::digest_hex(&payload_bytes)),
         )
         .await
     }

@@ -124,15 +124,15 @@ def main() -> int:
     cfg = training_config(noise, epochs, seed)
     cfg_digest = sha256_hex(canonical(cfg))
 
-    # 4. reserve + start
+    # 4. reserve
     cap_e = 100_000_000_000_000_000  # 1e-9 quanta: 1e8 epsilon is the domain cap
     cap_d = 100_000_000_000_000_000  # quanta for delta
     res_e = int((Decimal("10")) * 1000000000)          # 10 epsilon for the run
     res_d = int((Decimal("1e-5") * 1000000000000000000))  # 1e-5 delta
     run_cli("reserve", db_url, "prod-run", cfg_digest, str(res_e), str(res_d))
-    run_cli("start", db_url, "prod-run")
 
-    # 5. operator start token (canonical bytes signed by the operator)
+    # 5. operator start token (canonical bytes signed by the operator), minted
+    # BEFORE execution so the binding can consume it at start
     iat = int(time.time())
     auth_id = f"prod-run-{iat}"
     exp = iat + 3600
@@ -149,6 +149,12 @@ def main() -> int:
     }
     payload_bytes = canonical(payload)
     token = "aorva1." + b64u(payload_bytes) + "." + b64u(bytes.fromhex(ed_sign(operator, payload_bytes)))
+
+    # 5b. bind the execution authorisation atomically at start: the store
+    # verifies the token, persists the auth id and the signed payload digest,
+    # and reconciliation must settle exactly this authorisation.
+    os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk  # trusted config of the CLI process
+    run_cli("bind", db_url, "prod-run", token)
 
     # 6. the REAL training run
     from experiment import run as train  # noqa: PLC0415

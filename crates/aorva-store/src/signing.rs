@@ -196,6 +196,15 @@ pub fn verify_start_token(
     token: &str,
     operator_vk: &VerifyingKey,
 ) -> Result<StartTokenPayload, Error> {
+    verify_start_token_full(token, operator_vk).map(|(p, _)| p)
+}
+
+/// Verify an operator start token, returning the payload AND the exact signed
+/// bytes for digest binding (the persisted authorisation token digest).
+pub fn verify_start_token_full(
+    token: &str,
+    operator_vk: &VerifyingKey,
+) -> Result<(StartTokenPayload, Vec<u8>), Error> {
     let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Error::Invalid)?;
     let (payload_b64, sig_b64) = rest.split_once('.').ok_or(Error::Invalid)?;
     let payload_bytes = b64u_dec(payload_b64)?;
@@ -213,17 +222,20 @@ pub fn verify_start_token(
     };
     let n =
         |k: &str| -> Result<u64, Error> { v.get(k).and_then(|x| x.as_u64()).ok_or(Error::Invalid) };
-    Ok(StartTokenPayload {
-        job: s("job")?,
-        config_digest: s("config_digest")?,
-        cap_e: n("cap_e")?,
-        cap_d: n("cap_d")?,
-        policy: s("policy")?,
-        worker_key: s("worker_key")?,
-        iat: n("iat")?,
-        exp: n("exp")?,
-        auth_id: s("auth_id")?,
-    })
+    Ok((
+        StartTokenPayload {
+            job: s("job")?,
+            config_digest: s("config_digest")?,
+            cap_e: n("cap_e")?,
+            cap_d: n("cap_d")?,
+            policy: s("policy")?,
+            worker_key: s("worker_key")?,
+            iat: n("iat")?,
+            exp: n("exp")?,
+            auth_id: s("auth_id")?,
+        },
+        payload_bytes,
+    ))
 }
 
 /// Parse an evidence bundle from canonical JSON bytes (used by the store after
