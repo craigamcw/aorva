@@ -1,0 +1,194 @@
+# Accounting completeness under failure — working note P1
+
+Status: working note, 2026-12-02. This document makes precise what the accounting
+state machine guarantees and what it assumes. It is not a peer-reviewed result; the
+mechanised artifact behind it is a bounded exhaustive abstraction (Section 6), not a
+full TLC or mechanised proof. Status of the surrounding repo is unchanged: design
+draft, no implemented or validated privacy guarantees, accountant epsilon figures are
+untrusted inputs.
+
+Scope of claims. Two things are claimed: (C1) completeness, the accounting protocol
+leaves no execution path whose possible privacy loss is uncovered, under crash,
+ambiguity and partial evidence, conditional on explicit assumptions A1-A6; and (C2) an
+auditor-facing composition procedure that recomputes a realised-spend upper bound from
+the durable event log alone.
+
+## 1. System model
+
+One domain holds a single population namespace with immutable policy version P and
+componentwise caps (CAP_E, CAP_D) in fixed-point units (epsilon quantum 1e-9, delta
+quantum 1e-18). Each job j carries a reservation r[j] = (e[j], d[j]) declared at
+reserve time. Job states follow specifications/PRIVACY_MODEL.md and
+storage/schema.sql:
+
+    reserved -> running | cancelled
+    running  -> uncertain (timeout or honest failure)
+    running  -> uncertain AND domain frozen (over-cap or malformed reconciliation)
+    running  -> committed (clean reconciliation with valid evidence)
+    uncertain -> charged_uncertain (operator books the exposure)
+
+Exposure of dimension k at time t:
+
+    X[k](t) = spent[k](t) + held[k](t)
+    held[k]  = sum of r[j][k] over j in {reserved, running, uncertain}
+    spent[k] = sum of r[j][k] over j in {committed, charged_uncertain}
+
+Cancelled and new jobs contribute nothing. The release step binds an artifact digest
+to a committed job via release_check and lies outside budget bookkeeping: a release
+either matches the charged state or returns false.
+
+## 2. Trust and failure assumptions
+
+- A1 (store). A transaction either fully commits or fully aborts. PostgreSQL
+  semantics; verified live by the killed-session test
+  (transaction_abort_and_persistence_after_session_kill in
+  crates/aorva-store/tests/store.rs): a session terminated while its transaction is
+  open loses the transaction; a committed reservation survives a later session kill.
+- A2 (serialisation). Every writer locks the domain row before reading workload rows;
+  concurrent reservations are admitted strictly one at a time. Checked live: 100
+  concurrent reserve attempts against cap 10 admit exactly 10 with totals (0,0,10,10),
+  and the database CHECK constraint spent + held <= cap is active on every row.
+- A3 (execution binding, OPEN). A worker executes a workload only when it holds a
+  start authorisation derived from a settled reservation row in the store. Without
+  this, a worker that begins training against an in-flight or aborted reservation is
+  outside the accounting. This is the open engineering item tracked in the roadmap
+  (T1, signed worker and evidence chain); the theorems are conditional on it.
+- A4 (declared caps are caps). The reservation r[j] declared at reserve time is an
+  upper bound on the privacy loss any execution of that workload can cause. For the
+  MVP this is an operator-supplied input on the mechanism line (Opacus with declared
+  sampling, clipping and noise); the accountant's epsilon estimate computed from that
+  input is NOT itself trusted. Validating accountant output is a separate programme
+  (conformance testing against reference test vectors; see the prior art note on
+  NIST-style conformance).
+- A5 (operator decision). charge_uncertain books the full reservation for an
+  uncertain job. The operator can under-state by refusing to charge; the protocol
+  makes that refusal a deliberate, logged event (accounting_event) rather than a
+  failure. A hostile operator can always break any accounting; A5 bounds this to
+  explicit decisions, not silent omissions: an uncertain job that is never charged
+  remains a visible open hold forever.
+- A6 (one population, one policy). All jobs share one budget; no reset on policy
+  change or deletion; overlapping populations are rejected. Per the privacy model,
+  new policy versions do not reset spend.
+
+Failure model. Crashes at instruction boundaries are durable no-ops. A crash inside
+a transaction is a server-side abort (A1). An ambiguous outcome (the client cannot
+observe whether a commit survived) is resolved by re-invoking the idempotent entry
+point with the identical idempotency key and payload: reserve_job returns the
+existing state, or creates it if the transaction had rolled back; a conflicting
+payload is rejected. Between the crash and the resolution, no start authorisation can
+be minted (A3), so no execution is possible while the ambiguity exists.
+
+## 3. Definitions
+
+- D1 accounted exposure. A[k](t) = spent[k](t) + held[k](t), the sum of charged caps
+  and open holds, from the durable record.
+- D2 possible exposure of job j. The supremum of privacy loss that any execution of
+  job j consistent with observed facts up to t can have caused, given A3 and A4.
+- D3 completeness. The protocol is complete if, in every reachable state under A1-A6,
+  for every job j: possible exposure of j <= accounted contribution of j, where the
+  accounted contribution is r[j][k] while j is in an active state, r[j][k] after a
+  charge, and 0 only when j is new (so no execution was possible) or cancelled
+  (so execution was pre-start only and never began).
+
+## 4. Results
+
+- T1 (safety). X[k](t) <= CAP[k] in every reachable state. The database CHECK
+  constraints encode it on every write; the exhaustive abstraction asserts it in
+  every visited state (mechanisation, Section 6): 338 states, 672 edges with the
+  freeze dimension.
+- T2 (state-account consistency). held and spent are derivable from job states by
+  the sums in Section 1. In the implementation this is the consequence of atomic
+  single-domain-row updates: hold and state change inside one transaction, with the
+  event row appended atomically (schema.sql functions reserve_job, transition_job).
+- T3 (completeness by case analysis).
+  - new: no execution possible before a reservation commit (A3), accounted 0. OK.
+  - reserved: no execution allowed before start (A3); hold covers the full cap. OK.
+  - running: execution possible; hold covers the full cap. OK.
+  - uncertain: entered on timeout, crash or missing/over-cap/malformed evidence;
+    execution is deemed possible (conservatively) and the hold remains. OK.
+  - committed / charged_uncertain: executed work is inside the charged cap. This
+    uses A4 for the workload the cap describes. OK.
+  - cancelled: reachable only from reserved (pre-start); A3 excludes execution
+    before settle. OK.
+  - ambiguous commit of reserve: resolved by idempotent re-invocation; either the
+    hold exists (counted) or it never did (no work could have started, A3). OK.
+  The only uncovered case would be execution outside a settled reservation: exactly
+  what A3 excludes, and what T1 of the roadmap (signed worker) enforces.
+- T4 (containment). An incident freezes the domain. While frozen: no new
+  reservations, no starts, no refunds except explicit cancel of existing holds, and
+  freeze never lifts (mechanised: 120 frozen states, closure assertion P2). The
+  blast radius of an incident is the pre-existing open exposure; nothing new can
+  accrue on the frozen domain, and release is refused for every job
+  (release_check requires NOT frozen).
+- T5 (composition from the log). Under A1-A6 plus the basic-composition clause of
+  the privacy model (one-pass jobs, single population, no interactive cross-job
+  composition in the MVP), the realised privacy loss of the complete transcript is
+  bounded componentwise by
+
+      D_final[k] = spent[k](t_end) + held[k](t_end)
+
+  for a quiescent domain, and by spent + held at any instant for the running
+  transcript. The auditor recomputes D_final from the durable event log and receipt
+  chain alone: each event contributes the cap it names (A4); no trust in operator
+  summaries is required beyond A5's explicit-decision property. The composed bound
+  is basic composition of the per-job caps; tighter composition (RDP across jobs) is
+  future work because the current protocol charges full caps and stays lossless
+  under basic composition.
+
+## 5. Crash-point map
+
+| Crash point | Durable effect | Exposure | Accounting consequence |
+|---|---|---|---|
+| before reserve commit | abort: nothing | 0 | job remains new; retry idempotent |
+| during reserve transaction | abort: nothing | 0 | as above |
+| after reserve commit | reservation exists | full cap held | covered |
+| before start authorisation | reservation exists | full cap held | covered |
+| during start (ambiguous) | A3: no execution without settled row | full cap held | covered |
+| during the run | reservation exists | full cap held | covered |
+| worker crash mid-run | running -> uncertain (operator or watchdog) | full cap held | covered |
+| before reconcile commit | running; if evidence uncertain, -> uncertain | full cap held | covered |
+| after reconcile commit (clean) | committed, charge | spent | covered |
+| reconcile over-cap or malformed | uncertain AND frozen | full cap held + domain frozen | covered, contained (T4) |
+| during charge_uncertain | either abort (still uncertain) or committed as charged_uncertain | held or spent | covered both ways |
+| publication failure after charge | charge retained (schema.sql: no refund) | spent | covered |
+
+## 6. Mechanisation
+
+- Exhaustive abstraction (proofs/check_model.py): three unit jobs, two dimensions,
+  freeze flag; successors mirror transition_job. Assertions P1 (safety), P2 (freeze
+  closure) and P3 (composition of the derived bookkeeping) hold over the full
+  reachable space: 338 states, 672 edges, of which 120 are frozen-domain states.
+  The unfrozen region equals the sprint-1 abstraction exactly (218 states, 432
+  edges), so the freeze extension is conservative and additive.
+- Live execution checks (2026-12-01): 17/17 SQL semantics checks on PostgreSQL 16.4
+  against a disposable cluster, then 5/5 aorva-store integration tests in CI
+  (crates/aorva-store/tests/store.rs), including killed-session determinism.
+- Pending mechanisation: constants are a small instance; TLC instances of Budget.tla
+  for larger Jobs/Caps are planned, along with the TLA extension for the frozen
+  incident action. Property-based state-machine tests against aorva-store are the
+  bridge between this abstraction and the implementation.
+- Not mechanised: A3 (still open), A4 validation, and the composition claim across
+  RDP; nothing in this note should be cited as a proof of differential privacy.
+
+## 7. Relation to published work
+
+Positioned against the 2026-12-02 landscape check in docs/ROADMAP_V2.md (with
+arXiv identifiers): budget-scheduling work allocates budgets across jobs but does
+not define crash-complete accounting (2106.15335, 2212.13228); the 2026 budgeting
+papers address adaptive savings (2601.10866) and experimentation economics
+(2608.19944), not failure semantics; zero-knowledge proof-of-training proves
+mechanisms expensively and is complementary to log-verifiable accounting evidence.
+To our knowledge the completeness-by-state-machine formulation with a live-verified
+crash map has no published antecedent; nearest-work re-verification is required
+before submission.
+
+## 8. Next steps
+
+1. T1 execution binding converts A3 from assumption to mechanism (signed worker
+   identity; the reconciliation consumes executed-step counts).
+2. TLA+ extension: add the frozen incident action to Budget.tla and instance TLC
+   with larger constants; keep both explorers in CI.
+3. Property-based state-machine tests: run the successors of Section 6's model
+   against aorva-store as a model-based test oracle.
+4. Receipt chaining (T2) turns Section 4's log composition into a signed artifact
+   so T5's auditor procedure is executable by third parties.

@@ -92,9 +92,12 @@ queries themselves are receipted.
 
 Extend proofs/Budget.tla and proofs/check_model.py toward the two programmes below;
 mechanise invariants in Lean or continue the TLA+ route once TLC is runnable.
-Current formal state: abstract model with 218 states / 432 transitions, reproduced in
-CI. Done when: the concurrency invariant and fail-closed reconciliation are machine-
-checked properties, not just tests.
+Current formal state: the abstract model is freeze-aware (338 states / 672 edges /
+120 frozen states) and the accounting completeness working note
+(specifications/ACCOUNTING_COMPLETENESS.md) states the theorem set, the failure map
+and assumptions A1-A6.
+Done when: the concurrency invariant and freeze closure are machine-checked
+properties over the full reachable space, not just spot tests.
 
 ## Research programmes (Oxford/Cambridge-shaped)
 

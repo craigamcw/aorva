@@ -15,6 +15,6 @@ All 12 initiation issues were closed on maintainer adoption of the baseline. Evi
 | #9 benchmark | Completed, memory metrics outstanding | configs + actual results + variance (3 seeds), reproducible | Memory metrics, pre-registered comparison |
 | #10 quickstart | Partial | README quickstart, CI + PostgreSQL service green, security docs, honest status | CLI wrapper over the store; release still gated |
 | #11 transformer | Completed for v0.1 portion | executed decoder, causal-prefix test passed | Private training + memorisation experiments |
-| #12 assurance | Partial | TLA+ draft + checker (218/432), assumptions documented | TLC run, PET research (Flower, OpenDP, MPC, HE, TEE) |
+| #12 assurance | Partial | TLA+ draft; freeze-aware checker (338/672, 120 frozen); accounting completeness note (specifications/ACCOUNTING_COMPLETENESS.md) | TLC run, PET research (Flower, OpenDP, MPC, HE, TEE) |
 
 Not claimed anywhere: production certification, proven end-to-end DP, PostgreSQL or TLC validation, memory metrics, release.
