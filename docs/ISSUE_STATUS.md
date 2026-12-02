@@ -1,20 +1,20 @@
-# Issue-by-issue status — 1 December 2026
+# Sprint 0-1 closure record — 2 December 2026
 
-All issues remain open; maintainer review and publication pending.
+All 12 initiation issues were closed on maintainer adoption of the baseline. Evidence: commit 76353fd (Rust core compiled, cargo tests 5/5, clippy and rustfmt clean, specifications), commit for executed results (see git log: "test: execute Python examples"), CI "Reference checks" green. Outstanding acceptance items are consolidated in the v0.2 roadmap issue rather than silently dropped.
 
-| Issue | Delivered | Remaining |
-|---|---|---|
-| 1 | Charter, scope and rollout | Maintainer review, adoption |
-| 2 | Prior art and privacy model drafts | Deep literature review, accountant numerical bounds |
-| 3 | Rust budget types (compiled; 5/5 local tests) | Domain metadata and validation |
-| 4 | Rust state machine; uncertain charge distinguished from successful commit (compiled; local tests pass) | Execution binding |
-| 5 | PostgreSQL schema/functions reference | SQL execution, Rust/SQLx service, concurrency and crash tests |
-| 6 | Synthetic classification and training lab | Local reference implementation and Fashion-MNIST |
-| 7 | Opacus example | Install/run, validate assumptions and integrate trusted worker |
-| 8 | SQL digest/config/policy decision check | Real evidence validation and controlled publication |
-| 9 | Three-seed baseline and Opacus noise sweep, executed (results in repo, torch CPU) | Memory metrics, controlled comparison |
-| 10 | Quickstart and CI draft | CLI/service, CI execution, release gate |
-| 11 | Tiny causal transformer, executed (results in repo) | Private training and memorisation experiments |
-| 12 | TLA+ draft and bounded Python exploration | TLC run, proof, PET integrations |
+| Issue | Disposition | Delivered evidence | Outstanding (roadmap) |
+|---|---|---|---|
+| #1 charter | Completed, personas outstanding | PRODUCT_CHARTER (outcome, scope, non-goals, delivery map), THREAT_MODEL risk register, ACCEPTANCE criteria | User personas |
+| #2 privacy model | Completed, full-paper review outstanding | PRIOR_ART: OpenDP, Opacus, PrivateKube, DPack, Tumult, NIST, Abadi, Mironov; PRIVACY_MODEL unit/adjacency/composition | Deep literature review |
+| #3 domain types | Completed in reference scope | lib.rs types + invariants; boundary tests; cargo test 5/5 | Deeper validation |
+| #4 state machine | Completed in reference scope | transitions, idempotency, uncertain charging, over-cap freeze, invariant under mutex | Execution binding |
+| #5 persistence | Reference only | schema.sql + README, marked not executed | Rust/SQLx service, SQL execution, concurrency/crash tests |
+| #6 deep learning lab | Partial | three-seed baseline.json (torch CPU), reproducible | Fashion-MNIST, written derivations |
+| #7 Opacus adapter | Completed | baselines.json: rdp/Poisson/clipping/delta/unit recorded; baseline comparison executed | Trusted worker integration |
+| #8 release gate | Reference only | release_check SQL bound to digests + policy; threat model rows | Negative bypass/substitution tests, controlled storage |
+| #9 benchmark | Completed, memory metrics outstanding | configs + actual results + variance (3 seeds), reproducible | Memory metrics, pre-registered comparison |
+| #10 quickstart | Partial | README quickstart, CI green, security docs, honest status | Rust CLI/service; release still gated |
+| #11 transformer | Completed for v0.1 portion | executed decoder, causal-prefix test passed | Private training + memorisation experiments |
+| #12 assurance | Partial | TLA+ draft + checker (218/432), assumptions documented | TLC run, PET research (Flower, OpenDP, MPC, HE, TEE) |
 
-No release. No sensitive data. No claims of proven DP, production safety or complete mediation. Verified locally (rustc 1.100.1): cargo tests 5/5, clippy clean, rustfmt clean; abstract checker re-run (218 states, 432 transitions). PyTorch 2.15.0+cpu and Opacus 1.6.0: all three Python examples executed; reports stored under examples/. PostgreSQL and TLC remain unvalidated in this environment.
+Not claimed anywhere: production certification, proven end-to-end DP, PostgreSQL or TLC validation, memory metrics, release.

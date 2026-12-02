@@ -11,6 +11,8 @@ Scope: public project documentation and paper landing pages; not an exhaustive s
 | [DPack](https://www.cs.columbia.edu/~junfeng/papers/dpack/) | Efficiency-oriented privacy scheduling | Defer scheduling optimization |
 | [Rogers et al., 2016](https://arxiv.org/abs/1605.08294) | Adaptive privacy filters and odometers | Avoid naïve adaptive accounting claims |
 | [Whitehouse et al., 2023](https://proceedings.mlr.press/v202/whitehouse23a.html) | Fully adaptive composition | Future theoretical review |
+| [Abadi et al., 2016](https://arxiv.org/abs/1607.00133) | DP-SGD: per-example gradients, clipping and noise, moment accountant | Validate accountant behaviour and sampling assumptions; sum reduction requires care |
+| [Mironov, 2017](https://arxiv.org/abs/1702.07476) | Rényi DP composition; basis of the Opacus rdp accountant | Treat epsilon estimates as accountant outputs to validate, not guarantees |
 
 Hypothesis: a portable control plane for training and controlled release may offer useful integration value. Novelty unproven. Next: review full papers, compare APIs and threat models, investigate Tumult, Google DP and model registry integrations, collect user feedback.
 
