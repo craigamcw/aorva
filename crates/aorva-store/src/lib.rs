@@ -4,6 +4,7 @@
 //! accountant evidence is not validated here. Use only on disposable or
 //! operator-controlled databases with synthetic or approved data.
 #![forbid(unsafe_code)]
+pub mod signing;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{raw_sql, PgPool, Row};
 
@@ -169,23 +170,85 @@ impl Store {
         reported_d: Option<u64>,
         artifact: Option<&str>,
     ) -> Result<String, Error> {
+        self.do_transition(job, action, reported_e, reported_d, artifact, None)
+            .await
+    }
+
+    async fn do_transition(
+        &self,
+        job: &str,
+        action: &str,
+        reported_e: Option<u64>,
+        reported_d: Option<u64>,
+        artifact: Option<&str>,
+        evidence_digest: Option<&str>,
+    ) -> Result<String, Error> {
         if let Some(a) = artifact {
             valid_digest(a)?;
         }
         let re = reported_e.map(pg_i64).transpose()?;
         let rd = reported_d.map(pg_i64).transpose()?;
         let state: String =
-            sqlx::query("SELECT transition_job($1, $2, $3::numeric, $4::numeric, $5) AS state")
+            sqlx::query("SELECT transition_job($1, $2, $3::numeric, $4::numeric, $5, $6) AS state")
                 .bind(job)
                 .bind(action)
                 .bind(re)
                 .bind(rd)
                 .bind(artifact)
+                .bind(evidence_digest)
                 .fetch_one(&self.pool)
                 .await
                 .map_err(map_db)?
                 .get("state");
         parse_state(&state)
+    }
+
+    /// Reconcile ONLY through a verified execution-binding chain:
+    /// operator-signed start token -> token-pinned worker key -> worker-signed
+    /// canonical evidence. The reported budget comes from the authenticated
+    /// evidence, not from the caller. The accountant estimate inside the
+    /// evidence stays an untrusted input; independent recomputation from the
+    /// evidence parameters is the verifier's step
+    /// (examples/private-training/verify_evidence.py).
+    pub async fn reconcile_with_evidence(
+        &self,
+        job: &str,
+        token: &str,
+        evidence_bytes: &[u8],
+        evidence_sig: &[u8],
+        operator_vk_hex: &str,
+    ) -> Result<String, Error> {
+        let operator_vk = signing::vk_from_hex(operator_vk_hex)?;
+        let payload = signing::verify_start_token(token, &operator_vk)?;
+        if payload.job != job {
+            return Err(Error::Invalid);
+        }
+        let evidence = signing::parse_evidence(evidence_bytes)?;
+        signing::verify_evidence(&payload.worker_key, &evidence, evidence_sig)?;
+        if evidence.job != job || evidence.config_digest != payload.config_digest {
+            return Err(Error::Invalid);
+        }
+        let cfg: Option<String> = sqlx::query("SELECT config_digest FROM workload WHERE id = $1")
+            .bind(job)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_db)?
+            .map(|r| r.get("config_digest"));
+        match cfg {
+            None => return Err(Error::Missing),
+            Some(c) if c != evidence.config_digest => return Err(Error::Invalid),
+            _ => {}
+        }
+        let digest = signing::digest_hex(evidence_bytes);
+        self.do_transition(
+            job,
+            "reconcile",
+            Some(evidence.epsilon_fixed),
+            Some(evidence.delta_fixed),
+            Some(&evidence.artifact),
+            Some(&digest),
+        )
+        .await
     }
 
     /// Decision only: actual publication must be mediated by controlled

@@ -48,11 +48,18 @@ either matches the charged state or returns false.
   concurrent reservations are admitted strictly one at a time. Checked live: 100
   concurrent reserve attempts against cap 10 admit exactly 10 with totals (0,0,10,10),
   and the database CHECK constraint spent + held <= cap is active on every row.
-- A3 (execution binding, OPEN). A worker executes a workload only when it holds a
-  start authorisation derived from a settled reservation row in the store. Without
-  this, a worker that begins training against an in-flight or aborted reservation is
-  outside the accounting. This is the open engineering item tracked in the roadmap
-  (T1, signed worker and evidence chain); the theorems are conditional on it.
+- A3 (execution binding, MECHANISED at the store boundary, 2026-12-02). The
+  operator signs a start token binding job, reservation caps, config digest, policy
+  version and the worker's Ed25519 verifying key; the store reconciles ONLY through
+  the verified chain operator token -> token-pinned worker key -> worker-signed
+  canonical evidence, and the reported budget comes from the authenticated evidence,
+  not from a caller argument. Verified across languages:
+  crates/aorva-store/examples/binding_demo.rs produces the bundle,
+  evidence-chain-demo.json holds it, and
+  examples/private-training/verify_evidence.py (Python cryptography + Opacus) checks
+  both signatures AND recomputes the epsilon estimate from the evidence parameters
+  alone: 8.73182993236997, reproduced exactly, with the ceil-at-1e-9 quantisation.
+  Residual scope: production Python worker adapter, token expiry and key rotation.
 - A4 (declared caps are caps). The reservation r[j] declared at reserve time is an
   upper bound on the privacy loss any execution of that workload can cause. For the
   MVP this is an operator-supplied input on the mechanism line (Opacus with declared
@@ -109,7 +116,8 @@ be minted (A3), so no execution is possible while the ambiguity exists.
   - committed / charged_uncertain: executed work is inside the charged cap. This
     uses A4 for the workload the cap describes. OK.
   - cancelled: reachable only from reserved (pre-start); A3 excludes execution
-    before settle. OK.
+    before settle, and the store now enforces A3 by verifying an operator-signed
+    start token whose worker key is pinned into the evidence chain. OK.
   - ambiguous commit of reserve: resolved by idempotent re-invocation; either the
     hold exists (counted) or it never did (no work could have started, A3). OK.
   The only uncovered case would be execution outside a settled reservation: exactly
@@ -163,6 +171,11 @@ be minted (A3), so no execution is possible while the ambiguity exists.
 - Live execution checks (2026-12-01): 17/17 SQL semantics checks on PostgreSQL 16.4
   against a disposable cluster, then 5/5 aorva-store integration tests in CI
   (crates/aorva-store/tests/store.rs), including killed-session determinism.
+- Execution-binding chain (2026-12-02): 6/6 store tests including
+  signed_evidence_chain_binds_run_to_reservation (positive chain reconciles with
+  authenticated evidence; five negative cases reject tampered bytes, attacker-signed
+  token, foreign job, mismatched config, rogue worker key, each leaving holds intact
+  and nothing charged), plus the cross-language verifier check noted under A3.
 - Pending mechanisation: constants are a small instance; TLC instances of Budget.tla
   for larger Jobs/Caps are planned, along with the TLA extension for the frozen
   incident action. Property-based state-machine tests against aorva-store are the

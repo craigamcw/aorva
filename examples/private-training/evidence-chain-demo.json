@@ -1,0 +1,27 @@
+{
+  "canonical_b64": {
+    "b64": "eyJhY2NvdW50YW50Ijoib3BhY3VzLXJkcCIsImFydGlmYWN0IjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsImNvbmZpZ19kaWdlc3QiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwiZGVsdGFfZml4ZWQiOjEwMDAwMDAwMDAwMDAwLCJlcHNpbG9uX2VzdGltYXRlIjoiOC43MzE4Mjk5MzIzNjk5NyIsImVwc2lsb25fZml4ZWQiOjg3MzE4Mjk5MzMsImZpbmlzaGVkX2F0IjoiMjAyNi0xMi0wMVQxNDowNTowMFoiLCJqb2IiOiJldiIsIm5vaXNlX211bHRpcGxpZXIiOiIwLjgiLCJydW5faWQiOiIyMDI2LTEyLTAxLWJhc2VsaW5lcy1ub2lzZTAuOC1zZWVkNDIiLCJzYW1wbGVfcmF0ZSI6IjAuMDUiLCJzZWVkIjo0Miwic3RhcnRlZF9hdCI6IjIwMjYtMTItMDFUMTQ6MDA6MDBaIiwic3RlcHMiOjIwMH0",
+    "note": "canonical bytes covered by the worker signature"
+  },
+  "evidence": {
+    "accountant": "opacus-rdp",
+    "artifact": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "config_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "delta_fixed": 10000000000000,
+    "epsilon_estimate": "8.73182993236997",
+    "epsilon_fixed": 8731829933,
+    "finished_at": "2026-12-01T14:05:00Z",
+    "job": "ev",
+    "noise_multiplier": "0.8",
+    "run_id": "2026-12-01-baselines-noise0.8-seed42",
+    "sample_rate": "0.05",
+    "seed": 42,
+    "started_at": "2026-12-01T14:00:00Z",
+    "steps": 200
+  },
+  "evidence_digest_hex": "d34bdfac16b8ba0a1ffe3224bffaddb0322ad153caa114c0500b68703ad0fb14",
+  "operator_vk_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+  "token": "aorva1.eyJjYXBfZCI6MTIwMDAwMDAwMDAwMDAsImNhcF9lIjoxMjAwMDAwMDAwMCwiY29uZmlnX2RpZ2VzdCI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJpYXQiOjAsImpvYiI6ImV2IiwicG9saWN5IjoicG9saWN5LWEiLCJ3b3JrZXJfa2V5IjoiYTA5YWE1ZjQ3YTY3NTk4MDJmZjk1NWY4ZGMyZDJhMTRhNWM5OWQyM2JlOTdmODY0MTI3ZmY5MzgzNDU1YTRmMCJ9.CLFcHfLCCwxZqHo2vgOXw-mh7Wa8-nRoIWBn363BEC5hhesB70uoyxLlmP-cONSRbLlNDftNydAMdCCEPzw2AA",
+  "worker_sig_hex": "f8cb30bf42e2b8e8949564b8a2d7ef8db89ceaf5ca1280ead191c0c63f5c56a0d3535b61280ec59b7537e2451f39a03ba4ab15779f38bc82a811c6a770944203",
+  "worker_vk_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+}

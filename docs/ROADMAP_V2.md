@@ -49,12 +49,16 @@ will be re-checked before any submission.
 
 Bind an Opacus accountant report to the reservation that produced it: authenticated
 worker, content-addressed evidence, reconciliation against actually-observed steps.
-The store layer is live (commit ce99c52: schema executed on PostgreSQL 16.4, 5/5 store
+The store layer is live (commit ce99c52: schema executed on PostgreSQL 16.4, live
 tests in CI, 100-task concurrency admits exactly 10, crash tests fail closed, release
-gate decision checks negative-tested). What remains: signed worker identity, evidence
-chaining into receipts, and the reconcile path consuming real accountant output.
-Done when: an end-to-end run produces a receipt whose epsilon estimate is recomputable
-by a third party from the chained evidence alone.
+gate decision checks negative-tested). Execution binding landed 2026-12-02 (commit
+22911d1+): operator-signed start tokens, worker-signed canonical evidence, reconcile
+through the verified chain, and a cross-language verifier that recomputes the epsilon
+estimate from the evidence parameters alone (exact match on the recorded Opacus run).
+What remains: production Python worker adapter, token expiry and key rotation,
+checkpoint digests from controlled storage.
+Done when: the production adapter produces the chain in CI, not only in the test
+harness.
 
 ### T2. Compliance receipts (regulatory article -> predicate -> signed artifact)
 

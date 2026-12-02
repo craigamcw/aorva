@@ -17,7 +17,7 @@ CREATE TABLE workload (
  artifact_digest text CHECK (artifact_digest ~ '^[0-9a-f]{64}$'),
  CHECK ((state='committed') = (artifact_digest IS NOT NULL))
 );
-CREATE TABLE accounting_event (seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, job_id text NOT NULL REFERENCES workload(id), event text NOT NULL, happened_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE accounting_event (seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, job_id text NOT NULL REFERENCES workload(id), event text NOT NULL, evidence_digest text, happened_at timestamptz NOT NULL DEFAULT now());
 -- Every writer must lock the single domain row BEFORE reading the workload.
 CREATE FUNCTION reserve_job(job text, cfg text, e0 numeric, d0 numeric) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE dom privacy_domain%ROWTYPE; w workload%ROWTYPE;
@@ -34,7 +34,7 @@ BEGIN
  UPDATE privacy_domain SET held_e=held_e+e0,held_d=held_d+d0 WHERE id=dom.id;
  INSERT INTO accounting_event(job_id,event) VALUES(job,'reserved'); RETURN 'reserved';
 END $$;
-CREATE FUNCTION transition_job(job text, action text, reported_e numeric DEFAULT NULL, reported_d numeric DEFAULT NULL, artifact text DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION transition_job(job text, action text, reported_e numeric DEFAULT NULL, reported_d numeric DEFAULT NULL, artifact text DEFAULT NULL, evidence_digest text DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE dom privacy_domain%ROWTYPE; w workload%ROWTYPE; next_state text;
 BEGIN
  SELECT * INTO STRICT dom FROM privacy_domain WHERE id='population-v1' FOR UPDATE;
@@ -51,7 +51,7 @@ BEGIN
  ELSE next_state:='committed'; UPDATE privacy_domain SET held_e=held_e-w.e,held_d=held_d-w.d,spent_e=spent_e+w.e,spent_d=spent_d+w.d WHERE id=dom.id; END IF;
  ELSE RAISE EXCEPTION 'transition denied'; END IF;
  UPDATE workload SET state=next_state,artifact_digest=CASE WHEN next_state='committed' THEN artifact ELSE NULL END WHERE id=job;
- INSERT INTO accounting_event(job_id,event) VALUES(job,next_state); RETURN next_state;
+ INSERT INTO accounting_event(job_id,event,evidence_digest) VALUES(job,next_state,evidence_digest); RETURN next_state;
 END $$;
 -- Decision only: actual publication must be mediated by controlled artifact storage.
 -- Reconciliation values are trusted operator inputs, not independently validated DP evidence.

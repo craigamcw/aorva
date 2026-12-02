@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 use aorva_store::{Error, Store};
+use ed25519_dalek::SigningKey;
 use sqlx::Acquire;
 use sqlx::Connection as _;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +23,12 @@ const CFG_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const ART_OK: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const ART_ALT: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const POLICY: &str = "policy-a";
+
+// Fixed-point magnitudes: 1e-9 epsilon / 1e-18 delta quanta. The reservation
+// carries 12 epsilon; the evidence reports 8.73182993236997 (ceil at 1e-9) and
+// 1e-5 delta. Caps must exceed both when scaled.
+const RES_E: u64 = 12_000_000_000;
+const RES_D: u64 = 12_000_000_000_000;
 
 fn admin_url() -> Option<String> {
     match std::env::var("DATABASE_URL") {
@@ -301,4 +308,171 @@ async fn transaction_abort_and_persistence_after_session_kill() {
     assert!(!s.release_check("m2", ART_OK, CFG_A, POLICY).await.unwrap());
 
     cleanup(&admin, &_db).await;
+}
+
+/// Execution binding: operator-signed start token, worker-signed evidence,
+/// store reconciliation through the verified chain only. Evidence numbers are
+/// the real executed Opacus run of 2026-12-01 (noise 0.8, seed 42, from
+/// examples/private-training/baselines.json): steps 200, epsilon estimate
+/// 8.73182993236997, delta 1e-5. epsilon at the 1e-9 quantum rounded up:
+/// 8731829933; delta at 1e-18: 10000000000000. The artifact digest points at
+/// the recorded run record until the controlled storage of the release path
+/// holds real checkpoints.
+#[tokio::test]
+async fn signed_evidence_chain_binds_run_to_reservation() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+
+    // Demo-fixture keys, deterministically derived from fixed seeds. Real
+    // deployments generate operator and worker keys outside the repository.
+    let operator = SigningKey::from_bytes(&hex32(
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    ));
+    let worker = SigningKey::from_bytes(&hex32(
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    ));
+    let rogue = SigningKey::from_bytes(&hex32(
+        "3333333333333333333333333333333333333333333333333333333333333333",
+    ));
+    let operator_vk = aorva_store::signing::vk_hex(&operator.verifying_key());
+    let worker_vk = aorva_store::signing::vk_hex(&worker.verifying_key());
+
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    s.transition("ev", "start", None, None, None).await.unwrap();
+    let token = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: worker_vk.clone(),
+            iat: 0,
+        },
+    );
+
+    let evidence = aorva_store::signing::Evidence {
+        job: "ev".into(),
+        run_id: "2026-12-01-baselines-noise0.8-seed42".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-01T14:00:00Z".into(),
+        finished_at: "2026-12-01T14:05:00Z".into(),
+        steps: 200,
+        noise_multiplier: "0.8".into(),
+        sample_rate: "0.05".into(),
+        seed: 42,
+        accountant: "opacus-rdp".into(),
+        epsilon_estimate: "8.73182993236997".into(),
+        epsilon_fixed: 8731829933,
+        delta_fixed: 10000000000000,
+    };
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence);
+    let sig = aorva_store::signing::sign_evidence(&worker, &evidence);
+
+    // Positive: the full chain reconciles the run.
+    assert_eq!(
+        s.reconcile_with_evidence("ev", &token, &canonical, &sig, &operator_vk)
+            .await
+            .unwrap(),
+        "committed"
+    );
+    assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, 0, 0));
+    assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    // Negatives, each on its own fresh reservation with its own token.
+    for job in ["n1", "n2", "n3", "n4", "n5"] {
+        s.reserve(job, CFG_A, RES_E, RES_D).await.unwrap();
+        s.transition(job, "start", None, None, None).await.unwrap();
+    }
+    let tok_n = |job: &str| {
+        aorva_store::signing::mint_start_token(
+            &operator,
+            &aorva_store::signing::StartTokenPayload {
+                job: job.into(),
+                config_digest: CFG_A.into(),
+                cap_e: 12,
+                cap_d: 12,
+                policy: POLICY.into(),
+                worker_key: worker_vk.clone(),
+                iat: 0,
+            },
+        )
+    };
+
+    // n1: single flipped byte in the canonical evidence breaks the signature.
+    let mut tampered = canonical.clone();
+    tampered[0] ^= 0x01;
+    assert!(matches!(
+        s.reconcile_with_evidence("n1", &tok_n("n1"), &tampered, &sig, &operator_vk)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // n2: token signed by an attacker key, not the operator.
+    let attacker = aorva_store::signing::mint_start_token(
+        &rogue,
+        &aorva_store::signing::StartTokenPayload {
+            job: "n2".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: worker_vk.clone(),
+            iat: 0,
+        },
+    );
+    assert!(matches!(
+        s.reconcile_with_evidence("n2", &attacker, &canonical, &sig, &operator_vk)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // n3: token minted for another job.
+    assert!(matches!(
+        s.reconcile_with_evidence("n3", &tok_n("other"), &canonical, &sig, &operator_vk)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // n4: evidence bound to a different config digest than token and workload.
+    let mismatched = aorva_store::signing::Evidence {
+        config_digest: CFG_B.into(),
+        ..evidence.clone()
+    };
+    let mm_sig = aorva_store::signing::sign_evidence(&worker, &mismatched);
+    let mm_canonical = aorva_store::signing::evidence_canonical_bytes(&mismatched);
+    assert!(matches!(
+        s.reconcile_with_evidence("n4", &tok_n("n4"), &mm_canonical, &mm_sig, &operator_vk)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // n5: worker signature by a key other than the one pinned in the token.
+    let rogue_sig = aorva_store::signing::sign_evidence(&rogue, &evidence);
+    assert!(matches!(
+        s.reconcile_with_evidence("n5", &tok_n("n5"), &canonical, &rogue_sig, &operator_vk)
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // The five failed reconciles must have left everything held, nothing charged.
+    assert_eq!(
+        s.totals().await.unwrap(),
+        (RES_E, RES_D, 5 * RES_E, 5 * RES_D)
+    );
+
+    cleanup(&admin, &_db).await;
+}
+
+fn hex32(hex_str: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex_str[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
 }

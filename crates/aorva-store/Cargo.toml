@@ -4,5 +4,9 @@ version = "0.1.0-alpha.0"
 edition = "2021"
 license = "Apache-2.0"
 [dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "fast"] }
+sha2 = "0.10"
+base64 = "0.22"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }

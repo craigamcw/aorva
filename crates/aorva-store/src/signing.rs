@@ -1,0 +1,252 @@
+//! Ed25519 signing for the execution-binding chain.
+//!
+//! The operator signs a start token that binds job, reservation caps, config
+//! digest, policy version and the worker's verifying key: a run may only be
+//! produced while such a token is presented (assumption A3 of
+//! specifications/ACCOUNTING_COMPLETENESS.md, mechanised here). The worker signs
+//! a canonical evidence bundle; the store verifies the chain
+//! (operator token -> token-pinned worker key -> worker signature) before
+//! reconciliation. Signatures authenticate the recorded report; independent
+//! recomputation of the accountant estimate from the evidence parameters is a
+//! separate verifier step (examples/private-training/verify_evidence.py).
+//!
+//! Canonicalisation: field order is fixed (alphabetical), numbers are plain
+//! decimal digits, strings are JSON-escaped minimally. Both the signer and the
+//! verifier build the same canonical bytes; signers MUST NOT send a private
+//! rendering of the payload.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+
+const TOKEN_PREFIX: &str = "aorva1.";
+
+fn b64u(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn b64u_dec(data: &str) -> Result<Vec<u8>, Error> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(data)
+        .map_err(|_| Error::Invalid)
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_dec(s: &str) -> Result<Vec<u8>, Error> {
+    if !s.len().is_multiple_of(2)
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Invalid);
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| Error::Invalid))
+        .collect()
+}
+
+pub fn vk_hex(vk: &VerifyingKey) -> String {
+    hex(vk.as_bytes())
+}
+
+/// Decode a hex-encoded Ed25519 verifying key.
+pub fn vk_from_hex(s: &str) -> Result<VerifyingKey, Error> {
+    let bytes = hex_dec(s)?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| Error::Invalid)?;
+    VerifyingKey::from_bytes(&arr).map_err(|_| Error::Invalid)
+}
+
+/// JSON string escaping for the canonical renderer (control chars and quotes
+/// only; inputs are digests, ids and decimal strings and contain neither).
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Start token payload: what the operator vouches for when start is authorised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartTokenPayload {
+    pub job: String,
+    pub config_digest: String,
+    pub cap_e: u64,
+    pub cap_d: u64,
+    pub policy: String,
+    pub worker_key: String,
+    pub iat: u64,
+}
+
+fn token_canonical(p: &StartTokenPayload) -> String {
+    format!(
+        "{{\"cap_d\":{},\"cap_e\":{},\"config_digest\":{},\"iat\":{},\"job\":{},\"policy\":{},\"worker_key\":{}}}",
+        p.cap_d,
+        p.cap_e,
+        json_str(&p.config_digest),
+        p.iat,
+        json_str(&p.job),
+        json_str(&p.policy),
+        json_str(&p.worker_key)
+    )
+}
+
+/// Canonical evidence rendering and parser. Field order is alphabetical and
+/// fixed; numbers arrive as plain decimal-digit strings with explicit
+/// quantisation fields (epsilon_fixed, delta_fixed) so no float
+/// canonicalisation happens on the wire.
+#[derive(Debug, Clone)]
+pub struct Evidence {
+    pub job: String,
+    pub run_id: String,
+    pub config_digest: String,
+    pub artifact: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub steps: u64,
+    pub noise_multiplier: String,
+    pub sample_rate: String,
+    pub seed: u64,
+    pub accountant: String,
+    pub epsilon_estimate: String,
+    pub epsilon_fixed: u64,
+    pub delta_fixed: u64,
+}
+
+fn evidence_canonical(e: &Evidence) -> String {
+    format!(
+        concat!(
+            "{{\"accountant\":{},\"artifact\":{},\"config_digest\":{},\"delta_fixed\":{},",
+            "\"epsilon_estimate\":{},\"epsilon_fixed\":{},\"finished_at\":{},\"job\":{},",
+            "\"noise_multiplier\":{},\"run_id\":{},\"sample_rate\":{},\"seed\":{},",
+            "\"started_at\":{},\"steps\":{}}}"
+        ),
+        json_str(&e.accountant),
+        json_str(&e.artifact),
+        json_str(&e.config_digest),
+        e.delta_fixed,
+        json_str(&e.epsilon_estimate),
+        e.epsilon_fixed,
+        json_str(&e.finished_at),
+        json_str(&e.job),
+        json_str(&e.noise_multiplier),
+        json_str(&e.run_id),
+        json_str(&e.sample_rate),
+        e.seed,
+        json_str(&e.started_at),
+        e.steps
+    )
+}
+
+/// Sign the canonical evidence bundle with the worker key. Ed25519 message
+/// semantics: the signature covers the canonical bytes themselves, so plain
+/// Ed25519 verifiers ( cryptography, age, openssl) can check them directly.
+pub fn sign_evidence(worker: &SigningKey, e: &Evidence) -> [u8; 64] {
+    worker.sign(evidence_canonical(e).as_bytes()).to_bytes()
+}
+
+/// Verify a worker signature over the canonical evidence and parse the bundle.
+pub fn verify_evidence(worker_vk_hex: &str, e: &Evidence, sig: &[u8]) -> Result<(), Error> {
+    let vk = vk_from_hex(worker_vk_hex)?;
+    let sig = Signature::from_slice(sig).map_err(|_| Error::Invalid)?;
+    vk.verify(evidence_canonical(e).as_bytes(), &sig)
+        .map_err(|_| Error::Invalid)
+}
+
+/// Mint an operator-signed start token: "aorva1.<payload>.<signature>".
+pub fn mint_start_token(operator: &SigningKey, p: &StartTokenPayload) -> String {
+    let sig = operator.sign(token_canonical(p).as_bytes()).to_bytes();
+    format!(
+        "{}{}.{}",
+        TOKEN_PREFIX,
+        b64u(token_canonical(p).as_bytes()),
+        b64u(&sig)
+    )
+}
+
+/// Verify the operator's signature and decode the payload.
+pub fn verify_start_token(
+    token: &str,
+    operator_vk: &VerifyingKey,
+) -> Result<StartTokenPayload, Error> {
+    let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Error::Invalid)?;
+    let (payload_b64, sig_b64) = rest.split_once('.').ok_or(Error::Invalid)?;
+    let payload_bytes = b64u_dec(payload_b64)?;
+    let sig = Signature::from_slice(&b64u_dec(sig_b64)?).map_err(|_| Error::Invalid)?;
+    operator_vk
+        .verify(&payload_bytes, &sig)
+        .map_err(|_| Error::Invalid)?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).map_err(|_| Error::Invalid)?;
+    let s = |k: &str| -> Result<String, Error> {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .ok_or(Error::Invalid)
+    };
+    let n =
+        |k: &str| -> Result<u64, Error> { v.get(k).and_then(|x| x.as_u64()).ok_or(Error::Invalid) };
+    Ok(StartTokenPayload {
+        job: s("job")?,
+        config_digest: s("config_digest")?,
+        cap_e: n("cap_e")?,
+        cap_d: n("cap_d")?,
+        policy: s("policy")?,
+        worker_key: s("worker_key")?,
+        iat: n("iat")?,
+    })
+}
+
+/// Parse an evidence bundle from canonical JSON bytes (used by the store after
+/// the worker signature is verified over exactly these bytes).
+pub fn parse_evidence(bytes: &[u8]) -> Result<Evidence, Error> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    let s = |k: &str| -> Result<String, Error> {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .ok_or(Error::Invalid)
+    };
+    let n =
+        |k: &str| -> Result<u64, Error> { v.get(k).and_then(|x| x.as_u64()).ok_or(Error::Invalid) };
+    Ok(Evidence {
+        job: s("job")?,
+        run_id: s("run_id")?,
+        config_digest: s("config_digest")?,
+        artifact: s("artifact")?,
+        started_at: s("started_at")?,
+        finished_at: s("finished_at")?,
+        steps: n("steps")?,
+        noise_multiplier: s("noise_multiplier")?,
+        sample_rate: s("sample_rate")?,
+        seed: n("seed")?,
+        accountant: s("accountant")?,
+        epsilon_estimate: s("epsilon_estimate")?,
+        epsilon_fixed: n("epsilon_fixed")?,
+        delta_fixed: n("delta_fixed")?,
+    })
+}
+
+/// Recompute the canonical bytes for an evidence bundle (used by third-party
+/// verifiers and tests to cross-check a signature over these bytes).
+pub fn evidence_canonical_bytes(e: &Evidence) -> Vec<u8> {
+    evidence_canonical(e).into_bytes()
+}
+
+/// sha256 of arbitrary evidence bytes, hex-encoded (stored with the receipt).
+pub fn digest_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
