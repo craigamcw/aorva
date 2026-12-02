@@ -924,7 +924,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4],
+        vec![1, 2, 3, 4, 5],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -934,7 +934,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 4,
+        versions_after, 5,
         "re-running install_schema must be a no-op"
     );
 
@@ -1109,6 +1109,151 @@ async fn release_requires_independent_verification_receipt() {
     assert!(!s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
 
     // The matching receipt, recompute-bound, makes the artifact eligible.
+    s.record_verification_receipt(
+        "ev",
+        &digest,
+        RES_E,
+        RES_D,
+        "opacus-rdp",
+        "verify_evidence.py",
+        "pass",
+    )
+    .await
+    .unwrap();
+    assert!(s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    cleanup(&admin, &_db).await;
+}
+
+#[tokio::test]
+async fn least_privilege_reconcile_restricted_to_verify_boundary() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s, operator) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    let auth_id = "least-priv-auth";
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = aorva_store::signing::mint_start_token(
+        &operator,
+        &aorva_store::signing::StartTokenPayload {
+            job: "ev".into(),
+            config_digest: CFG_A.into(),
+            cap_e: RES_E,
+            cap_d: RES_D,
+            policy: POLICY.into(),
+            worker_key: WK22.into(),
+            iat: now_secs - 1,
+            exp: now_secs + 600,
+            auth_id: auth_id.into(),
+        },
+    );
+    s.start_execution("ev", &token).await.unwrap();
+
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let evidence = aorva_store::signing::Evidence {
+        auth_id: auth_id.into(),
+        job: "ev".into(),
+        run_id: "least-priv-run".into(),
+        config_digest: CFG_A.into(),
+        artifact: ART_OK.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "opacus-rdp".into(),
+        epsilon_estimate: RES_E.to_string(),
+        epsilon_fixed: RES_E,
+        delta_fixed: RES_D,
+    };
+    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence);
+    let _sig = aorva_store::signing::sign_evidence(&worker, &evidence);
+    let digest = aorva_store::signing::digest_hex(&canonical);
+    let payload_digest = sqlx::query("SELECT token_digest FROM workload WHERE id = 'ev'")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get::<Option<String>, _>("token_digest")
+        .unwrap();
+
+    // Restricted (app) credentials: the authoritative reconcile is REFUSED,
+    // with or without the correct authorisation, before any state change.
+    let mut c = s.acquire().await.unwrap();
+    sqlx::raw_sql("SET ROLE aorva_app")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    for auth in [auth_id, ""] {
+        let r = sqlx::query(
+            "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
+        )
+        .bind("ev")
+        .bind(RES_E as i64)
+        .bind(RES_D as i64)
+        .bind(ART_OK)
+        .bind(&digest)
+        .bind(if auth.is_empty() { None } else { Some(auth_id.to_string()) })
+        .bind(if auth.is_empty() { None } else { Some(payload_digest.clone()) })
+        .fetch_optional(&mut *c)
+        .await;
+        assert!(r.is_err(), "app-role reconcile must be refused");
+    }
+    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
+    drop(c);
+    assert_eq!(s.state_of("ev").await.unwrap().as_deref(), Some("running"));
+
+    // Restricted (verify-boundary) credentials with the signed authorisation:
+    // the authoritative path.
+    let mut c = s.acquire().await.unwrap();
+    sqlx::raw_sql("SET ROLE aorva_verify")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let r = sqlx::query(
+        "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4, $5, $6, $7) AS state",
+    )
+    .bind("ev")
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .bind(ART_OK)
+    .bind(&digest)
+    .bind(auth_id)
+    .bind(&payload_digest)
+    .fetch_one(&mut *c)
+    .await;
+    assert!(
+        r.is_ok(),
+        "verify-role reconcile with the bound authorisation must succeed: {r:?}"
+    );
+    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
+    drop(c);
+
+    // The receipt boundary is equally restricted.
+    let mut c = s.acquire().await.unwrap();
+    sqlx::raw_sql("SET ROLE aorva_app")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let r = sqlx::query(
+        "SELECT record_receipt($1, $2, $3::numeric, $4::numeric, $5, $6, 'pass') AS recorded",
+    )
+    .bind("ev")
+    .bind(&digest)
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .bind("opacus-rdp")
+    .bind("verify_evidence.py")
+    .fetch_optional(&mut *c)
+    .await;
+    assert!(r.is_err(), "app-role receipts must be refused");
+    sqlx::raw_sql("RESET ROLE").execute(&mut *c).await.unwrap();
+    drop(c);
     s.record_verification_receipt(
         "ev",
         &digest,
