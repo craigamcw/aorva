@@ -16,6 +16,7 @@ use aorva_store::{Error, Store};
 use ed25519_dalek::SigningKey;
 use sqlx::Acquire;
 use sqlx::Connection as _;
+use sqlx::Row as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CFG_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -29,6 +30,63 @@ const POLICY: &str = "policy-a";
 // 1e-5 delta. Caps must exceed both when scaled.
 const RES_E: u64 = 12_000_000_000;
 const RES_D: u64 = 12_000_000_000_000;
+
+/// Reconcile through the verified evidence chain with freshly generated demo
+/// keys (tests are the operator; the operator key and worker key are minted
+/// per call). Token caps equal the reported caps; policy binds `policy`.
+#[allow(clippy::too_many_arguments)]
+async fn chain_reconcile(
+    s: &Store,
+    job: &str,
+    config: &str,
+    policy: &str,
+    re: u64,
+    rd: u64,
+    artifact: &str,
+) -> Result<String, Error> {
+    use aorva_store::signing::{self, Evidence, StartTokenPayload};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let worker = SigningKey::from_bytes(&[0x22; 32]);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let token = signing::mint_start_token(
+        &operator,
+        &StartTokenPayload {
+            job: job.into(),
+            config_digest: config.into(),
+            cap_e: re,
+            cap_d: rd,
+            policy: policy.into(),
+            worker_key: signing::vk_hex(&worker.verifying_key()),
+            iat: 0,
+        },
+    );
+    let evidence = Evidence {
+        job: job.into(),
+        run_id: format!("test-{job}-{nonce}"),
+        config_digest: config.into(),
+        artifact: artifact.into(),
+        started_at: "2026-12-02T00:00:00Z".into(),
+        finished_at: "2026-12-02T00:01:00Z".into(),
+        steps: 1,
+        noise_multiplier: "1.0".into(),
+        sample_rate: "1.0".into(),
+        seed: 0,
+        accountant: "test-fixture".into(),
+        epsilon_estimate: re.to_string(),
+        epsilon_fixed: re,
+        delta_fixed: rd,
+    };
+    let canonical = signing::evidence_canonical_bytes(&evidence);
+    let sig = signing::sign_evidence(&worker, &evidence);
+    let operator_vk = signing::vk_hex(&operator.verifying_key());
+    s.reconcile_with_evidence(job, &token, &canonical, &sig, &operator_vk)
+        .await
+}
 
 fn admin_url() -> Option<String> {
     match std::env::var("DATABASE_URL") {
@@ -113,8 +171,15 @@ async fn reserve_idempotent_conflict_overcap_and_lifecycle() {
         s.transition("a", "start", None, None, None).await,
         Err(Error::Transition)
     ));
-    assert_eq!(
+    // Hardening regression: the unsigned path is rejected outright...
+    assert!(matches!(
         s.transition("a", "reconcile", Some(4), Some(4), Some(ART_OK))
+            .await,
+        Err(Error::Invalid)
+    ));
+    // ...and the signed chain commits the run.
+    assert_eq!(
+        chain_reconcile(&s, "a", CFG_A, POLICY, 4, 4, ART_OK)
             .await
             .unwrap(),
         "committed"
@@ -161,7 +226,7 @@ async fn over_cap_reconcile_freezes_domain_fail_closed() {
     // Reported bound above the job's reserved cap: the incident converts the
     // job to uncertain, freezes the domain and returns a state, not an error.
     assert_eq!(
-        s.transition("a", "reconcile", Some(5), Some(4), Some(ART_OK))
+        chain_reconcile(&s, "a", CFG_A, POLICY, 5, 4, ART_OK)
             .await
             .unwrap(),
         "uncertain"
@@ -207,7 +272,7 @@ async fn release_gate_negative_matrix() {
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
     s.transition("a", "start", None, None, None).await.unwrap();
     assert!(!s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
-    s.transition("a", "reconcile", Some(4), Some(4), Some(ART_OK))
+    chain_reconcile(&s, "a", CFG_A, POLICY, 4, 4, ART_OK)
         .await
         .unwrap();
     assert!(s.release_check("a", ART_OK, CFG_A, POLICY).await.unwrap());
@@ -475,4 +540,69 @@ fn hex32(hex_str: &str) -> [u8; 32] {
         out[i] = u8::from_str_radix(&hex_str[2 * i..2 * i + 2], 16).unwrap();
     }
     out
+}
+
+#[tokio::test]
+async fn unsigned_reconcile_denied_and_release_requires_evidence() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+    let (_db, s) = fresh_db(&admin, 1_000_000_000_000, 100_000_000_000_000).await;
+
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    s.transition("ev", "start", None, None, None).await.unwrap();
+    // ev2 is reserved and started BEFORE the incident below: a frozen domain
+    // admits no new reservations or starts, but clean reconciliation of
+    // already-running jobs remains possible (SQL gates start, not reconcile).
+    s.reserve("ev2", CFG_A, RES_E, RES_D).await.unwrap();
+    s.transition("ev2", "start", None, None, None)
+        .await
+        .unwrap();
+
+    // Phase 2 (before the incident): the verified chain is the only committed
+    // path, and release stays tied to a persisted evidence digest: strip the
+    // digest and release flips false.
+    chain_reconcile(&s, "ev2", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    assert!(s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap());
+    let mut c2 = s.acquire().await.unwrap();
+    sqlx::query("UPDATE accounting_event SET evidence_digest = NULL WHERE job_id = 'ev2'")
+        .execute(&mut *c2)
+        .await
+        .unwrap();
+    drop(c2);
+    assert!(
+        !s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap(),
+        "release must require a persisted evidence digest"
+    );
+
+    // Phase 3: SQL boundary. Evidence-less reconcile takes the incident branch
+    // (state uncertain, NOT committed: no artifact becomes release-eligible
+    // without evidence) and freezes the domain: release then refuses everywhere
+    // until investigation, including for the already-committed ev2.
+    let mut c = s.acquire().await.unwrap();
+    let r = sqlx::query(
+        "SELECT transition_job($1, 'reconcile', $2::numeric, $3::numeric, $4) AS state",
+    )
+    .bind("ev")
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .bind(ART_OK)
+    .fetch_one(&mut *c)
+    .await;
+    match r {
+        Ok(row) => assert_eq!(row.get::<String, _>("state"), "uncertain"),
+        Err(e) => panic!("SQL reconcile failed unexpectedly: {e}"),
+    }
+    drop(c);
+    assert_eq!(
+        s.state_of("ev").await.unwrap().as_deref(),
+        Some("uncertain")
+    );
+    assert!(!s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap());
+    assert!(!s.release_check("ev2", ART_OK, CFG_A, POLICY).await.unwrap());
+
+    cleanup(&admin, &_db).await;
 }

@@ -160,8 +160,13 @@ impl Store {
         parse_state(&state)
     }
 
-    /// start | cancel | uncertain | charge_uncertain | reconcile.
-    /// `reconcile` takes the trusted reported budget and the artifact digest.
+    /// start | cancel | uncertain | charge_uncertain.
+    ///
+    /// `reconcile` is NOT accepted here: reconciliation requires the verified
+    /// execution-binding chain (operator token -> pinned worker key ->
+    /// worker-signed evidence) and is exposed only through
+    /// [`Store::reconcile_with_evidence`]. There is no unsigned path through
+    /// this API, and the SQL boundary rejects evidence-less reconciles too.
     pub async fn transition(
         &self,
         job: &str,
@@ -170,6 +175,9 @@ impl Store {
         reported_d: Option<u64>,
         artifact: Option<&str>,
     ) -> Result<String, Error> {
+        if action == "reconcile" {
+            return Err(Error::Invalid);
+        }
         self.do_transition(job, action, reported_e, reported_d, artifact, None)
             .await
     }

@@ -46,7 +46,7 @@ BEGIN
  ELSIF action='charge_uncertain' AND w.state='uncertain' THEN
  next_state:='charged_uncertain'; UPDATE privacy_domain SET held_e=held_e-w.e,held_d=held_d-w.d,spent_e=spent_e+w.e,spent_d=spent_d+w.d WHERE id=dom.id;
  ELSIF action='reconcile' AND w.state='running' THEN
- IF reported_e IS NULL OR reported_d IS NULL OR reported_e<0 OR reported_d<0 OR reported_e<>trunc(reported_e) OR reported_d<>trunc(reported_d) OR reported_e>w.e OR reported_d>w.d OR artifact IS NULL OR artifact !~ '^[0-9a-f]{64}$' THEN
+ IF evidence_digest IS NULL OR evidence_digest = '' OR reported_e IS NULL OR reported_d IS NULL OR reported_e<0 OR reported_d<0 OR reported_e<>trunc(reported_e) OR reported_d<>trunc(reported_d) OR reported_e>w.e OR reported_d>w.d OR artifact IS NULL OR artifact !~ '^[0-9a-f]{64}$' THEN
  next_state:='uncertain'; UPDATE privacy_domain SET frozen=true WHERE id=dom.id;
  ELSE next_state:='committed'; UPDATE privacy_domain SET held_e=held_e-w.e,held_d=held_d-w.d,spent_e=spent_e+w.e,spent_d=spent_d+w.d WHERE id=dom.id; END IF;
  ELSE RAISE EXCEPTION 'transition denied'; END IF;
@@ -56,5 +56,5 @@ END $$;
 -- Decision only: actual publication must be mediated by controlled artifact storage.
 -- Reconciliation values are trusted operator inputs, not independently validated DP evidence.
 CREATE FUNCTION release_check(job text, artifact text, cfg text, policy_version text) RETURNS boolean LANGUAGE sql AS $$
- SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed' AND w.artifact_digest=artifact AND w.config_digest=cfg AND w.policy=policy_version AND d.policy=policy_version FROM workload w JOIN privacy_domain d ON d.id=w.domain_id WHERE w.id=job),false)
+ SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed' AND w.artifact_digest=artifact AND w.config_digest=cfg AND w.policy=policy_version AND d.policy=policy_version AND EXISTS (SELECT 1 FROM accounting_event a WHERE a.job_id=w.id AND a.event='committed' AND a.evidence_digest IS NOT NULL) FROM workload w JOIN privacy_domain d ON d.id=w.domain_id WHERE w.id=job),false)
 $$;
