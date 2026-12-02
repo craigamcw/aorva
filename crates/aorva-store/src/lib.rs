@@ -113,6 +113,19 @@ pub struct Store {
     operator_vk: Option<ed25519_dalek::VerifyingKey>,
 }
 
+/// Versioned schema migrations, applied in ascending order by
+/// [`Store::install_schema`]. New DDL lands as the next numbered file.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        include_str!("../../../storage/migrations/001_baseline.sql"),
+    ),
+    (
+        2,
+        include_str!("../../../storage/migrations/002_evidence_digest_format.sql"),
+    ),
+];
+
 impl Store {
     /// Connect with a bounded pool. Call [`Store::install_schema`] and
     /// [`Store::seed`] on a fresh database before use.
@@ -147,27 +160,79 @@ impl Store {
         })
     }
 
-    /// Execute storage/schema.sql if the domain table does not exist yet.
+    /// Test and tooling access to the pool for direct SQL assertions.
+    pub fn pool_ref(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+
+    /// Apply versioned schema migrations (storage/migrations/*.sql, ascending).
+    /// Idempotent: applied versions are recorded in schema_migrations; an
+    /// install predating the migration runner is stamped at the baseline
+    /// version. Each migration runs inside its own transaction.
     pub async fn install_schema(&self) -> sqlx::Result<()> {
-        let exists: bool =
+        raw_sql(
+            "CREATE TABLE IF NOT EXISTS schema_migrations \
+             (version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .execute(&self.pool)
+        .await?;
+        let legacy: bool =
             sqlx::query("SELECT to_regclass('public.privacy_domain') IS NOT NULL AS ok")
                 .fetch_one(&self.pool)
                 .await?
                 .get("ok");
-        if !exists {
-            raw_sql(include_str!("../../../storage/schema.sql"))
+        let current: Option<i64> = sqlx::query("SELECT MAX(version) AS v FROM schema_migrations")
+            .fetch_one(&self.pool)
+            .await?
+            .get("v");
+        if legacy && current.is_none() {
+            raw_sql("INSERT INTO schema_migrations(version) VALUES (1)")
                 .execute(&self.pool)
                 .await?;
+        }
+        let current: i64 =
+            sqlx::query("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
+                .fetch_one(&self.pool)
+                .await?
+                .get("v");
+        for (version, sql) in MIGRATIONS {
+            if *version <= current {
+                continue;
+            }
+            let mut tx = self.pool.begin().await?;
+            raw_sql(sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migrations(version) VALUES ($1)")
+                .bind(*version)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
         }
         Ok(())
     }
 
     /// Bootstrap the single population (operator-controlled, immutable policy).
     pub async fn seed(&self, cap_e: u64, cap_d: u64, policy: &str) -> Result<(), Error> {
+        // Bootstrap conflict rejection: an existing configuration is either
+        // identical (no-op) or this call is an operator error.
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT policy, cap_e::text || '|' || cap_d::text \
+             FROM privacy_domain WHERE id = 'population-v1'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db)?;
+        let want_caps = format!("{}|{}", pg_i64(cap_e)?, pg_i64(cap_d)?);
+        if let Some((have_policy, have_caps)) = existing {
+            if have_policy != policy || have_caps != want_caps {
+                return Err(Error::Db(
+                    "conflicting bootstrap configuration: domain already seeded with different caps or policy".into(),
+                ));
+            }
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO privacy_domain (id, policy, cap_e, cap_d)
-             VALUES ('population-v1', $1, $2::numeric, $3::numeric)
-             ON CONFLICT (id) DO NOTHING",
+             VALUES ('population-v1', $1, $2::numeric, $3::numeric)",
         )
         .bind(policy)
         .bind(pg_i64(cap_e)?)

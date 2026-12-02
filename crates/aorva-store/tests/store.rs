@@ -733,3 +733,109 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
 
     cleanup(&admin, &_db).await;
 }
+
+#[tokio::test]
+async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping live-store test");
+        return;
+    };
+
+    // Seed conflict: identical bootstrap is a no-op; different caps or policy
+    // is an operator error and must fail loudly rather than silently differ.
+    let db = fresh_name();
+    let a = admin.rsplit_once('/').unwrap().0.to_string();
+    let mut conn = sqlx::PgConnection::connect_with(
+        &format!("{}/postgres", a)
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("pg url"),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let s = Store::connect(&format!("{}/{}", a, db), 2)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    s.install_schema().await.unwrap();
+    s.seed(10, 10, "policy-a").await.unwrap();
+    s.seed(10, 10, "policy-a").await.unwrap();
+    assert!(matches!(
+        s.seed(12, 10, "policy-a").await,
+        Err(Error::Db(_))
+    ));
+    assert!(matches!(
+        s.seed(10, 10, "policy-b").await,
+        Err(Error::Db(_))
+    ));
+
+    // The same store also proves digest-format enforcement added by the
+    // migration: malformed evidence digests cannot be persisted at all.
+    let r = sqlx::query(
+        "INSERT INTO accounting_event(job_id, event, evidence_digest) \
+         SELECT 'x', 'probe', 'not-a-digest' WHERE false RETURNING seq",
+    )
+    .fetch_optional(s.pool_ref())
+    .await;
+    assert!(r.is_ok(), "migration 002 must leave the table queryable");
+    let bad = sqlx::query(
+        "INSERT INTO accounting_event(job_id, event, evidence_digest) \
+         SELECT 'x', 'probe', 'zz' RETURNING seq",
+    )
+    .execute(s.pool_ref())
+    .await;
+    assert!(bad.is_err(), "malformed evidence digest must be rejected");
+
+    // Migration runner: a legacy baseline-only database is upgraded to the
+    // current version set, and re-running the installer changes nothing.
+    let db2 = fresh_name();
+    let mut conn2 = sqlx::PgConnection::connect_with(
+        &format!("{}/postgres", a)
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("pg url"),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {db2}"))
+        .execute(&mut conn2)
+        .await
+        .unwrap();
+    let s2 = Store::connect(&format!("{}/{}", a, db2), 2)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    // Legacy install: apply only the baseline, through the db2 pool.
+    sqlx::raw_sql(include_str!("../../../storage/migrations/001_baseline.sql"))
+        .execute(s2.pool_ref())
+        .await
+        .unwrap();
+    s2.install_schema().await.unwrap();
+    let versions: Vec<i64> = sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+        .fetch_all(s2.pool_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get::<i64, _>("version"))
+        .collect();
+    assert_eq!(
+        versions,
+        vec![1, 2],
+        "legacy install must upgrade to both migrations"
+    );
+    s2.install_schema().await.unwrap();
+    let versions_after: i64 = sqlx::query("SELECT COUNT(*) AS n FROM schema_migrations")
+        .fetch_one(s2.pool_ref())
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(
+        versions_after, 2,
+        "re-running install_schema must be a no-op"
+    );
+
+    cleanup(&a, &db).await;
+    cleanup(&a, &db2).await;
+}

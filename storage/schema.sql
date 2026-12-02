@@ -1,5 +1,8 @@
 -- Experimental PostgreSQL reference. Run only on disposable databases.
 -- Single population, one immutable policy; trusted operator, no direct worker SQL.
+-- READ-ONLY MIRROR: the authoritative install path is storage/migrations
+-- (versioned, applied by Store::install_schema). This file mirrors the latest
+-- schema state for review; do not execute it directly on an existing install.
 CREATE TABLE privacy_domain (
  id text PRIMARY KEY CHECK (id = 'population-v1'), policy text NOT NULL,
  cap_e numeric(20,0) NOT NULL CHECK (cap_e BETWEEN 0 AND 18446744073709551615),
