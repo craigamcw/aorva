@@ -134,10 +134,14 @@ def main() -> int:
 
     # 5. operator start token (canonical bytes signed by the operator)
     iat = int(time.time())
+    auth_id = f"prod-run-{iat}"
+    exp = iat + 3600
     payload = {
+        "auth_id": auth_id,
         "cap_d": res_d,
         "cap_e": res_e,
         "config_digest": cfg_digest,
+        "exp": exp,
         "iat": iat,
         "job": "prod-run",
         "policy": "policy-a",
@@ -163,6 +167,7 @@ def main() -> int:
     evidence = {
         "accountant": "opacus-rdp",
         "artifact": artifact,
+        "auth_id": auth_id,
         "config_digest": cfg_digest,
         "delta_fixed": delta_fixed,
         "epsilon_estimate": repr(result["epsilon_estimate"]),

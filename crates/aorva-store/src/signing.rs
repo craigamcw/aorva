@@ -89,14 +89,25 @@ pub struct StartTokenPayload {
     pub policy: String,
     pub worker_key: String,
     pub iat: u64,
+    /// Expiry (unix seconds, inclusive-pass before). Required: exp must be
+    /// greater than iat; the store rejects zero-expiry tokens.
+    pub exp: u64,
+    /// Unique execution authorisation id, minted once by the operator and
+    /// present in the evidence bundle: binds token, run identity and evidence.
+    pub auth_id: String,
 }
 
 fn token_canonical(p: &StartTokenPayload) -> String {
     format!(
-        "{{\"cap_d\":{},\"cap_e\":{},\"config_digest\":{},\"iat\":{},\"job\":{},\"policy\":{},\"worker_key\":{}}}",
+        concat!(
+            "{{\"auth_id\":{},\"cap_d\":{},\"cap_e\":{},\"config_digest\":{},\"exp\":{},",
+            "\"iat\":{},\"job\":{},\"policy\":{},\"worker_key\":{}}}"
+        ),
+        json_str(&p.auth_id),
         p.cap_d,
         p.cap_e,
         json_str(&p.config_digest),
+        p.exp,
         p.iat,
         json_str(&p.job),
         json_str(&p.policy),
@@ -110,6 +121,8 @@ fn token_canonical(p: &StartTokenPayload) -> String {
 /// canonicalisation happens on the wire.
 #[derive(Debug, Clone)]
 pub struct Evidence {
+    /// Same unique authorisation id as the operator start token.
+    pub auth_id: String,
     pub job: String,
     pub run_id: String,
     pub config_digest: String,
@@ -129,13 +142,14 @@ pub struct Evidence {
 fn evidence_canonical(e: &Evidence) -> String {
     format!(
         concat!(
-            "{{\"accountant\":{},\"artifact\":{},\"config_digest\":{},\"delta_fixed\":{},",
+            "{{\"accountant\":{},\"artifact\":{},\"auth_id\":{},\"config_digest\":{},\"delta_fixed\":{},",
             "\"epsilon_estimate\":{},\"epsilon_fixed\":{},\"finished_at\":{},\"job\":{},",
             "\"noise_multiplier\":{},\"run_id\":{},\"sample_rate\":{},\"seed\":{},",
             "\"started_at\":{},\"steps\":{}}}"
         ),
         json_str(&e.accountant),
         json_str(&e.artifact),
+        json_str(&e.auth_id),
         json_str(&e.config_digest),
         e.delta_fixed,
         json_str(&e.epsilon_estimate),
@@ -207,6 +221,8 @@ pub fn verify_start_token(
         policy: s("policy")?,
         worker_key: s("worker_key")?,
         iat: n("iat")?,
+        exp: n("exp")?,
+        auth_id: s("auth_id")?,
     })
 }
 
@@ -223,6 +239,7 @@ pub fn parse_evidence(bytes: &[u8]) -> Result<Evidence, Error> {
     let n =
         |k: &str| -> Result<u64, Error> { v.get(k).and_then(|x| x.as_u64()).ok_or(Error::Invalid) };
     Ok(Evidence {
+        auth_id: s("auth_id")?,
         job: s("job")?,
         run_id: s("run_id")?,
         config_digest: s("config_digest")?,

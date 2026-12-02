@@ -20,8 +20,12 @@ const CFG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const ART: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const POLICY: &str = "policy-a";
 const RUN_ID: &str = "2026-12-01-baselines-noise0.8-seed42";
-// Fixed-point magnitudes in 1e-9 epsilon / 1e-18 delta quanta: the reserve
-// carries 12 epsilon and the evidence reports 8.73182993236997 (ceil at 1e-9).
+const AUTH_ID: &str = "demo-auth-0001";
+// Demo tokens are long-lived fixtures; production mints short expiries. The
+// store rejects exp==0, so the demo pins a far-future expiry.
+const DEMO_EXP: u64 = 4_102_444_800; // 2100-01-01
+                                     // Fixed-point magnitudes in 1e-9 epsilon / 1e-18 delta quanta: the reserve
+                                     // carries 12 epsilon and the evidence reports 8.73182993236997 (ceil at 1e-9).
 const RES_E: u64 = 12_000_000_000;
 const RES_D: u64 = 12_000_000_000_000;
 
@@ -85,6 +89,8 @@ async fn main() {
             policy: POLICY.into(),
             worker_key: vk_hex(&worker.verifying_key()),
             iat: 0,
+            exp: DEMO_EXP,
+            auth_id: AUTH_ID.into(),
         },
     );
     let payload = verify_start_token(&token, &operator.verifying_key()).expect("token verify");
@@ -94,6 +100,7 @@ async fn main() {
     );
 
     let evidence = aorva_store::signing::Evidence {
+        auth_id: AUTH_ID.into(),
         job: "ev".into(),
         run_id: RUN_ID.into(),
         config_digest: CFG.into(),

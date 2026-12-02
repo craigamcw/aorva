@@ -38,6 +38,8 @@ pub enum Error {
     Transition,
     /// The operator verification key is not configured in trusted config.
     NotConfigured,
+    /// Start token has expired.
+    Expired,
     Db(String),
 }
 
@@ -50,6 +52,7 @@ impl std::fmt::Display for Error {
             Error::Missing => write!(f, "unknown job"),
             Error::Transition => write!(f, "transition denied"),
             Error::NotConfigured => write!(f, "operator verification key not configured"),
+            Error::Expired => write!(f, "start token expired"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -266,13 +269,29 @@ impl Store {
             return Err(Error::NotConfigured);
         };
         let payload = signing::verify_start_token(token, &operator_vk)?;
-        if payload.job != job {
+        if payload.job != job || payload.auth_id.is_empty() {
             return Err(Error::Invalid);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if payload.exp <= payload.iat {
+            return Err(Error::Invalid);
+        }
+        if now >= payload.exp {
+            return Err(Error::Expired);
         }
         // Byte-exact canonical input required: the signed, hashed and stored
         // bytes are one and the same sequence. Parse-equivalent but
         // differently-encoded submissions are rejected before signature checks.
         let evidence = signing::parse_evidence(evidence_bytes)?;
+        if evidence.auth_id != payload.auth_id {
+            // Unique execution authorisation: the evidence must belong to the
+            // token's single authorisation. Replay against a settled job is
+            // impossible through the state machine (running -> committed once).
+            return Err(Error::Invalid);
+        }
         if evidence_bytes != signing::evidence_canonical_bytes(&evidence) {
             return Err(Error::Invalid);
         }

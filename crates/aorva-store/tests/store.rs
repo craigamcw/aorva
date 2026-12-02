@@ -30,6 +30,7 @@ const POLICY: &str = "policy-a";
 // 1e-5 delta. Caps must exceed both when scaled.
 const RES_E: u64 = 12_000_000_000;
 const RES_D: u64 = 12_000_000_000_000;
+const AUTH_ID_TEST: &str = "claims-auth-0001";
 
 /// Reconcile through the verified evidence chain with freshly generated demo
 /// keys (tests are the operator; the operator key and worker key are minted
@@ -53,6 +54,12 @@ async fn chain_reconcile(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let auth_id = format!("chain-{job}-{nonce}");
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
     let token = signing::mint_start_token(
         &operator,
         &StartTokenPayload {
@@ -63,9 +70,12 @@ async fn chain_reconcile(
             policy: policy.into(),
             worker_key: signing::vk_hex(&worker.verifying_key()),
             iat: 0,
+            exp,
+            auth_id: auth_id.clone(),
         },
     );
     let evidence = Evidence {
+        auth_id: auth_id.clone(),
         job: job.into(),
         run_id: format!("test-{job}-{nonce}"),
         config_digest: config.into(),
@@ -426,10 +436,13 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
             policy: POLICY.into(),
             worker_key: worker_vk.clone(),
             iat: 0,
+            exp: 1796233341,
+            auth_id: AUTH_ID_TEST.into(),
         },
     );
 
     let evidence = aorva_store::signing::Evidence {
+        auth_id: AUTH_ID_TEST.into(),
         job: "ev".into(),
         run_id: "2026-12-01-baselines-noise0.8-seed42".into(),
         config_digest: CFG_A.into(),
@@ -474,6 +487,8 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
                 policy: POLICY.into(),
                 worker_key: worker_vk.clone(),
                 iat: 0,
+                exp: 1796233341,
+                auth_id: AUTH_ID_TEST.into(),
             },
         )
     };
@@ -498,6 +513,8 @@ async fn signed_evidence_chain_binds_run_to_reservation() {
             policy: POLICY.into(),
             worker_key: worker_vk.clone(),
             iat: 0,
+            exp: 1796233341,
+            auth_id: AUTH_ID_TEST.into(),
         },
     );
     assert!(matches!(
@@ -649,10 +666,13 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
                 policy: policy.into(),
                 worker_key: worker_vk.clone(),
                 iat: 0,
+                exp: 1796233341,
+                auth_id: AUTH_ID_TEST.into(),
             },
         )
     };
-    let evidence = |eps_fixed: u64, d_fixed: u64| aorva_store::signing::Evidence {
+    let evidence = |auth: &str, eps_fixed: u64, d_fixed: u64| aorva_store::signing::Evidence {
+        auth_id: auth.into(),
         job: "ev".into(),
         run_id: "test-claims".into(),
         config_digest: CFG_A.into(),
@@ -672,8 +692,9 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
     // Under-covered authorisation: token caps below the authoritative
     // reservation are rejected before the SQL boundary.
     let under = mint(RES_E - 1, RES_D, POLICY);
-    let canonical = aorva_store::signing::evidence_canonical_bytes(&evidence(RES_E, RES_D));
-    let sig = aorva_store::signing::sign_evidence(&worker, &evidence(RES_E, RES_D));
+    let canonical =
+        aorva_store::signing::evidence_canonical_bytes(&evidence(AUTH_ID_TEST, RES_E, RES_D));
+    let sig = aorva_store::signing::sign_evidence(&worker, &evidence(AUTH_ID_TEST, RES_E, RES_D));
     assert!(matches!(
         s.reconcile_with_evidence("ev", &under, &canonical, &sig)
             .await,
@@ -694,7 +715,8 @@ async fn token_claims_and_noncanonical_bytes_rejected() {
         .replace(":", ": ")
         .into_bytes();
     let _unused_spaced_marker = 0;
-    let spaced_sig = aorva_store::signing::sign_evidence(&worker, &evidence(RES_E, RES_D));
+    let spaced_sig =
+        aorva_store::signing::sign_evidence(&worker, &evidence(AUTH_ID_TEST, RES_E, RES_D));
     assert!(matches!(
         s.reconcile_with_evidence("ev", &mint(RES_E, RES_D, POLICY), &spaced, &spaced_sig)
             .await,
