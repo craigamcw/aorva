@@ -30,7 +30,7 @@ jobs:
       # every workspace suite report as ok, none skipped by a missing URL.
       - run: |
           output=$(DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1)
-          echo "$output" | grep -F "test result: ok. 13 passed"
+          echo "$output" | grep -F "test result: ok. 17 passed"
           if echo "$output" | grep -q "skipping live-store test"; then
             echo "database integration tests silently skipped"; exit 1
           fi
