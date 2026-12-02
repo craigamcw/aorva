@@ -52,3 +52,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 proofs/check_model.py
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Regression guard: no tracked evidence artifact may carry credentials.
+      - run: |
+          if grep -rl '"db_url"' examples/private-training/*.json 2>/dev/null; then
+            echo "tracked evidence artifact contains db_url"; exit 1
+          fi

@@ -2,3 +2,6 @@
 __pycache__/
 .venv/
 *.pyc
+
+# generated bundles carry no secrets and are not tracked
+examples/private-training/evidence-chain-prod.json
