@@ -12,9 +12,9 @@ All issues remain open; maintainer review and publication pending.
 | 6 | Synthetic classification and training lab | Local reference implementation and Fashion-MNIST |
 | 7 | Opacus example | Install/run, validate assumptions and integrate trusted worker |
 | 8 | SQL digest/config/policy decision check | Real evidence validation and controlled publication |
-| 9 | Baseline experiment script (results sandbox-only, not in repo) | Reproducible in-repo results, private runs, controlled comparison |
+| 9 | Three-seed baseline and Opacus noise sweep, executed (results in repo, torch CPU) | Memory metrics, controlled comparison |
 | 10 | Quickstart and CI draft | CLI/service, CI execution, release gate |
-| 11 | Tiny causal transformer script (sandbox-only execution) | Reproducible in-repo run; private training and memorisation experiments |
+| 11 | Tiny causal transformer, executed (results in repo) | Private training and memorisation experiments |
 | 12 | TLA+ draft and bounded Python exploration | TLC run, proof, PET integrations |
 
-No release. No sensitive data. No claims of proven DP, production safety or complete mediation. Verified locally (rustc 1.100.1): cargo tests 5/5, clippy clean, rustfmt clean; abstract checker re-run (218 states, 432 transitions). PostgreSQL, TLC, Opacus and PyTorch remain unvalidated in this environment.
+No release. No sensitive data. No claims of proven DP, production safety or complete mediation. Verified locally (rustc 1.100.1): cargo tests 5/5, clippy clean, rustfmt clean; abstract checker re-run (218 states, 432 transitions). PyTorch 2.15.0+cpu and Opacus 1.6.0: all three Python examples executed; reports stored under examples/. PostgreSQL and TLC remain unvalidated in this environment.

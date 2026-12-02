@@ -1,0 +1,34 @@
+{
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "runs": [
+    {
+      "seed": 42,
+      "torch": "2.15.0+cpu",
+      "initial_train_loss": 0.7703452110290527,
+      "final_train_loss": 0.09379623085260391,
+      "held_out_accuracy": 0.9850000143051147,
+      "private": false
+    },
+    {
+      "seed": 43,
+      "torch": "2.15.0+cpu",
+      "initial_train_loss": 0.7646242380142212,
+      "final_train_loss": 0.08745566010475159,
+      "held_out_accuracy": 0.9850000143051147,
+      "private": false
+    },
+    {
+      "seed": 44,
+      "torch": "2.15.0+cpu",
+      "initial_train_loss": 0.7158480882644653,
+      "final_train_loss": 0.08606304973363876,
+      "held_out_accuracy": 0.9900000095367432,
+      "private": false
+    }
+  ],
+  "note": "synthetic public data; no differential privacy claim; executed with torch CPU"
+}

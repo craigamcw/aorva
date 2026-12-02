@@ -21,4 +21,4 @@
 | T17 | Attempt external checkpoint export | Denied in controlled deployment; advisory-only if not enforced |
 | T18 | Policy cap reduction below spent+reserved | Reject change |
 
-In-memory unit tests locally cover T01-T06 and T09; all remaining cases unexecuted. These are release criteria. Property-based state-machine tests and real PostgreSQL integration tests required; in-memory mocks alone insufficient.
+In-memory unit tests locally cover T01-T06 and T09; the public side of T16 (baseline and DP reports) is reproduced under examples/; all other cases unexecuted. These are release criteria. Property-based state-machine tests and real PostgreSQL integration tests required; in-memory mocks alone insufficient.

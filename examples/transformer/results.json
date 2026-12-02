@@ -1,0 +1,8 @@
+{
+  "seed": 42,
+  "initial_held_out_loss": 2.4449923038482666,
+  "final_held_out_loss": 0.0033298989292234182,
+  "causal_prefix_test": true,
+  "private": false,
+  "limitation": "held-out examples share repeating patterns; not generalization or memorisation benchmark"
+}
