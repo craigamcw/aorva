@@ -14,4 +14,7 @@ Assets: protected data, checkpoints, gradients, accounting state, policy, creden
 | Numerical understatement | Checked fixed point and conservative validated conversion | Upstream numerical error |
 | Sensitive telemetry | Public metadata only; separately account data-derived outputs | Accidental disclosure |
 
-A prototype that lacks controlled storage must describe its release gate as advisory only. No sensitive real data until independent review and deployment validation.
+Duplicate settlement and execution replay are distinct enforced invariants: a
+committed job cannot reconcile again, and a bound authorisation cannot be
+consumed twice, so repeated execution requires a fresh reservation inside the
+accounting caps. A prototype that lacks controlled storage must describe its release gate as advisory only. No sensitive real data until independent review and deployment validation.

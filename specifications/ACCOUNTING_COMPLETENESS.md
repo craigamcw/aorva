@@ -232,6 +232,24 @@ To our knowledge the completeness-by-state-machine formulation with a live-verif
 crash map has no published antecedent; nearest-work re-verification is required
 before submission.
 
+## 7a. Second hardening sprint (2026-12-02)
+
+Applied against the second review: the verifier trust root comes from the
+verifier invocation, never from the bundle; the execution authorisation is
+bound atomically at start (binding consumed once; reconciliation settles the
+bound authorisation, with the same equality re-checked by SQL), so execution
+replay and duplicate settlement are separately enforced invariants; release
+eligibility requires an independent verification receipt (record_receipt) from
+the verification-boundary role; PostgreSQL roles (aorva_app / aorva_verify)
+restrict authoritative reconcile and receipts; versioned migrations replace the
+bootstrap skip and seed() rejects conflicting configurations; the checker
+compares independent counters on every incoming transition including already
+visited states; Python dependencies are pinned and the verifier covers
+tampering, identity binding, audit mode and cross-language canonicalisation
+vectors (the verifier's worker-signature check was restored after the
+adversarial suite caught its absence); CI hard-fails silently skipped database
+tests. Interface-level enforcement is tabulated in docs/INTERFACE_MATRIX.md.
+
 ## 8. Next steps
 
 1. T1 execution binding (signed worker identity) is now enforced as a mechanism
