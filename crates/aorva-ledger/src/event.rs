@@ -25,13 +25,37 @@ pub enum LedgerEventError {
 /// ledger never re-verifies receipt signatures (see docs/INTERFACE_MATRIX.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerEvent {
-    pub version: u64,
-    pub kind: String,
-    pub job_id: String,
-    pub evidence_digest: String,
-    pub receipt_hash: String,
-    pub seq: i64,
-    pub committed_at: u64,
+    version: u64,
+    kind: String,
+    job_id: String,
+    evidence_digest: String,
+    receipt_hash: String,
+    seq: i64,
+    committed_at: u64,
+}
+
+impl LedgerEvent {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+    pub fn evidence_digest(&self) -> &str {
+        &self.evidence_digest
+    }
+    pub fn receipt_hash(&self) -> &str {
+        &self.receipt_hash
+    }
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+    pub fn committed_at(&self) -> u64 {
+        self.committed_at
+    }
 }
 
 fn canonical_json(map: &BTreeMap<String, String>) -> String {
