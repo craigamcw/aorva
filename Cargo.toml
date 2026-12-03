@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/aorva-core", "crates/aorva-store"]
+members = ["crates/aorva-core", "crates/aorva-store", "crates/aorva-ledger"]
 resolver = "2"

@@ -1,0 +1,17 @@
+[package]
+name = "aorva-ledger"
+version = "0.1.0-alpha.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Aorva transparency ledger: append-only RFC 6962 Merkle tree of authenticated receipt events with signed tree checkpoints and verifiable inclusion and consistency proofs"
+
+[dependencies]
+aorva-store = { path = "../aorva-store" }
+ed25519-dalek = "2"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[dev-dependencies]
+ed25519-dalek = "2"
