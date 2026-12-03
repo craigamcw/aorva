@@ -227,6 +227,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         18,
         include_str!("../../../storage/migrations/018_release_check_privileges.sql"),
     ),
+    (
+        19,
+        include_str!("../../../storage/migrations/019_transparency_ledger.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
