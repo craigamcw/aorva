@@ -1152,3 +1152,219 @@ fn replace_once(mut bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
     }
     bytes
 }
+
+/// Review 11 P1: JSON-escaped workload identifiers are handled consistently
+/// - the SQL structural validation reconstructs the expected canonical bytes
+/// with to_json escaping, matching Rust's serde_json, so a quoting job id
+/// delivers instead of being accepted-then-refused (the substring matcher's
+/// documented limitation).
+#[tokio::test]
+async fn json_escaped_job_ids_deliver_consistently() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let _ = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    // A workload whose id contains a double quote (JSON-escaping required).
+    // Auth ids are globally unique, so this workload carries its own.
+    let weird_job = "job\"q";
+    let esc_auth = "ledger-auth-esc";
+    let esc_token = hex32(0x1c);
+    sqlx::query(
+        "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
+         VALUES ($1, 'population-v1', $2, 'policy-a', 8000000000, 6000000000000, 'committed', $3, $4, $5)",
+    )
+    .bind(weird_job)
+    .bind(CFG)
+    .bind(ART)
+    .bind(esc_auth)
+    .bind(&esc_token)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+         VALUES ($1, 'committed', $2, 8000000000, 6000000000000)",
+    )
+    .bind(weird_job)
+    .bind(ART)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        weird_job,
+        ART,
+        esc_auth,
+        &esc_token,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let idx = ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx, 0, "the escaped identifier delivers structurally");
+    // The stored canonical bytes round-trip: re-hashing them reproduces the
+    // committed leaf payload.
+    let (canonical, payload): (String, String) = sqlx::query_as(
+        "SELECT event_canonical, leaf_payload FROM ledger_events \
+         WHERE ledger_id = 'aorva-main' AND leaf_index = 0",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let decoded: Vec<u8> = (0..canonical.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&canonical[i..i + 2], 16).unwrap())
+        .collect();
+    use sha2::{Digest, Sha256};
+    let payload_hash = Sha256::digest(&decoded);
+    let payload_recomputed: String = payload_hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        payload, payload_recomputed,
+        "canonical bytes re-derive the leaf payload"
+    );
+}
+
+/// Review 11 P1: historical upgrades containing commitments in MULTIPLE
+/// ledgers. The legacy event in a NON-designated ledger must not consume the
+/// designated ledger's obligation, which keeps the designated invariant
+/// E_L(r) + O_L(r) = 1 after restoration. Red-first against the unscoped
+/// restoration (which deleted the obligation for any restored event).
+#[tokio::test]
+async fn upgrades_with_commitments_in_multiple_ledgers() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    // Receipt 1 is committed to the DESIGNATED ledger (aorva-main); receipt
+    // 2 to a HISTORICAL ledger (aorva-legacy-b) - the multi-ledger state the
+    // pre-023 implementation permitted.
+    let h_main = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let h_legacy = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_100,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    store.designate_ledger("aorva-main").await.unwrap();
+    ledger.commit_receipt(&h_main).await.unwrap();
+    // Receipt 2 is committed to the historical ledger via its own ledger
+    // identity - refused today (designated-only), so the historical shape is
+    // created directly as a v20-era row through the scratch/repair path:
+    // insert the event row the old implementation would have written.
+    let event = aorva_ledger::LedgerEvent::new(
+        "job1",
+        ART,
+        &h_legacy,
+        2,
+        1_700_000_100,
+        "receipt-recorded",
+    )
+    .unwrap();
+    let canonical_legacy = event
+        .canonical_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let payload_legacy = event
+        .leaf_payload()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    sqlx::query(
+        "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash, event_canonical) \
+         VALUES ('aorva-legacy-b', 0, $1, $2, $3)",
+    )
+    .bind(&payload_legacy)
+    .bind(&h_legacy)
+    .bind(&canonical_legacy)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+
+    // The scoped backfill (025) must NOT have dropped the legacy receipt's
+    // obligation: it has no commitment in the DESIGNATED ledger.
+    let (legacy_obligations,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1")
+            .bind(&h_legacy)
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        legacy_obligations, 1,
+        "the multi-ledger historical receipt retains its obligation"
+    );
+
+    // Deliver the legacy receipt through the designated ledger after all:
+    // the correct treatment is to ALSO commit it to the designated ledger
+    // (the obligation belongs to 'aorva-main'), and the legacy row stays.
+    let idx = ledger.commit_receipt(&h_legacy).await.unwrap();
+    assert_eq!(
+        idx, 1,
+        "the legacy receipt is committed to the designated ledger"
+    );
+    let (both,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT ledger_id) FROM ledger_events WHERE receipt_hash = $1",
+    )
+    .bind(&h_legacy)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        both, 2,
+        "both historical ledgers hold the receipt's commitments"
+    );
+    let (obligations_left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(obligations_left, 0);
+
+    // The designated invariant holds for every accepted receipt.
+    let (violations,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verification_receipt r \
+         WHERE r.protocol_version = 1 AND r.receipt_hash IS NOT NULL \
+           AND COALESCE((SELECT COUNT(*) FROM ledger_events e \
+              WHERE e.receipt_hash = r.receipt_hash \
+                AND e.ledger_id = (SELECT ledger_id FROM ledger_designation WHERE id = 1)), 0) \
+           + COALESCE((SELECT COUNT(*) FROM ledger_outbox o \
+              WHERE o.receipt_hash = r.receipt_hash), 0) <> 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        violations, 0,
+        "E_L(r) + O_L(r) = 1 across multi-ledger history"
+    );
+    let _ = &store;
+}

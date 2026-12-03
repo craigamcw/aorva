@@ -26,6 +26,13 @@ mod hist {
     pub type StashedRow = (String, i64, String, String, String, i64, i64, String);
 }
 
+/// The maintenance-mode advisory lock key (fixed constant, mirrored by
+/// migration 025's definer): historical upgrade preparation and restoration
+/// hold it for their WHOLE transaction, and every runtime append takes it
+/// first, so the two are exclusively serialised - enforced, not expected
+/// (review 11, P1).
+pub const LEDGER_MAINTENANCE_LOCK: i64 = 618970019642690137;
+
 /// A row of ledger_checkpoints as retrieved by checkpoint():
 /// (root, signature, signed_at_epoch, canonical_payload, protocol_version).
 type CheckpointRow = (String, String, Option<i64>, Option<String>, i64);
@@ -415,9 +422,22 @@ pub fn leaf_nodes_from_payloads(payloads: &[[u8; 32]]) -> Vec<[u8; 32]> {
 ///    restoring E_L(r) + O_L(r) = 1 atomically. Idempotent: an empty
 ///    scratch table is a no-op.
 pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize, LedgerError> {
-    // Empty non-populated databases upgrade directly; nothing to prepare.
+    // The WHOLE procedure - validation, stash and delete - runs inside ONE
+    // transaction holding the maintenance lock, which every runtime append
+    // takes first: concurrent appends cannot slip events in between
+    // validation and deletion (review 11, P1: enforced maintenance
+    // boundary).
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LEDGER_MAINTENANCE_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
     let (populated,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_events")
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
     if populated == 0 {
@@ -429,14 +449,14 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
          FROM ledger_events e JOIN verification_receipt r ON r.receipt_hash = e.receipt_hash \
          WHERE EXTRACT(EPOCH FROM r.verified_at)::bigint IS NOT NULL",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| LedgerError::Sql(e.to_string()))?;
     let (orphans,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM ledger_events e WHERE NOT EXISTS ( \
            SELECT 1 FROM verification_receipt r WHERE r.receipt_hash = e.receipt_hash)",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| LedgerError::Sql(e.to_string()))?;
     if orphans > 0 {
@@ -446,8 +466,8 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
              resolve the orphaned events with an operator procedure before repairing"
         )));
     }
-    // Phase 1 validation BEFORE any change: reconstruct, compare with the
-    // stored leaf payload.
+    // Validation BEFORE any change: reconstruct, compare with the stored
+    // leaf payload.
     let mut validated: Vec<hist::StashedRow> = Vec::new();
     for (receipt_hash, job_id, evidence_digest, seq, stored_leaf, leaf_index, epoch, ledger_id) in
         rows
@@ -483,12 +503,7 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
             ledger_id,
         ));
     }
-    // Phase 2: vacate into a scratch table (one transaction), preserving
-    // leaf indices and payload bytes byte-for-byte.
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    // Stash into a scratch table (idempotent-prepare guard) and vacate.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS ledger_events_upgrade20_scratch ( \
              ledger_id text NOT NULL, leaf_index bigint NOT NULL, \
@@ -499,14 +514,11 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
     .execute(&mut *tx)
     .await
     .map_err(|e| LedgerError::Sql(e.to_string()))?;
-    // Idempotent prepare: a second call with the scratch table already
-    // carrying a receipt is refused rather than double-stashed.
-    let already: Vec<(String,)> =
-        sqlx::query_as("SELECT receipt_hash FROM ledger_events_upgrade20_scratch LIMIT 1")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| LedgerError::Sql(e.to_string()))?;
-    if !already.is_empty() {
+    let (already,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_events_upgrade20_scratch")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    if already > 0 {
         return Err(LedgerError::NotAppended(
             "a previous prepare already stashed upgrade rows; complete the upgrade with \
              complete_populated_v20_upgrade instead of preparing twice"
@@ -548,18 +560,42 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
 /// leaf indices, consuming the temporarily-backfilled obligations in the
 /// same transaction. Idempotent; the scratch table is dropped on success.
 pub async fn complete_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize, LedgerError> {
+    // Exclusive with appends and with prepare (review 11, P1).
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LEDGER_MAINTENANCE_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
     let (has_scratch,): (bool,) =
         sqlx::query_as("SELECT to_regclass('ledger_events_upgrade20_scratch') IS NOT NULL")
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
     if !has_scratch {
         return Ok(0);
     }
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    // Designation-scoped restoration: the obligation of a restored event is
+    // consumed ONLY when the event's ledger IS the designated one; an event
+    // restored into a historical NON-designated ledger keeps its obligation,
+    // so the designated ledger's invariant E_L(r) + O_L(r) = 1 holds after
+    // restoration (review 11, P1: wrong-ledger historical commitments).
+    // Refusing while unset keeps the invariant well-defined.
+    let designated: Option<(String,)> =
+        sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    let Some((designated_id,)) = designated else {
+        return Err(LedgerError::NotAppended(
+            "restoration requires the designated ledger identity to be configured first: \
+             the receipt-to-ledger invariant cannot be established for an unknown ledger"
+                .to_string(),
+        ));
+    };
     let rows: Vec<(String, i64, String, String, String)> = sqlx::query_as(
         "SELECT ledger_id, leaf_index, leaf_payload, receipt_hash, event_payload_hex \
          FROM ledger_events_upgrade20_scratch ORDER BY ledger_id, leaf_index",
@@ -581,13 +617,14 @@ pub async fn complete_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize
         .execute(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        // The obligation 024 recorded while the row was vacated is consumed
-        // exactly as a fresh definer append would consume it.
-        sqlx::query("DELETE FROM ledger_outbox WHERE receipt_hash = $1")
-            .bind(&receipt_hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // Consume the obligation only for designated-ledger restorations.
+        if ledger_id == designated_id {
+            sqlx::query("DELETE FROM ledger_outbox WHERE receipt_hash = $1")
+                .bind(&receipt_hash)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        }
     }
     sqlx::query("DROP TABLE ledger_events_upgrade20_scratch")
         .execute(&mut *tx)
