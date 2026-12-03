@@ -71,7 +71,7 @@ each mapping row; the two layers are complementary.
 
 ## Mutation battery (the non-vacuity evidence)
 
-Main output line reports the reachable space; the battery then runs six
+Main output line reports the reachable space; the battery then runs TEN
 broken variants of `apply()` and requires each to be caught by the named
 property:
 
@@ -81,8 +81,31 @@ property:
 | P5b | event persisted, obligation NOT consumed (`committed_unconsumed`) | delivery postcondition and/or the P5 invariant E+O = 2 |
 | P6 | wrong-ledger attempt discharges the obligation | `wrong_ledger` postcondition: "a wrong-ledger attempt changed the state" |
 | P7 | retry re-creates the obligation | `retry` postcondition: "a retry must be a no-op" |
-| P8a | unauthorised release (eligibility ignored) | release moment-postcondition: "unauthorised release" |
-| P8b | stale-pass reinstatement (arrival-order gate) | release moment-postcondition: "stale-pass reinstatement" |
+| P8a | unauthorised release (eligibility ignored) | release outcome/moment checks: "unauthorised release" or "recorded allowed without current eligibility" |
+| P8b | stale-pass reinstatement (arrival-order gate) | stale-pass moment-check or the review-14 denial check ("a denial must not hide an authorisation") |
+| P8c | missing binding check (A ignored) | binding moment-check ("mismatched release request") or the outcome check ("recorded allowed without current eligibility") |
+| P8d | incorrect repeated release decision after a revocation (arrival-order gate ignoring revocations, publishing the artifact) | release postcondition: "a release decision cannot publish the artifact" |
+| P8e | publication after revocation (publish gate drops current eligibility) | publish postcondition: "publication requires current eligibility" |
+| P8f | incorrectly authorised repeated release request (outcome recorded allowed while ineligible) | release moment-postcondition: "a release attempt is recorded allowed without current eligibility" |
 
-A clean run reports the state space and `6/6` detected; any escape fails
+A clean run reports the state space and `10/10` detected; any escape fails
 the model gate in CI.
+
+## The publication-safety property (P9, review 14)
+
+Published(j) holds only if, at the moment the artifact left controlled
+storage, the workload satisfied the FULL release predicate CURRENTLY - C,
+the abstract binding match, an effective passing receipt, an unfrozen
+domain - on the exact recorded artifact. Two consequences, both modelled
+and implemented: historical authorisation alone is NOT an indefinitely
+reusable publication capability (a revocation blocks any not-yet-published
+artifact), and a revocation cannot undo a disclosure that already happened
+(publication is irreversible). Every release and publication attempt's
+allowed/denied outcome is recorded and checked independently of the
+historical decision, so a refused repeat and a wrongly-authorised repeat
+can no longer leave the same state.
+
+The implementation enforces the same semantics in the migration-029
+definers: the permit is single-use, eligibility is re-checked at the
+disclosure point, and concurrent publication requests serialise per job
+with one shared permitted decision.

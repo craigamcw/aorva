@@ -371,3 +371,63 @@ timestamp.
 - Concurrency: appends serialise per ledger id; the leaf index allocation
   and the receipt re-read share one transaction, so no append can interleave
   a stale index (the pre-020 unchecked COALESCE(MAX)+1 could collide).
+
+## Controlled artifact publication (review 14 prototype)
+
+The release decision now enforces against ACTUAL bytes instead of staying
+advisory. Controlled storage, the publication authority and the disclosure
+event are three new enforcement objects (migration 029); the publication
+authority group `aorva_publish` gains NO table privileges - it may only
+execute the three definers (`register_artifact`, `request_publication`,
+`record_disclosure`).
+
+The flow, with the semantics the reviewer specified:
+
+1. `register_artifact(bytes)`: the bytes are accepted ONLY when they are
+   exactly the canonical payload of a persisted, signed protocol-1
+   checkpoint - unverified artifacts cannot enter controlled storage, and
+   the recorded digest is the SHA-256 of the exact bytes.
+2. `request_publication(job, artifact_hash)`: the release policy is
+   evaluated AT THE AUTHORISATION POINT against current state; the artifact
+   is then bound to authenticated execution evidence by requiring a
+   designated-ledger checkpoint (protocol 1) whose canonical payload hashes
+   to the artifact digest AND whose tree covers the job's committed
+   receipt-hash leaves. A single-use permit (unique token, consumed flag)
+   is issued; concurrent requests serialise per job and idempotently share
+   one permitted decision.
+3. `record_disclosure(job, permit, by)`: CONSUMES the permit (single-use,
+   concurrent-safe) and re-checks CURRENT eligibility at the disclosure
+   point - a REVOCATION stands: a not-yet-published artifact cannot leave
+   controlled storage after a revocation. Decision and disclosure are
+   recorded separately; publication means a disclosure row exists.
+
+Property (publication safety, review 14 P0): Published(j) holds only if, at
+the disclosure moment, the workload satisfied the full release predicate
+(current eligibility, bindings, an effective passing receipt, an unfrozen
+domain) on the exact artifact bytes whose digest was recorded, bound to the
+workload's committed ledger evidence. The model states the same property
+over the abstract state machine (P8e/P8f mutants; the publication gate is
+the release policy re-evaluated, not a historical decision).
+
+Bypasses OUTSIDE the trusted storage boundary (named, per the review):
+
+1. Cluster-superuser / installer-role principals can write storage,
+   decision and disclosure tables directly. This is the standing operator
+   trust assumption, unchanged from every other table.
+2. The artifact BYTES are produced and signed by the operator's signing
+   service BEFORE they reach controlled storage. Aorva attests that the
+   published bytes match a persisted SIGNED checkpoint of the designated
+   ledger covering the workload's receipts; it does NOT attest that the
+   checkpoint was honestly produced from real executions. No actual
+   execution provenance is claimed.
+3. Receiving the artifact beyond the database (the party the publication
+   authority hands the bytes to) is outside this boundary; the disclosure
+   row records the authority's act, not the receiver's handling.
+4. Nothing here is an end-to-end differential-privacy claim: the published
+   artifact in this prototype is a transparency checkpoint, not trained
+   model weights. Whether the training mechanism behind those events
+   actually delivered the promised privacy remains out of scope.
+5. Checkpoint WRITES remain available to the verification database role
+   under the documented trusted-service assumption (review 14): splitting
+   checkpoint signing from receipt verification into its own identity is
+   the named residual before production.
