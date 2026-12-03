@@ -518,6 +518,19 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn unhex_raw(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 fn unhex(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -612,6 +625,168 @@ impl PublicationAuthority {
             .await
             .map_err(map_definer_error)?;
         Ok(hash)
+    }
+
+    // -------- Review 15 (P2): the corrected model-checkpoint boundary. -----
+    //
+    // The protected artifact is the ACTUAL TRAINED MODEL (the serialised
+    // weights bytes), not the ledger checkpoint: the ledger checkpoint is
+    // supporting audit evidence, and its signature is verified HERE against
+    // the trusted-configuration operator key (review 15 P0: persisted
+    // checkpoint presence is not signature authenticity).
+
+    /// Register the actual trained model checkpoint bytes into controlled
+    /// storage. Refused unless the bytes hash EXACTLY to the workload's
+    /// authoritative settled artifact digest.
+    pub async fn register_model_checkpoint(
+        &self,
+        job: &str,
+        hex_checkpoint_bytes: &str,
+    ) -> Result<String, LedgerError> {
+        let (digest,): (String,) = sqlx::query_as("SELECT register_model_checkpoint($1, $2)")
+            .bind(job)
+            .bind(hex_checkpoint_bytes)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(digest)
+    }
+
+    /// The publication authorisation point for the actual trained model
+    /// checkpoint. VERIFY SIGNATURES FIRST: a persisted protocol-1 checkpoint
+    /// covering the workload's effective passing receipt must verify against
+    /// the TRUSTED CONFIGURATION operator key (review 15 P0 - persisted
+    /// checkpoint presence is not signature authenticity); only then is the
+    /// authoritative definer called to re-check eligibility, the three-way
+    /// digest binding and receipt inclusion, and to issue the expiring
+    /// single-use permit.
+    pub async fn authorise_model_publication(
+        &self,
+        identity: &LedgerIdentity,
+        job: &str,
+        artifact_hash: &str,
+    ) -> Result<String, LedgerError> {
+        let (receipt_hash,): (String,) = sqlx::query_as(
+            "SELECT receipt_hash FROM verification_receipt \
+             WHERE job_id = $1 AND verdict = 'pass' AND receipt_hash IS NOT NULL \
+             ORDER BY verified_at DESC, seq DESC LIMIT 1",
+        )
+        .bind(job)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_definer_error)?;
+        let designated: Option<(String,)> =
+            sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_definer_error)?;
+        let Some((designated_id,)) = designated else {
+            return Err(LedgerError::NotAppended(
+                "publication refused: no designated ledger identity configured".to_string(),
+            ));
+        };
+        let leaf: Option<(i64,)> = sqlx::query_as(
+            "SELECT e.leaf_index FROM ledger_events e \
+             WHERE e.ledger_id = $1 AND e.receipt_hash = $2",
+        )
+        .bind(&designated_id)
+        .bind(&receipt_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_definer_error)?;
+        let Some((leaf_index,)) = leaf else {
+            return Err(LedgerError::NotAppended(
+                "publication refused: the effective passing receipt has not been committed to the designated ledger (no inclusion)".to_string(),
+            ));
+        };
+        let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+            "SELECT root, signature, tree_size, COALESCE(signed_at_epoch, 0) \
+             FROM ledger_checkpoints \
+             WHERE ledger_id = $1 AND protocol_version = 1 AND tree_size > $2",
+        )
+        .bind(&designated_id)
+        .bind(leaf_index)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_definer_error)?;
+        let verifying_key = identity.operator.verifying_key();
+        use ed25519_dalek::Verifier;
+        let mut any_verified = false;
+        for (root_hex, sig_hex, size_raw, epoch) in &rows {
+            let Some(root) = unhex(root_hex) else {
+                continue;
+            };
+            let Some(sig_bytes) = unhex_raw(sig_hex) else {
+                continue;
+            };
+            if sig_bytes.len() != 64 {
+                continue;
+            }
+            let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig_bytes) else {
+                continue;
+            };
+            let Ok(size) = u64::try_from(*size_raw) else {
+                continue;
+            };
+            let bytes = checkpoint_bytes(&designated_id, &root, size, *epoch as u64);
+            if verifying_key.verify(&bytes, &sig).is_ok() {
+                any_verified = true;
+                break;
+            }
+        }
+        if !any_verified {
+            return Err(LedgerError::NotAppended(
+                "publication refused: NO persisted checkpoint covering the effective passing receipt verifies against the trusted operator key (unauthentic checkpoint)".to_string(),
+            ));
+        }
+        // The authoritative definer: eligibility, three-way digest binding,
+        // inclusion, and the expiring single-use permit.
+        let (token,): (String,) = sqlx::query_as("SELECT request_model_publication($1, $2)")
+            .bind(job)
+            .bind(artifact_hash)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(token)
+    }
+
+    /// The ACTUAL EGRESS: consume the permit, re-check eligibility at the
+    /// disclosure point and TRANSFER the trained model checkpoint bytes out
+    /// of controlled storage through the controlled interface. There is no
+    /// other path to the bytes.
+    pub async fn record_model_disclosure(
+        &self,
+        job: &str,
+        permit_token: &str,
+        disclosed_by: &str,
+    ) -> Result<String, LedgerError> {
+        let (bytes,): (String,) = sqlx::query_as("SELECT record_model_disclosure($1, $2, $3)")
+            .bind(job)
+            .bind(permit_token)
+            .bind(disclosed_by)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(bytes)
+    }
+
+    /// Confirmed EXTERNAL delivery: distinct from the committed disclosure.
+    pub async fn confirm_model_delivery(
+        &self,
+        job: &str,
+        artifact_hash: &str,
+        confirmed_by: &str,
+        reference: &str,
+    ) -> Result<(), LedgerError> {
+        sqlx::query("SELECT confirm_model_delivery($1, $2, $3, $4)")
+            .bind(job)
+            .bind(artifact_hash)
+            .bind(confirmed_by)
+            .bind(reference)
+            .execute(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(())
     }
 }
 
