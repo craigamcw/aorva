@@ -22,3 +22,21 @@ Duplicate settlement and execution replay are distinct enforced invariants: a
 committed job cannot reconcile again, and a bound authorisation cannot be
 consumed twice, so repeated execution requires a fresh reservation inside the
 accounting caps. A prototype that lacks controlled storage must describe its release gate as advisory only. No sensitive real data until independent review and deployment validation.
+
+## Ledger threat surface (review 8)
+
+- A malicious ledger service remains the primary threat: it holds append
+  authority. Consistency proofs bind a trusted old checkpoint to a claimed
+  new one (RFC 9162 walk reconstructs both roots from the same proof), and
+  the auditor re-hashes presented history, but an UNWITNESSED ledger can be
+  rewritten wholesale: the ledger stays tamper-evident, never
+  tamper-preventing (docs/TRANSPARENCY_LEDGER.md).
+- Event commitments cannot be caller-forged: the append reads the persisted
+  receipt row in the commit transaction (migration 020 binding); an event
+  for a nonexistent receipt is refused.
+- Concurrent appends serialise on a ledger-scoped advisory transaction lock;
+  a stale leaf index cannot interleave.
+- Signed checkpoints are persisted at write time; a divergent root at the
+  same (ledger, size) is a hard error, so a rewriting ledger must also
+  rewrite checkpoint history in its own tables - detectable by an auditor
+  holding any externally witnessed checkpoint.
