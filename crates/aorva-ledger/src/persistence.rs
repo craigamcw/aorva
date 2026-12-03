@@ -571,6 +571,10 @@ impl PublicationAuthority {
         }
     }
 
+    pub fn from_pool(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+
     /// Connect with an explicit URL (the publication authority's restricted
     /// session: the tables carry no direct privileges for the role).
     pub async fn connect_restricted(url: &str) -> Result<Self, LedgerError> {
@@ -673,17 +677,23 @@ impl PublicationAuthority {
     ) -> Result<String, LedgerError> {
         use crate::tree::MerkleTree;
         use ed25519_dalek::Verifier;
-        // Review 16: the ENTIRE authorisation is one transaction. The locks
-        // are taken FIRST in the consistent domain-then-job order, so the
-        // effective receipt read, the signature and Merkle verification, the
-        // acceptance write and the permit issuance share one serialised
-        // boundary - the receipt cannot change between verification and
-        // permit issuance.
+        // Review 18 lock-order correction (on top of review 16): the ENTIRE
+        // authorisation is one transaction, and the locks follow the SAME
+        // global order the SQL definers use - LEDGER_MAINTENANCE (with the
+        // durable recovery refusal) -> domain -> job - so the authoriser
+        // never waits for a maintenance lock while a maintenance-bound
+        // holder waits on a domain lock the authoriser holds.
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LEDGER_MAINTENANCE_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        ensure_recovery_healthy(&mut *tx).await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock( \
                  hashtextextended('aorva_domain:population-v1', 0)), \

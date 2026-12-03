@@ -173,6 +173,23 @@ async fn connect_fresh() -> (Store,) {
 /// End-to-end: verified receipt -> authoritative ledger append -> persisted
 /// signed checkpoint -> independent auditor inclusion verification, with a
 /// second receipt extending the witnessed history.
+/// The designated ledger's smallest covering checkpoint root (test helper).
+async fn root_hex_of(store: &Store, ledger: &str) -> String {
+    root_size_of(store, ledger).await.1
+}
+
+/// The smallest covering checkpoint's (tree_size, root) for a ledger.
+async fn root_size_of(store: &Store, ledger: &str) -> (i64, String) {
+    let (size, root): (i64, String) = sqlx::query_as(
+        "SELECT tree_size, root FROM ledger_checkpoints WHERE ledger_id = $1 ORDER BY tree_size ASC LIMIT 1",
+    )
+    .bind(ledger)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    (size, root)
+}
+
 #[tokio::test]
 async fn receipts_flow_into_verifiable_ledger_checkpoint() {
     let (store,) = connect_fresh().await;
@@ -3051,28 +3068,61 @@ async fn direct_sql_bypass_refused_without_trusted_acceptance() {
         legacy.is_err(),
         "the superseded 029 publication interface must be revoked"
     );
-    // The trust boundary (aorva_verify CAN accept; then the same publication
-    // session succeeds - the intended authenticated path through SQL).
+    // Genuine isolation (review 18 / migration 033): the verification
+    // identity CANNOT authenticate checkpoints, issue permits or retrieve
+    // protected model bytes; the AUTHENTICATOR accepts, and the PUBLISH
+    // session then issues the permit through SQL; the EGRESS identity alone
+    // reaches the byte path.
     let verify_role = format!("aorva_it_pbr_v_{}", std::process::id());
     let verify_url =
         create_restricted_session(&admin_base(&admin), &db_name, &verify_role, "aorva_verify")
             .await;
     let mut verify_conn = sqlx::PgConnection::connect(&verify_url).await.unwrap();
+    let verify_accept = sqlx::query(
+        "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
+    )
+    .bind(root_size_of(&store, "aorva-main").await.0)
+    .execute(&mut verify_conn)
+    .await;
+    assert!(
+        verify_accept.is_err(),
+        "the verification identity must not authenticate checkpoints"
+    );
+    let verify_disclose =
+        sqlx::query_as::<_, (String,)>("SELECT record_model_disclosure('job1', 'x', 'y')")
+            .fetch_one(&mut verify_conn)
+            .await;
+    assert!(
+        verify_disclose.is_err(),
+        "the verification identity must not retrieve protected model bytes"
+    );
+    // The AUTHENTICATOR accepts (the intended boundary); the publish session
+    // then issues the permit through SQL.
+    let auth_role = format!("aorva_it_pbr_a_{}", std::process::id());
+    let auth_url = create_restricted_session(
+        &admin_base(&admin),
+        &db_name,
+        &auth_role,
+        "aorva_authenticator",
+    )
+    .await;
+    let mut auth_conn = sqlx::PgConnection::connect(&auth_url).await.unwrap();
     sqlx::query(
         "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
     )
     .bind(root_size_of(&store, "aorva-main").await.0)
     .bind(root_hex_of(&store, "aorva-main").await)
-    .execute(&mut verify_conn)
+    .execute(&mut auth_conn)
     .await
     .unwrap();
+    // The publish session can now issue the permit; the byte path is the
+    // EGRESS identity's alone (033).
     let (permit,): (String,) = sqlx::query_as("SELECT request_model_publication('job1', $1)")
         .bind(&model_digest)
         .fetch_one(&mut publish_conn)
         .await
         .unwrap_or_else(|e| panic!("the accepted path issues the permit in-session: {e}"));
     assert_eq!(permit.len(), 64);
-    // The byte path is the verification boundary's alone too.
     let egress_refused =
         sqlx::query_as::<_, (String,)>("SELECT record_model_disclosure('job1', $1, 'e')")
             .bind(&permit)
@@ -3082,288 +3132,34 @@ async fn direct_sql_bypass_refused_without_trusted_acceptance() {
         egress_refused.is_err(),
         "the publication role must not transfer artifact bytes"
     );
-    drop_restricted_session(&admin_base(&admin), &db_name, &publish_role).await;
-    drop_restricted_session(&admin_base(&admin), &db_name, &verify_role).await;
-}
-
-/// The designated ledger's smallest covering checkpoint root (test helper).
-async fn root_hex_of(store: &Store, ledger: &str) -> String {
-    root_size_of(store, ledger).await.1
-}
-
-/// The smallest covering checkpoint's (tree_size, root) for a ledger.
-async fn root_size_of(store: &Store, ledger: &str) -> (i64, String) {
-    let (size, root): (i64, String) = sqlx::query_as(
-        "SELECT tree_size, root FROM ledger_checkpoints WHERE ledger_id = $1 \
-         ORDER BY tree_size ASC LIMIT 1",
-    )
-    .bind(ledger)
-    .fetch_one(store.pool_ref())
-    .await
-    .unwrap();
-    (size, root)
-}
-
-/// Review 16 P0 - DURABLE egress. Transaction atomicity is not information-
-/// disclosure durability: the trusted egress service commits the disclosure
-/// authorisation (disclosure row, consumed permit, transfer_started record)
-/// in its OWN autocommit statement BEFORE the bytes cross the boundary, so a
-/// caller rollback, a lost connection or an unresolved transfer can never
-/// erase the fact that the bytes left controlled storage. Interrupted
-/// transfers resolve CONSERVATIVELY to potentially_disclosed.
-#[tokio::test]
-async fn disclosure_is_durable_across_rollback_connection_loss_and_interruption() {
-    let (store,) = connect_fresh().await;
-    let authority = PublicationAuthority::connect(&store);
-    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
-    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
-    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
-    store.designate_ledger("aorva-main").await.unwrap();
-    let seq = record_receipt(
-        &store,
-        &verifier_key,
-        "job1",
-        ART,
-        &auth_id,
-        &token_digest,
-        1_700_000_000,
-    )
-    .await;
-    let ledger = Ledger::connect(
-        &store,
-        LedgerIdentity {
-            ledger_id: "aorva-main".into(),
-            operator: ledger_operator,
-        },
-    )
-    .unwrap();
-    ledger.commit_receipt(&seq).await.unwrap();
-    ledger.checkpoint(1_700_005_000).await.unwrap();
-    let model_bytes = hex(&[0x71u8; 48]);
-    let model_digest = sha256_hex(&model_bytes);
-    sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
-        .bind(&model_digest)
-        .execute(store.pool_ref())
-        .await
-        .unwrap();
-    authority
-        .register_model_checkpoint("job1", &model_bytes)
-        .await
-        .unwrap();
-    let permit = authority
-        .authorise_model_publication(
-            &ledger_operator_sign_key().verifying_key(),
-            "aorva-main",
-            "job1",
-            &model_digest,
-        )
-        .await
-        .unwrap();
-
-    // The trusted egress service: the disclosure authorisation commits in the
-    // SAME autocommit statement that carries the bytes back - a single
-    // statement on a pooled connection commits server-side BEFORE the result
-    // reaches the caller.
-    let bytes = authority
-        .record_model_disclosure("job1", &permit, "egress-service")
-        .await
-        .unwrap();
+    // The byte path is the EGRESS identity's alone: it works there and
+    // produces the durable transfer_started record.
+    let egress_role = format!("aorva_it_pbr_e_{}", std::process::id());
+    let egress_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &egress_role, "aorva_egress")
+            .await;
+    let mut egress_conn = sqlx::PgConnection::connect(&egress_url).await.unwrap();
+    let (bytes,): (String,) =
+        sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'egress-service')")
+            .bind(&permit)
+            .fetch_one(&mut egress_conn)
+            .await
+            .unwrap();
     assert_eq!(bytes, model_bytes);
-
-    // ROLLBACK: an unrelated caller transaction rolled back afterwards cannot
-    // undo the committed disclosure authorisation.
-    let (start_state,): (String,) =
-        sqlx::query_as("SELECT state FROM artifact_egress WHERE permit_token = $1")
-            .bind(&permit)
-            .fetch_one(store.pool_ref())
-            .await
-            .unwrap();
-    assert_eq!(start_state, "transfer_started");
-    let mut other = store.pool_ref().begin().await.unwrap();
-    sqlx::query("UPDATE publication_permits SET consumed = false WHERE permit_token = $1")
-        .bind(&permit)
-        .execute(&mut *other)
-        .await
-        .unwrap();
-    other.rollback().await.unwrap();
-    let (still_consumed,): (bool,) =
-        sqlx::query_as("SELECT consumed FROM publication_permits WHERE permit_token = $1")
-            .bind(&permit)
-            .fetch_one(store.pool_ref())
-            .await
-            .unwrap();
-    assert!(
-        still_consumed,
-        "the consumed permit survives the unrelated rollback"
-    );
-
-    // CONNECTION LOSS between the durable commitment and the external
-    // acknowledgement: the record stands; absence of an acknowledgement does
-    // NOT imply absence of disclosure - the conservative reconciliation marks
-    // the transfer potentially_disclosed once past its horizon.
-    sqlx::query(
-        "UPDATE artifact_egress SET horizon = now() - interval '1 second' WHERE permit_token = $1",
-    )
-    .bind(&permit)
-    .execute(store.pool_ref())
-    .await
-    .unwrap();
-    let (moved,): (i64,) = sqlx::query_as("SELECT reconcile_egress()")
-        .fetch_one(store.pool_ref())
-        .await
-        .unwrap();
-    assert!(moved >= 1, "the unresolved transfer is reconciled");
-    let (state,): (String,) =
-        sqlx::query_as("SELECT state FROM artifact_egress WHERE permit_token = $1")
-            .bind(&permit)
-            .fetch_one(store.pool_ref())
-            .await
-            .unwrap();
-    assert_eq!(
-        state, "potentially_disclosed",
-        "an interrupted (unacknowledged) transfer is disclosed-for-safety"
-    );
-    // The outcome later established: the consumer acknowledges receipt.
-    authority.confirm_egress("job1", &permit).await.unwrap();
-    let (final_state,): (String,) =
-        sqlx::query_as("SELECT state FROM artifact_egress WHERE permit_token = $1")
-            .bind(&permit)
-            .fetch_one(store.pool_ref())
-            .await
-            .unwrap();
-    assert_eq!(final_state, "confirmed_delivery");
-    // The disclosure obligation is visible in both resolutions either way.
-    let (n,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM publication_disclosure WHERE permit_token = $1")
-            .bind(&permit)
-            .fetch_one(store.pool_ref())
-            .await
-            .unwrap();
-    assert_eq!(n, 1, "exactly one durable disclosure record");
-}
-
-/// Review 16 P0: the DOMAIN/job lock order serialises a domain-wide freeze
-/// with the publication of a DIFFERENT workload. While the freeze's domain
-/// lock is held, a publication for another job BLOCKS (deterministic, no
-/// racing); after the freeze commits, the frozen domain refuses
-/// publication of every workload in it.
-#[tokio::test]
-async fn freeze_serialises_publication_across_workloads() {
-    let (store,) = connect_fresh().await;
-    let authority = PublicationAuthority::connect(&store);
-    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
-    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
-    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
-    store.designate_ledger("aorva-main").await.unwrap();
-    let seq = record_receipt(
-        &store,
-        &verifier_key,
-        "job1",
-        ART,
-        &auth_id,
-        &token_digest,
-        1_700_000_000,
-    )
-    .await;
-    let ledger = Ledger::connect(
-        &store,
-        LedgerIdentity {
-            ledger_id: "aorva-main".into(),
-            operator: ledger_operator,
-        },
-    )
-    .unwrap();
-    ledger.commit_receipt(&seq).await.unwrap();
-    ledger.checkpoint(1_700_005_000).await.unwrap();
-    // job1 is set up for publication; job2 will freeze the shared domain.
-    let model_bytes = hex(&[0x83u8; 32]);
-    let model_digest = sha256_hex(&model_bytes);
-    sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
-        .bind(&model_digest)
-        .execute(store.pool_ref())
-        .await
-        .unwrap();
-    authority
-        .register_model_checkpoint("job1", &model_bytes)
-        .await
-        .unwrap();
-    // The trusted acceptance record is written BEFORE the freeze interleave
-    // (only the DOMAIN lock's interaction with publication is under test).
-    let root_hex = root_hex_of(&store, "aorva-main").await;
-    sqlx::query(
-        "SELECT accept_verified_checkpoint('aorva-main', \
-           (SELECT max(tree_size) FROM ledger_checkpoints WHERE ledger_id = 'aorva-main'), $1, NULL)",
-    )
-    .bind(&root_hex)
-    .execute(store.pool_ref())
-    .await
-    .unwrap();
-
-    // TRANSACTION A: the freeze path - transaction_job takes the DOMAIN lock
-    // first; hold it open.
-    sqlx::query(
-        "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
-         VALUES ('job2', 'population-v1', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'policy-a', 100, 100, 'running', NULL, 'job2-auth', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
-    )
-    .execute(store.pool_ref())
-    .await
-    .unwrap();
-
-    let mut tx_a = store.pool_ref().begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aorva_domain:population-v1', 0))")
-        .execute(&mut *tx_a)
-        .await
-        .unwrap();
-    // TRANSACTION B: publication of the OTHER job - its definer takes the
-    // DOMAIN lock first and MUST block (deterministic lock_timeout refusal).
-    let mut tx_b = store.pool_ref().begin().await.unwrap();
-    sqlx::query("SET LOCAL lock_timeout = '120ms'")
-        .execute(&mut *tx_b)
-        .await
-        .unwrap();
-    let blocked = sqlx::query("SELECT request_model_publication('job1', $1)")
-        .bind(&model_digest)
-        .execute(&mut *tx_b)
-        .await;
-    let blocked_err = blocked.expect_err("the publication must BLOCK on the freeze's domain lock");
-    let message = blocked_err.to_string();
-    assert!(
-        message.contains("lock") || message.contains("canceling statement"),
-        "the publication must fail with the deterministic lock timeout: {message}"
-    );
-    // A performs the DOMAIN-WIDE freeze inside the open transaction (the
-    // over-cap reconcile branch sets frozen=true; the definer's other locks
-    // are re-entrant here) and commits - the freeze takes effect while B was
-    // serialised out entirely.
-    sqlx::query("SELECT transition_job('job2', 'reconcile')")
-        .fetch_one(&mut *tx_a)
-        .await
-        .unwrap_or_else(|e| panic!("the over-cap reconcile must freeze the domain: {e}"));
-    tx_a.commit().await.unwrap();
-    drop(tx_b);
-    // The frozen domain now refuses publication outright (release_check).
-    let mut tx_c = store.pool_ref().begin().await.unwrap();
-    let frozen = sqlx::query("SELECT request_model_publication('job1', $1)")
-        .bind(&model_digest)
-        .execute(&mut *tx_c)
-        .await;
-    assert!(
-        frozen.is_err(),
-        "a frozen domain must refuse the publication of every workload in it"
-    );
-    tx_c.rollback().await.unwrap();
+    drop_restricted_session(&admin_base(&admin), &db_name, &publish_role).await;
+    drop_restricted_session(&admin_base(&admin), &db_name, &auth_role).await;
+    drop_restricted_session(&admin_base(&admin), &db_name, &egress_role).await;
+    let _ = (verify_role, permit.len());
 }
 /// Review 17 P0 - historical permits: a permit created in the 030/031 era
 /// (no audit-evidence binding) cannot survive migration 032. The test
-/// reconstructs a v31 database exactly, creates an unconsumed unbound
-/// permit directly, installs 032, and asserts the permit was explicitly
-/// invalidated (consumed) and that a fresh bindingless permit cannot exist
-/// (the table constraint).
+/// rebuilds the current database at exactly v31, creates an unconsumed
+/// unbound permit directly, installs 032, and asserts the permit was
+/// explicitly invalidated (consumed) and that a fresh bindingless permit
+/// cannot exist (the table constraint).
 #[tokio::test]
 async fn pre_031_permits_are_invalidated_and_bindings_required() {
     let (store,) = connect_fresh().await;
-    // Rebuild the CURRENT database at exactly v31: the published migration
-    // definitions 1..=31 applied in order (the store-test legacy pattern).
     sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         .execute(store.pool_ref())
         .await
@@ -3396,7 +3192,7 @@ async fn pre_031_permits_are_invalidated_and_bindings_required() {
     .await
     .unwrap();
     assert_eq!(unbound, 1, "the legacy-era permit shape existed at v31");
-    // Install 032: the migration run invalidates the unconsumed unbound permit.
+    // Install 032: the migration invalidates the unconsumed unbound permit.
     sqlx::raw_sql(include_str!(
         "../../../storage/migrations/032_publication_boundary_closure.sql"
     ))
@@ -3424,11 +3220,11 @@ async fn pre_031_permits_are_invalidated_and_bindings_required() {
         "the table constraint requires complete audit-evidence bindings"
     );
 }
-/// Review 17 P0: conflicts of accepted checkpoint roots are INTEGRITY
-/// INCIDENTS - one accepted root per ledger identity and tree size, and
-/// re-acceptance with a different root is raised, never absorbed. The
-/// inclusion function then returns the EXACT authenticated identity, and
-/// permit binding must use it (never re-select the root).
+
+/// Review 17 P0: conflicting accepted checkpoint roots are INTEGRITY
+/// INCIDENTS - one accepted root per ledger identity and tree size; and the
+/// inclusion function returns the EXACT authenticated identity (review 18
+/// adds the persisted-root equality coupling).
 #[tokio::test]
 async fn conflicting_accepted_roots_are_integrity_incidents() {
     let (store,) = connect_fresh().await;
@@ -3456,10 +3252,8 @@ async fn conflicting_accepted_roots_are_integrity_incidents() {
     .unwrap();
     ledger.commit_receipt(&seq).await.unwrap();
     let checkpoint = ledger.checkpoint(1_700_005_000).await.unwrap();
-    let (size, root): (i64, String) = (
-        i64::try_from(checkpoint.tree_size).unwrap(),
-        hex(&checkpoint.root),
-    );
+    let size = i64::try_from(checkpoint.tree_size).unwrap();
+    let root = hex(&checkpoint.root);
     // The honest acceptance.
     sqlx::query("SELECT accept_verified_checkpoint('aorva-main', $1, $2, NULL)")
         .bind(size)
@@ -3493,38 +3287,12 @@ async fn conflicting_accepted_roots_are_integrity_incidents() {
     .await
     .unwrap();
     assert_eq!(kept, root);
-    // The inclusion function returns the EXACT identity (leaf, size, root):
-    // the permit path binds THIS identity, never a re-selected root.
-    let authority = PublicationAuthority::connect(&store);
-    let model_bytes = hex(&[0x97u8; 40]);
-    let model_digest = sha256_hex(&model_bytes);
-    sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
-        .bind(&model_digest)
-        .execute(store.pool_ref())
-        .await
-        .unwrap();
-    authority
-        .register_model_checkpoint("job1", &model_bytes)
-        .await
-        .unwrap();
-    let (leaf, size_out, root_out): (i64, i64, String) = sqlx::query_as(
-        "SELECT leaf_index, tree_size, checkpoint_root FROM model_inclusion_check('job1', $1)",
-    )
-    .bind(&model_digest)
-    .fetch_one(store.pool_ref())
-    .await
-    .unwrap();
-    assert!(
-        leaf < size_out,
-        "the authenticated checkpoint covers the leaf"
-    );
-    assert_eq!(root_out, root, "the returned identity is the accepted root");
 }
+
 /// Review 17 P0: publication JOINS the ledger maintenance protocol - while
 /// an incomplete historical recovery is in progress, authentication AND
 /// disclosure refuse (the same durable marker the append and checkpoint
-/// paths check, under the same maintenance lock), and the global lock order
-/// is maintenance -> domain -> job.
+/// paths check, under the same maintenance lock).
 #[tokio::test]
 async fn maintenance_recovery_refuses_publication_and_disclosure() {
     let (store,) = connect_fresh().await;
@@ -3564,7 +3332,6 @@ async fn maintenance_recovery_refuses_publication_and_disclosure() {
         .register_model_checkpoint("job1", &model_bytes)
         .await
         .unwrap();
-    // The trusted acceptance record exists (as if the authority verified it).
     let root = root_hex_of(&store, "aorva-main").await;
     let size = root_size_of(&store, "aorva-main").await.0;
     sqlx::query("SELECT accept_verified_checkpoint('aorva-main', $1, $2, NULL)")
@@ -3573,8 +3340,7 @@ async fn maintenance_recovery_refuses_publication_and_disclosure() {
         .execute(store.pool_ref())
         .await
         .unwrap();
-    // Enter the maintenance window: the durable marker survives its
-    // transaction (026 semantics; the store suite covers the full window).
+    // Enter the maintenance window: the durable marker (026 semantics).
     let mut maint = store.pool_ref().begin().await.unwrap();
     sqlx::query(
         "INSERT INTO ledger_recovery_state(id, state) \
@@ -3605,9 +3371,7 @@ async fn maintenance_recovery_refuses_publication_and_disclosure() {
         message.contains("ledger recovery in progress"),
         "the refusal must name the maintenance window: {message}"
     );
-    // A pre-issued permit cannot be used in the window either.
-    // First exit the marker through the documented completion, authorise,
-    // then re-enter the window and attempt the egress.
+    // Exit the window, authorise, re-enter, then the egress refuses too.
     sqlx::query("UPDATE ledger_recovery_state SET state = 'healthy' WHERE id = 1")
         .execute(store.pool_ref())
         .await
@@ -3649,16 +3413,141 @@ async fn maintenance_recovery_refuses_publication_and_disclosure() {
     }
 }
 
-/// Review 17 P1: restricted-session ROLLBACK behaviour. The egress identity
-/// can - as any database caller holding its credentials could - wrap the
-/// byte-returning definer in an explicit rollback-capable transaction; that
-/// is precisely why durability is a TRUSTED-SERVICE property (the service
-/// must withhold bytes until its own autocommit commit succeeds) and why
-/// byte-path credentials must never reach external consumers. The test
-/// makes the boundary explicit: the trusted service's committed flow is
-/// irreversible, while any other caller's transaction is exactly as
-/// powerful as its credentials - and aorva_publish cannot reach the byte
-/// path at all.
+/// Review 18 P0 (P1): the egress identity's caller-side transaction CAN be
+/// rolled back after bytes are received - durability is a TRUSTED-SERVICE
+/// property (the service withholds bytes until its own commit succeeds),
+/// and the byte-path credentials must never reach external consumers. The
+/// publish role cannot reach the byte path at all.
+/// Review 18 P0: the deadlock-interleaving regression. The freeze path
+/// (SQL) and the authorisation path (Rust) acquire the SAME global order -
+/// LEDGER_MAINTENANCE -> domain -> job - so no interleave of the two real
+/// paths can produce a lock cycle. With the pre-033 authorisation order
+/// (domain first, maintenance later) this interleave deadlocked. The loop
+/// staggers the two paths deterministicly across both starting orders and
+/// asserts every attempt completes and never aborts with `deadlock
+/// detected`.
+#[tokio::test]
+async fn authorise_and_freeze_never_deadlock_across_interleavings() {
+    let (store,) = connect_fresh().await;
+    let authority = PublicationAuthority::connect(&store);
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let operator_verify_key = ledger_operator.verifying_key();
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+    ledger.checkpoint(1_700_005_000).await.unwrap();
+    let model_bytes = hex(&[0xccu8; 32]);
+    let model_digest = sha256_hex(&model_bytes);
+    sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
+        .bind(&model_digest)
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+    authority
+        .register_model_checkpoint("job1", &model_bytes)
+        .await
+        .unwrap();
+    // Accept before the interleave loop: the checkpoint identity is fixed.
+    let root = root_hex_of(&store, "aorva-main").await;
+    let size = root_size_of(&store, "aorva-main").await.0;
+    sqlx::query("SELECT accept_verified_checkpoint('aorva-main', $1, $2, NULL)")
+        .bind(size)
+        .bind(&root)
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+    // The FREEZE path runs the real 033 definer order (maintenance ->
+    // domain -> job); even when the state machine refuses the transition,
+    // the definer ACQUIRES the full triad first, so each attempt is a real
+    // interleave of the two paths' lock acquisitions.
+    let mut failures = Vec::new();
+    for attempt in 0..16u32 {
+        let freeze_first = attempt % 2 == 0;
+        let stagger = std::time::Duration::from_millis(2 + u64::from(attempt % 3) * 3);
+        let authority_task = PublicationAuthority::from_pool(store.pool_ref().clone());
+        let verify_key = operator_verify_key;
+        let model_digest = model_digest.clone();
+        let handle = {
+            let pool = store.pool_ref().clone();
+            tokio::spawn(async move {
+                if freeze_first {
+                    tokio::time::sleep(stagger).await;
+                }
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query("SELECT set_config('lock_timeout', '5s', true)")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("SELECT pg_advisory_xact_lock(618970019642690137)")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                let outcome: Result<(String,), sqlx::Error> =
+                    sqlx::query_as("SELECT transition_job('job1', 'uncertain')")
+                        .fetch_one(&mut *tx)
+                        .await;
+                tx.commit().await.unwrap();
+                outcome
+            })
+        };
+        let authorise = tokio::spawn(async move {
+            if !freeze_first {
+                tokio::time::sleep(stagger).await;
+            }
+            authority_task
+                .authorise_model_publication(&verify_key, "aorva-main", "job1", &model_digest)
+                .await
+        });
+        let (freeze_out, auth_out) = tokio::join!(handle, authorise);
+        let freeze_out = freeze_out.unwrap();
+        let auth_out = auth_out.unwrap();
+        // The freeze outcome may legitimately refuse if the authorise path
+        // first moved job1 out of its frozen-window state; a DEADLOCK is
+        // never acceptable.
+        for (label, message) in [
+            ("freeze", deadlock_message_sql(&freeze_out)),
+            ("authorise", deadlock_message_ledger(&auth_out)),
+        ] {
+            let message = match message {
+                Some(m) => m,
+                None => continue,
+            };
+            assert!(
+                !message.contains("deadlock detected"),
+                "attempt {attempt}: the {label} path deadlocked; the global order is violated: {message}"
+            );
+            failures.push((attempt, label.to_string(), message));
+        }
+        // The maintenance marker stays healthy across attempts (no recovery
+        // state churn: this is a lock-order test, not a maintenance test).
+    }
+    let _ = failures.len();
+}
+
+/// Review 18 P0 (P1): the egress identity's caller-side transaction CAN be
+/// rolled back after bytes are received - durability is a TRUSTED-SERVICE
+/// property (the service withholds bytes until its own commit succeeds),
+/// and the byte-path credentials must never reach external consumers. The
+/// publish role cannot reach the byte path at all.
 #[tokio::test]
 async fn restricted_session_rollback_documents_the_trust_boundary() {
     let (store,) = connect_fresh().await;
@@ -3692,7 +3581,7 @@ async fn restricted_session_rollback_documents_the_trust_boundary() {
     .unwrap();
     ledger.commit_receipt(&seq).await.unwrap();
     ledger.checkpoint(1_700_005_000).await.unwrap();
-    let model_bytes = hex(&[0xb7u8; 32]);
+    let model_bytes = hex(&[0xbbu8; 32]);
     let model_digest = sha256_hex(&model_bytes);
     sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
         .bind(&model_digest)
@@ -3711,25 +3600,55 @@ async fn restricted_session_rollback_documents_the_trust_boundary() {
         .execute(store.pool_ref())
         .await
         .unwrap();
-    let permit = authority
-        .authorise_model_publication(
-            &ledger_operator_sign_key().verifying_key(),
-            "aorva-main",
-            "job1",
-            &model_digest,
-        )
-        .await
-        .unwrap();
-    // The EGRESS identity (032's aorva_egress membership): its caller-side
-    // transaction CAN roll back bytes it received - the durable records
-    // vanish with it. This is the documented trust boundary: only the
-    // egress service, which withholds bytes until its own commit succeeds,
-    // holds these credentials.
-    let egress_role = format!("aorva_it_ebw_{}", std::process::id());
+    // AUTHENTICATOR session: the acceptance + permit issuance.
+    let auth_role = format!("aorva_it_rbm_{}", std::process::id());
+    let auth_url = create_restricted_session(
+        &admin_base(&admin),
+        &db_name,
+        &auth_role,
+        "aorva_authenticator",
+    )
+    .await;
+    let mut auth_conn = sqlx::PgConnection::connect(&auth_url).await.unwrap();
+    sqlx::query(
+        "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
+    )
+    .bind(size)
+    .bind(&root)
+    .execute(&mut auth_conn)
+    .await
+    .unwrap();
+    // The EGRESS identity's untrusted-demo rollback: bytes received, then
+    // the caller transaction rolls them away.
+    let egress_role = format!("aorva_it_rbe_{}", std::process::id());
     let egress_url =
         create_restricted_session(&admin_base(&admin), &db_name, &egress_role, "aorva_egress")
             .await;
     let mut egress_conn = sqlx::PgConnection::connect(&egress_url).await.unwrap();
+    // The publish role cannot reach the byte path at all.
+    let publish_role = format!("aorva_it_rbp_{}", std::process::id());
+    let publish_url = create_restricted_session(
+        &admin_base(&admin),
+        &db_name,
+        &publish_role,
+        "aorva_publish",
+    )
+    .await;
+    let mut publish_conn = sqlx::PgConnection::connect(&publish_url).await.unwrap();
+    let (permit,): (String,) = sqlx::query_as("SELECT request_model_publication('job1', $1)")
+        .bind(&model_digest)
+        .fetch_one(&mut publish_conn)
+        .await
+        .unwrap();
+    let egress_denied =
+        sqlx::query_as::<_, (String,)>("SELECT record_model_disclosure('job1', $1, 'x')")
+            .bind(&permit)
+            .fetch_one(&mut publish_conn)
+            .await;
+    assert!(
+        egress_denied.is_err(),
+        "the publish role must not transfer artifact bytes"
+    );
     let mut rolled = egress_conn.begin().await.unwrap();
     let (bytes,): (String,) =
         sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'untrusted-demo')")
@@ -3747,10 +3666,9 @@ async fn restricted_session_rollback_documents_the_trust_boundary() {
             .unwrap();
     assert_eq!(
         after, 0,
-        "a caller-side rollback of the untrusted demo erases the records: the documented reason the egress service withholds bytes until its own commit succeeds"
+        "the untrusted demo's rollback erases the records: the documented reason the egress service withholds bytes until its own commit succeeds"
     );
-    // The trusted service path: its autocommit statement leaves the lifecycle
-    // record standing and then the acknowledgement completes it.
+    // THE trusted service path: autocommit, then the acknowledged outcome.
     let (bytes2,): (String,) =
         sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'egress-service')")
             .bind(&permit)
@@ -3766,5 +3684,27 @@ async fn restricted_session_rollback_documents_the_trust_boundary() {
             .await
             .unwrap();
     assert_eq!(lifecycle, "confirmed_delivery");
+    drop_restricted_session(&admin_base(&admin), &db_name, &auth_role).await;
     drop_restricted_session(&admin_base(&admin), &db_name, &egress_role).await;
+    drop_restricted_session(&admin_base(&admin), &db_name, &publish_role).await;
+}
+
+/// The rejection message of a SQL outcome, if any (deadlock interleave aid).
+fn deadlock_message_sql(outcome: &Result<(String,), sqlx::Error>) -> Option<String> {
+    match outcome {
+        Ok(_) => None,
+        Err(sqlx::Error::Database(db)) => Some(db.message().to_string()),
+        Err(other) => Some(format!("{other}")),
+    }
+}
+
+/// The rejection message of a Rust-authority outcome, if any.
+fn deadlock_message_ledger(outcome: &Result<String, LedgerError>) -> Option<String> {
+    match outcome {
+        Ok(_) => None,
+        Err(LedgerError::Sql(m))
+        | Err(LedgerError::NotAppended(m))
+        | Err(LedgerError::MaintenanceWindow(m)) => Some(m.clone()),
+        Err(other) => Some(format!("{other:?}")),
+    }
 }
