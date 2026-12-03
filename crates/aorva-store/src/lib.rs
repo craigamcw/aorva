@@ -275,6 +275,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         29,
         include_str!("../../../storage/migrations/029_controlled_artifact_publication.sql"),
     ),
+    (
+        30,
+        include_str!("../../../storage/migrations/030_corrected_controlled_publication.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -872,6 +876,63 @@ impl Store {
         .bind(canonical.clone())
         .bind(pg_i64(r.version)?)
         .fetch_one(&self.pool)
+        .await
+        .map_err(map_db)?;
+        if recorded {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
+    /// The same authoritative ingestion, executed INSIDE a caller-owned
+    /// transaction (review 15: the shared revocation/publication boundary is
+    /// exercised deterministically by the ledger integration tests).
+    pub async fn record_signed_receipt_in<'e, E>(
+        &self,
+        executor: E,
+        envelope_json: &str,
+    ) -> Result<(), Error>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
+            return Err(Error::NotConfigured);
+        };
+        valid_digest(&verifier_vk_hex)?;
+        let (r, canonical) = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
+        if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
+            return Err(Error::Invalid);
+        }
+        if r.version != 1 {
+            return Err(Error::UnsupportedProtocol);
+        }
+        valid_digest(&r.evidence_digest)?;
+        valid_digest(&r.token_digest)?;
+        if r.job.is_empty() || r.auth_id.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT store_authenticated_receipt(\
+                 $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
+                 $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
+        )
+        .bind(&r.job)
+        .bind(&r.auth_id)
+        .bind(&r.evidence_digest)
+        .bind(pg_i64(r.epsilon_fixed)?)
+        .bind(pg_i64(r.delta_fixed)?)
+        .bind(&r.accountant)
+        .bind(&r.verifier_id)
+        .bind(&r.verdict)
+        .bind(i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?)
+        .bind(&r.token_digest)
+        .bind(verifier_vk_hex)
+        .bind(hex_envelope_sig(envelope_json)?)
+        .bind(signing::digest_hex(canonical.as_bytes()))
+        .bind(canonical.clone())
+        .bind(pg_i64(r.version)?)
+        .fetch_one(executor)
         .await
         .map_err(map_db)?;
         if recorded {
