@@ -63,10 +63,9 @@ transition (actual preconditions and postconditions asserted):
 apply() is the transition IMPLEMENTATION under test (mutable by the
 mutation battery); check_pre/check_post encode the labelled pre- and
 postconditions and invariants() checks each reachable state. The mutation
-battery at the bottom proves NON-VACUITY per property: six broken variants
-of apply() each MUST be caught by the intended property (P5, P6, P7 or
-P8), so a passing exploration is not an assertion of a value against
-itself.
+battery at the bottom proves NON-VACUITY per property: eight broken variants
+of apply() each MUST be caught by the intended property (P5, P6, P7, P8),
+so a passing exploration is not an assertion of a value against itself.
 """
 from collections import deque
 
@@ -102,7 +101,14 @@ E_O = {
     "accepted_no_obligation": (0, 0),
 }
 
-MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b")
+# Abstract release-request bindings (review 13 P1): the five concrete
+# bindings (artifact, configuration, policy, authorisation, evidence) are
+# collapsed into one abstract flag with a MATCH value and two representative
+# mismatch values; the honest gate requires ALL of them to match, so a
+# mismatched request is representative of each concrete mismatch class.
+BINDINGS = ("match", "artifact_mismatch", "policy_mismatch")
+
+MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d")
 MUTANT = None  # set by the mutation battery
 
 
@@ -133,11 +139,20 @@ def effective_verdict(receipts, job):
     return best_receipt[1] if best_receipt is not None else None
 
 
-def eligible(state, job):
-    """ReleaseEligible(j) = C(j) AND V(j) AND ¬F (A(j) enforced upstream)."""
-    states, frozen, receipts, _released = state
+def binding_matches(binding):
+    """True when the abstract release-request binding matches (the five
+    concrete bindings - artifact, configuration, policy, authorisation and
+    evidence - collapse into this flag; see BINDINGS)."""
+    return binding == "match"
+
+
+def eligible(state, job, binding="match"):
+    """ReleaseEligible(j, binding) = C(j) AND A(j, the abstract binding)
+    AND V(j) AND the domain is not frozen."""
+    states, frozen, receipts, _released, _published = state
     return (
-        states[job] == "committed"
+        binding_matches(binding)
+        and states[job] == "committed"
         and effective_verdict(receipts, job) == "pass"
         and not frozen
     )
@@ -145,7 +160,7 @@ def eligible(state, job):
 
 def labels(state):
     """Every labelled transition applicable in this state."""
-    states, frozen, receipts, released = state
+    states, frozen, receipts, _released, _published = state
     for i, st in enumerate(states):
         if st == "new" and not frozen:
             yield ("reserve", i)
@@ -171,10 +186,17 @@ def labels(state):
                     # only by the effective-verdict rule.
                     yield ("accept", i, verdict, ts)
         if st == "committed":
-            # Release ATTEMPTS are always expressible for settled workloads;
-            # the eligibility predicate is enforced by the gate, refused
-            # otherwise (a refusal is the no-op outcome).
-            yield ("release", i)
+            # Release ATTEMPTS are always expressible for settled workloads,
+            # for MATCHING and MISMATCHED binding variants alike; the
+            # eligibility gate refuses ineligible ones (a refusal is the
+            # no-op outcome), mirroring the implemented release check.
+            for binding in BINDINGS:
+                yield ("release", i, binding)
+            # An actual PUBLICATION attempt is a separate transition: the
+            # artifact leaves controlled storage only on the strength of a
+            # PRIOR AUTHORISED DECISION - eligibility, historical decision
+            # and publication are three distinct things (review 13 P1).
+            yield ("publish", i)
     for i, r in enumerate(receipts):
         if r[3] == "pending":
             yield ("deliver_begin", i)
@@ -189,7 +211,7 @@ def labels(state):
 
 def check_pre(label, state):
     """Label preconditions (asserted by the explorer, never trusted)."""
-    states, frozen, receipts, _released = state
+    states, frozen, receipts, _released, _published = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -222,6 +244,8 @@ def check_pre(label, state):
         return receipts[label[1]][3] == "in_flight"
     if kind == "retry":
         return receipts[label[1]][3] == "committed"
+    if kind == "publish":
+        return states[label[1]] == "committed"
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -230,7 +254,7 @@ def check_pre(label, state):
 def apply(label, state):
     """The transition IMPLEMENTATION under test. Broken variants enter
     through MUTANT; the verified relation is the default branch."""
-    states, frozen, receipts, released = state
+    states, frozen, receipts, released, published = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -238,26 +262,26 @@ def apply(label, state):
         if held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0] and held_of(
             nxt, 1
         ) + spent_of(nxt, 1) <= CAP[1]:
-            return (nxt, frozen, receipts, released)
+            return (nxt, frozen, receipts, released, published)
         return state  # precondition held, budget lacks headroom: refused, no-op
     if kind == "start":
         i = label[1]
-        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released)
+        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published)
     if kind == "cancel":
         i = label[1]
-        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts, released)
+        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts, released, published)
     if kind == "commit":
         i = label[1]
-        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released)
+        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published)
     if kind == "overcap":
         # The over-cap incident: uncertain AND freeze.
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released, published)
     if kind == "timeout":
         # The ordinary non-freezing timeout (action 'uncertain'): running ->
         # uncertain with NO freeze change (migration 005, line 53).
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released, published)
     if kind == "charge_uncertain":
         i = label[1]
         return (
@@ -265,7 +289,8 @@ def apply(label, state):
             frozen,
             receipts,
             released,
-        )
+            published,
+            )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
         if MUTANT == "P5a":
@@ -276,10 +301,17 @@ def apply(label, state):
                 frozen,
                 receipts + ((i, verdict, ts, "accepted_no_obligation"),),
                 released,
+                published,
             )
-        return (states, frozen, receipts + ((i, verdict, ts, "pending"),), released)
+        return (
+            states,
+            frozen,
+            receipts + ((i, verdict, ts, "pending"),),
+            released,
+            published,
+        )
     if kind == "release":
-        i = label[1]
+        i, binding = label[1], label[2]
         if MUTANT == "P8a":
             # broken: unauthorised release - the gate ignores the
             # eligibility predicate entirely
@@ -288,11 +320,14 @@ def apply(label, state):
                 frozen,
                 receipts,
                 released[:i] + (True,) + released[i + 1 :],
+                published,
             )
         if MUTANT == "P8b":
             # broken: stale-pass reinstatement - the gate ranks receipts by
             # ARRIVAL order instead of (timestamp, dominance), so a stale
             # pass accepted after a revocation appears to satisfy V
+            if not binding_matches(binding):
+                return state  # the binding gate is not this mutant's break
             latest = None
             for r in receipts:
                 if r[0] == i:
@@ -303,15 +338,72 @@ def apply(label, state):
                     frozen,
                     receipts,
                     released[:i] + (True,) + released[i + 1 :],
+                    published,
                 )
             return state
-        if not eligible(state, i):
-            return state  # refused: the release-eligibility predicate fails
+        if MUTANT == "P8c":
+            # broken: missing binding check - the gate verifies C, V and the
+            # freeze flag but IGNORES the artifact/config/policy/authz/
+            # evidence binding match
+            if not eligible(state, i):
+                return state
+            return (
+                states,
+                frozen,
+                receipts,
+                released[:i] + (True,) + released[i + 1 :],
+                published,
+            )
+        if MUTANT == "P8d":
+            # broken: incorrect repeated release decision - a repeated
+            # request for an ALREADY-decided workload is treated as a fresh
+            # authorisation that publishes the artifact. The gate re-ranks
+            # receipts by ARRIVAL order EXCLUDING effective revocations, so
+            # a revocation is invisible to the repeated decision
+            if not binding_matches(binding):
+                return state
+            if released[i]:
+                stale_latest = None
+                for r in receipts:
+                    if r[0] == i and r[1] != "revoked":
+                        stale_latest = r[1]
+                if stale_latest != "pass":
+                    return state
+                return (
+                    states,
+                    frozen,
+                    receipts,
+                    released,
+                    published[:i] + (True,) + published[i + 1 :],
+                )
+            # A FIRST-time decision falls through to the verified gate below,
+            # so the mutant's only deviation is the repeated decision.
+        # The verified relation: C is the attempt precondition; A (the
+        # binding), V and the freeze flag are gate-checked; an ineligible or
+        # mismatched attempt is REFUSED (no-op).
+        if not eligible(state, i, binding):
+            return state
         return (
             states,
             frozen,
             receipts,
             released[:i] + (True,) + released[i + 1 :],
+            published,
+        )
+    if kind == "publish":
+        i = label[1]
+        # Publication follows a PRIOR AUTHORISED DECISION, not a
+        # re-evaluation of current eligibility: a later revocation invalidates
+        # eligibility without undoing either the decision or a publication
+        # that legitimately followed it.
+        if not released[i]:
+            return state  # refused: no prior authorised release decision
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + (True,) + published[i + 1 :],
         )
     if kind == "deliver_begin":
         i = label[1]
@@ -321,6 +413,7 @@ def apply(label, state):
             frozen,
             receipts[:i] + ((j, verdict, ts, "in_flight"),) + receipts[i + 1 :],
             released,
+            published,
         )
     if kind == "deliver_abort":
         i = label[1]
@@ -330,6 +423,7 @@ def apply(label, state):
             frozen,
             receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
             released,
+            published,
         )
     if kind == "deliver_commit":
         i = label[1]
@@ -344,12 +438,14 @@ def apply(label, state):
                 + ((j, verdict, ts, "committed_unconsumed"),)
                 + receipts[i + 1 :],
                 released,
+                published,
             )
         return (
             states,
             frozen,
             receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
             released,
+            published,
         )
     if kind == "retry":
         i = label[1]
@@ -361,8 +457,9 @@ def apply(label, state):
                 frozen,
                 receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
                 released,
+                published,
             )
-        return (states, frozen, receipts, released)
+        return (states, frozen, receipts, released, published)
     if kind == "wrong_ledger":
         i = label[1]
         if MUTANT == "P6":
@@ -373,29 +470,33 @@ def apply(label, state):
                 frozen,
                 receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
                 released,
+                published,
             )
-        return (states, frozen, receipts, released)
+        return (states, frozen, receipts, released, published)
     raise AssertionError(f"unknown label {label}")
 
 
 def check_post(label, before, after):
     """Labelled postconditions - the verifier side, independent of apply()."""
-    bs, bf, breceipts, breleased = before
-    astates, afrozen, areceipts, areleased = after
+    bs, bf, breceipts, breleased, bpublished = before
+    astates, afrozen, areceipts, areleased, apublished = after
     kind = label[0]
     # Dimensions are independent: accounting labels touch only the lifecycle;
-    # receipt labels only history and delivery; release only dimension 4.
+    # receipt labels only history and delivery; release/publish only their
+    # own decision and publication dimensions (review 13 P1).
     if kind in ("reserve", "start", "cancel", "commit", "overcap", "timeout", "charge_uncertain"):
         assert areceipts == breceipts, "an accounting transition touched the receipt history"
-        assert areleased == breleased, "an accounting transition touched release state"
+        assert areleased == breleased, "an accounting transition touched release decisions"
+        assert apublished == bpublished, "an accounting transition touched publication"
     elif kind in ("accept", "deliver_begin", "deliver_abort", "deliver_commit", "retry", "wrong_ledger"):
         assert astates == bs and afrozen == bf, (
             "a receipt transition touched the accounting lifecycle"
         )
-        assert areleased == breleased, "a receipt transition touched release state"
+        assert areleased == breleased, "a receipt transition touched release decisions"
+        assert apublished == bpublished, "a receipt transition touched publication"
     else:
         assert astates == bs and afrozen == bf and areceipts == breceipts, (
-            "a release transition touched another dimension"
+            "a release or publication transition touched another dimension"
         )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
@@ -425,15 +526,27 @@ def check_post(label, before, after):
     if kind == "wrong_ledger":
         assert after == before, "a wrong-ledger attempt changed the state"
     if kind == "release":
-        i = label[1]
+        i, binding = label[1], label[2]
         assert astates == bs and afrozen == bf and areceipts == breceipts
         assert areleased[i] in (breleased[i], True)
+        # A release decision NEVER publishes the artifact: eligibility, the
+        # historical decision and publication are distinct (review 13 P1);
+        # a repeated request after a revocation cannot create a fresh one.
+        assert apublished == bpublished, (
+            "a release decision cannot publish the artifact: repeated "
+            "requests after a revocation cannot create fresh authorisations"
+        )
         # P8 at the release MOMENT: only a NEWLY accepted release must have
         # satisfied the eligibility predicate AT its attempt (a later
         # revocation or freeze is a new circumstance, not a retroactive
         # violation; a refused attempt on an already-released workload is
         # the idempotent no-op).
         if areleased[i] and not breleased[i]:
+            if not binding_matches(binding):
+                raise AssertionError(
+                    "mismatched release request: the artifact/configuration/"
+                    "policy/authorisation/evidence binding must match"
+                )
             if effective_verdict(breceipts, i) != "pass":
                 raise AssertionError(
                     "unauthorised release / stale-pass reinstatement: the "
@@ -443,6 +556,16 @@ def check_post(label, before, after):
                 raise AssertionError("unauthorised release of a frozen domain")
             assert bs[i] == "committed", (
                 "unauthorised release of an unsettled workload"
+            )
+    if kind == "publish":
+        i = label[1]
+        if apublished[i] and not bpublished[i]:
+            # An artifact leaves controlled storage only on the strength of a
+            # PRIOR AUTHORISED DECISION; current eligibility is irrelevant
+            # here (a later revocation undoes neither the decision nor the
+            # legitimate publication that followed it).
+            assert breleased[i], (
+                "publication without a prior authorised release decision"
             )
     if kind == "timeout":
         i = label[1]
@@ -455,7 +578,7 @@ def check_post(label, before, after):
 
 
 def invariants(state, indep):
-    states, frozen, receipts, released = state
+    states, frozen, receipts, released, published = state
     # P1 exposure safety
     assert held_of(states, 0) + spent_of(states, 0) <= CAP[0]
     assert held_of(states, 1) + spent_of(states, 1) <= CAP[1]
@@ -488,6 +611,17 @@ def invariants(state, indep):
             assert states[j] == "committed", (
                 "a released workload must be committed (C of the release predicate)"
             )
+    # Publication is downstream of a decision and irreversible: a published
+    # artifact must have a prior authorised release decision (review 13 P1).
+    for j, pub in enumerate(published):
+        assert pub in (False, True), "publication flag must be boolean"
+        if pub:
+            assert released[j], (
+                "a published artifact must have a prior authorised release decision"
+            )
+            assert states[j] == "committed", (
+                "a published artifact must belong to a committed workload"
+            )
     # P4 independent counters agree with the derived representation
     ihe, ida, ise, isd = indep[state]
     assert (ihe, ida) == (held_of(states, 0), held_of(states, 1)), (
@@ -499,7 +633,7 @@ def invariants(state, indep):
 
 
 def explore():
-    init = (("new",) * JOBS, False, (), (False,) * JOBS)
+    init = (("new",) * JOBS, False, (), (False,) * JOBS, (False,) * JOBS)
     visited: set = {init}
     todo: deque = deque([init])
     edges = 0
@@ -508,7 +642,7 @@ def explore():
     while todo:
         state = todo.popleft()
         invariants(state, indep)
-        states, frozen, _receipts, _released = state
+        states, frozen, _receipts, _released, _published = state
         if frozen:
             frozen_states += 1
         for label in labels(state):
@@ -566,12 +700,14 @@ EXPECTED_CATCH = {
     "P7": "a retry must be a no-op",
     "P8a": "unauthorised release",
     "P8b": "stale-pass reinstatement",
+    "P8c": "mismatched release request",
+    "P8d": "a release decision cannot publish the artifact",
 }
 
 
 def mutation_battery():
-    """Non-vacuity per property: each broken implementation MUST be caught by
-    the intended property's postcondition or invariant."""
+    """Non-vacuity per property: each of the EIGHT broken implementations
+    MUST be caught by the intended property's postcondition or invariant."""
     global MUTANT
     results = []
     for mutant in MUTANTS:

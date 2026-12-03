@@ -276,13 +276,21 @@ refuses runtime appends and checkpoints across the whole historical-
 upgrade window, and designation reconciles obligations transactionally at
 first configuration (repairing the unset-designation edge).
 
-Non-vacuity is mechanical: the mutation battery runs SIX broken transition
-implementations (acceptance without obligation, event-without-consume,
-wrong-ledger discharge, retry re-creating the obligation, unauthorised
-release, stale-pass reinstatement) and requires each to be caught by its
-named property - reported as Mutation tests detected: 6/6 over the
-300K-state space. The refinement mapping, the explicitly unrepresented
-behaviours and the bounded-model-checking scope statement live in
+Non-vacuity is mechanical: the mutation battery runs EIGHT broken
+transition implementations (acceptance without obligation,
+event-without-consume, wrong-ledger discharge, retry re-creating the
+obligation, unauthorised release, stale-pass reinstatement, missing
+binding check, repeated release decision after a revocation) and requires
+each to be caught by its named property - reported as Mutation tests
+detected: 8/8 over the 330K-state space.
+
+Review 13's trust boundaries back the model: EVERY ledger delivery routes
+through the authoritative definer (no application-layer fast path);
+designation is restricted to the aorva_admin trusted group; and checkpoint
+creation holds the maintenance lock for its whole operation - health
+check, event snapshot and persistence in one transaction. The refinement
+mapping, the explicitly unrepresented behaviours and the
+bounded-model-checking scope statement live in
 docs/FORMAL_REFINEMENT.md.
 
 ## Appends are authoritative (reviews 8 and 9)
