@@ -445,6 +445,48 @@ undo an egress that already happened. The model's P9 now tracks
 none/authorised/egress/delivered per workload; the mutation battery stays
 at ten.
 
+## Durable disclosure and enforced authentication (review 16)
+
+The sixteenth review identified the remaining composition defects and
+migration 031 closes them without touching any published migration:
+
+- **Concurrent freeze.** The freeze flag is domain-wide, so 031 fixes a
+  consistent lock ORDER - the domain lock (`aorva_domain:<domain>`) FIRST,
+  the per-job publication lock (`aorva_publication:<job>`) SECOND - on the
+  freeze path (the superseded `transition_job`) and on both publication
+  definers. A domain-wide freeze now serialises with publication of
+  DIFFERENT workloads, and the two-workload regression test proves the
+  interleave deterministically with a lock timeout.
+- **One receipt identity.** `authoritative_receipt(job)` exposes migration
+  018's release-gate selection verbatim (the effective authenticated
+  receipt associated with the workload's authoritative committed evidence
+  digest), and the replaced `release_check`, `model_inclusion_check` and
+  the permit binding all select through it: release eligibility and ledger
+  inclusion can no longer refer to different receipts for the same job.
+  Permits record the bound receipt hash, checkpoint tree size and root.
+- **Merkle inclusion.** The Rust publication authority recomputes the
+  committed event prefix with the existing Merkle implementation and
+  compares the recomputed root with the SIGNED checkpoint root (which is
+  itself verified against the trusted operator key): a tree size alone is
+  not inclusion.
+- **No SQL bypass.** The covering checkpoint must carry an ACCEPTANCE
+  RECORD (`verified_checkpoint`) written only by the trusted verification
+  boundary after the signature and Merkle verification; the publication
+  role cannot fabricate an acceptance, so a direct SQL call to the permit
+  definer is refused. The 029 prototype's runtime privileges are revoked
+  and pre-031 disclosure rows are carried with the conservative
+  `ambiguous_pre_031` kind so historical ledger-checkpoint disclosures can
+  never be confused with actual model disclosures.
+- **Durable egress.** Transaction atomicity is not information-disclosure
+  durability. The trusted egress service commits the durable disclosure
+  authorisation (disclosure row, consumed permit, `transfer_started`
+  record) in its own autocommit statement BEFORE the bytes cross the
+  boundary; the externally acknowledged outcome is a separate record; an
+  interrupted transfer resolves CONSERVATIVELY to `potentially_disclosed`
+  past its horizon - absence of an acknowledgement never implies absence
+  of disclosure. Regression tests cover an explicit caller rollback, a
+  lost connection and the unresolved-transfer reconciliation.
+
 Bypasses OUTSIDE the trusted storage boundary (named, per the review):
 
 1. Cluster-superuser / installer-role principals can write storage,
