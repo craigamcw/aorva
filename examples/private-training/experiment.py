@@ -41,6 +41,13 @@ def run(seed, noise=None, epochs=10):
     model.eval()
     with torch.no_grad():
         accuracy = (model(x[1000:]).argmax(1)==y[1000:]).float().mean().item()
+    # The ACTUAL trained model weights, serialised to bytes: this file is the
+    # protected ML model checkpoint (the transparency ledger checkpoint is
+    # only supporting audit evidence). Bytes are exact; callers hash THEM.
+    import io
+    buf = io.BytesIO()
+    torch.save(model.state_dict(), buf)
+    weights_bytes = buf.getvalue()
     result = dict(seed=seed, epochs=epochs, steps=steps, accuracy=accuracy, seconds=elapsed,
                   torch_version=torch.__version__, dataset='synthetic-public-v1', private_training_requested=engine is not None)
     if engine:
@@ -50,6 +57,13 @@ def run(seed, noise=None, epochs=10):
                       sampling='Poisson', sample_rate=1/len(loader), privacy_unit='record',
                       adjacency='add-remove (assumption to validate)', opacus_version=opacus.__version__,
                       release_eligible=False)
+    result['weights_sha256'] = __import__('hashlib').sha256(weights_bytes).hexdigest()
+    result['weights_bytes_len'] = len(weights_bytes)
+    return result, weights_bytes
+
+
+def run_dict(seed, noise=None, epochs=10):
+    result, _weights = run(seed, noise, epochs)
     return result
 
 if __name__=='__main__':
@@ -57,6 +71,6 @@ if __name__=='__main__':
     if a.epochs <= 0: p.error('epochs must be positive')
     out=[]
     for noise in [None]+a.noise:
-        runs=[run(s,noise,a.epochs) for s in a.seeds]
+        runs=[run_dict(s,noise,a.epochs) for s in a.seeds]
         out.append(dict(noise=noise,runs=runs,accuracy_mean=statistics.mean(r['accuracy'] for r in runs),accuracy_stdev=statistics.stdev(r['accuracy'] for r in runs) if len(runs)>1 else None))
     print(json.dumps(out,indent=2,allow_nan=False))

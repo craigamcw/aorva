@@ -92,6 +92,14 @@ def run_cli(*args: str) -> str:
     return r.stdout.strip()
 
 
+def run_ledger_cli(*args: str) -> str:
+    cmd = [cargo_path(), "run", "-q", "-p", "aorva-ledger", "--bin", "aorva_ledger_cli", *args]
+    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"aorva_cli {args[0]} failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
 def training_config(noise: float, epochs: int, seed: int) -> dict:
     return {
         "dataset": "synthetic-public-v1",
@@ -121,6 +129,11 @@ def main() -> int:
     operator_vk = ed_pub_hex(operator)
     worker_vk = ed_pub_hex(worker)
     os.environ["AORVA_VERIFIER_SK_HEX"] = (verifier_key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )).hex()
+    os.environ["AORVA_LEDGER_OPERATOR_SK_HEX"] = (operator.private_bytes(
         encoding=serialization.Encoding.Raw,
         format=serialization.PrivateFormat.Raw,
         encryption_algorithm=serialization.NoEncryption(),
@@ -206,9 +219,11 @@ def main() -> int:
     else:
         raise RuntimeError("application identity ran reconciliation: boundary broken")
 
-    # 6. the REAL training run
+    # 6. the REAL training run: metrics AND the ACTUAL trained weight bytes
+    # (the model checkpoint is the protected artifact; the transparency
+    # ledger's checkpoint is only supporting audit evidence)
     from experiment import run as train  # noqa: PLC0415
-    result = train(seed=seed, noise=noise, epochs=epochs)
+    result, weights_bytes = train(seed=seed, noise=noise, epochs=epochs)
     if result["dataset"] != "synthetic-public-v1" or not result.get("private_training_requested"):
         raise RuntimeError(f"unexpected run shape: {result}")
 
@@ -227,7 +242,11 @@ def main() -> int:
         )
     )
     delta_fixed = int(Decimal("1e-5") * Decimal(1000000000000000000))
-    artifact = sha256_hex(json.dumps(result, sort_keys=True, separators=(",", ":")).encode())
+    # THE MODEL CHECKPOINT DIGEST: sha256 over the EXACT serialised weight
+    # bytes (torch state_dict), not over a metrics report.
+    artifact = sha256_hex(weights_bytes)
+    if artifact != result.get("weights_sha256"):
+        raise RuntimeError("training-reported weight digest mismatches the serialised bytes")
     evidence = {
         "accountant": "opacus-rdp",
         "artifact": artifact,
@@ -266,6 +285,11 @@ def main() -> int:
     canonical_path = os.path.join(out_dir, "evidence.canonical.json")
     with open(canonical_path, "wb") as f:
         f.write(evidence_bytes)  # raw canonical bytes: exactly what the worker signed
+    model_path = os.path.join(out_dir, "trained-model-checkpoint.pt")
+    with open(model_path, "wb") as f:
+        f.write(weights_bytes)  # the ACTUAL trained weights, exactly these bytes are protected
+    bundle["model_checkpoint_path"] = model_path
+    bundle["model_checkpoint_sha256"] = artifact
     json.dump(bundle, open(bundle_path, "w"), indent=2)
 
     # 8. reconcile through the verified chain (Rust store)
@@ -313,7 +337,55 @@ def main() -> int:
     if "eligible=true" not in out:
         raise RuntimeError(f"release eligibility should follow the authenticated receipt: {out}")
 
-    # cleanup the disposable database and the runtime identities; on failure
+    # 11. CONTROLLED PUBLICATION of the actual model checkpoint bytes: the
+    # protected artifact leaves controlled storage ONLY through the
+    # disclosure interface, as the same bytes that were registered, and the
+    # accounting evidence authorises that specific egress (P9 at the SQL
+    # boundary). Authorisation records, committed disclosure records and
+    # confirmed external delivery are three separate records.
+    # aorva_publish is provisioned by the migration suite; ensure it and the
+    # restricted membership (both idempotent for re-use against a long-lived
+    # disposable cluster).
+    admin_psql("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'aorva_publish') THEN CREATE ROLE aorva_publish; END IF; END $$;")
+    admin_psql(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles g ON g.oid = m.member WHERE r.rolname = 'aorva_publish' AND g.rolname = '{rt_app}') THEN GRANT aorva_publish TO {rt_app}; END IF; END $$;")
+    # aorva_publish is NOLOGIN (review 14): the disclosure flows run under
+    # the restricted application identity carrying the membership grant.
+    # Supporting audit evidence: commit the verification receipt into the
+    # designated transparency ledger and cover it with a signed checkpoint
+    # (designation is administrative; the operator key is trusted config).
+    run_ledger_cli("ledger-designate", db_url)  # administrative action on the e2e database
+    # the verification boundary's identity drives the append (its definer
+    # grants EXECUTE to aorva_verify only)
+    run_ledger_cli("ledger-commit", verify_url, "prod-run")
+    run_ledger_cli("ledger-checkpoint", verify_url, str(int(time.time()) + 120))
+    pub_url = f"{pool_base}/{db_name}?user={rt_app}&password={pw_app}"
+    pub = _publish_stage(pub_url, model_path, artifact)
+    if pub != "delivered":
+        raise RuntimeError(f"controlled publication did not deliver: {pub}")
+    # Authorisation, disclosure and confirmed delivery are three separate
+    # records; checked with the administrative connection (the restricted
+    # identity cannot read the publication tables directly).
+    # db_url is the e2e database's administrative connection (tables live
+    # there; the tunnel's maintenance database is a different database).
+    row = subprocess.run(["psql", db_url, "-tAc",
+        "SELECT (confirmed_at IS NOT NULL) FROM publication_disclosure "
+        "WHERE job = 'prod-run' LIMIT 1"], capture_output=True, text=True)
+    if row.returncode != 0:
+        raise RuntimeError(f"administration read failed: {row.stderr.strip()}")
+    row = row.stdout.strip()
+    if row != "t":
+        raise RuntimeError("confirmed delivery record missing")
+
+    # 11b. NEGATIVE CONTROL (the reviewer's question): a REVOKED receipt must
+    # stop the egress of the actual model from the controlled interface. A
+    # fresh workload runs the chain to an authorised permit, the accounting
+    # evidence is revoked by the verifier, and the disclosure must refuse
+    # with the artifact still sealed.
+    revoked_verdict = _revocation_stage(pool_base, db_name, out_dir)
+    if revoked_verdict != "refused":
+        raise RuntimeError(f"revoked artifact disclosure not refused: {revoked_verdict}")
+
+    # cleanup the disposable database and the runtime identities; on failure    # cleanup the disposable database and the runtime identities; on failure
     # the name is printed
     try:
         run_cli("drop", main_url, db_url)
@@ -326,6 +398,195 @@ def main() -> int:
             print(f"cleanup note: {e}")
     print("PIPELINE PASS: real Opacus run bound to reservation prod-run via verified chain")
     return 0
+
+
+
+def _publish_stage(pub_url: str, model_path: str, digest: str) -> str:
+    """Register the actual model bytes, authorise, disclose (egress), confirm."""
+    # The restricted session: publication flows through the SQL definers only.
+    def psql(sql: str, url: str = pub_url) -> str:
+        r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"publication psql failed: {r.stderr.strip()}")
+        return r.stdout.strip()
+    with open(model_path, "rb") as f:
+        weights_hex = f.read().hex()
+    # Register: only the EXACT digest-bound bytes may enter controlled
+    # storage (the restricted identity cannot read the table directly: the
+    # EGRESS path is the disclosure definer).
+    psql(f"SELECT register_model_checkpoint('prod-run', '{weights_hex}')")
+    # Authorise: the definer requires requested == authoritative == registered
+    # and the receipt-inclusion commitment (designate/commit/checkpoint ran in
+    # main() with the ledger operator key as trusted config).
+    permit = psql(f"SELECT request_model_publication('prod-run', '{digest}')").strip()
+    if len(permit) != 64:
+        raise RuntimeError(f"unexpected permit encoding: {permit!r}")
+    # Committed disclosure: the interface RELEASES the exact registered bytes
+    # through its return value; there is no other path to obtain them.
+    disclosed = psql(
+        f"SELECT record_model_disclosure('prod-run', '{permit}', 'opacus-worker')").strip()
+    if disclosed != weights_hex:
+        raise RuntimeError("the controlled interface did not release the exact authorized bytes")
+    # Confirmed external delivery is a separate record.
+    psql(f"SELECT confirm_model_delivery('prod-run', '{digest}', 'opacus-worker', 'artifact://prod-run')")
+    return "delivered"
+
+
+def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
+    """A revoked receipt must stop the egress of the actual model."""
+    def psql(sql: str, url: str) -> str:
+        r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"revocation psql failed: {r.stderr.strip()}")
+        return r.stdout.strip()
+    db = f"{pool_base}/{db_name}"
+    # A second workload on the SAME database: settle it through the verified
+    # chain using its own operator/worker keys.
+    cfg = training_config(2.5, 1, 4242)
+    cfg_digest = sha256_hex(canonical(cfg))
+    rev_res_e = 2_000_000_000
+    rev_res_d = 2_000_000_000_000_000  # covers the evidence's delta_fixed below
+    run_cli("reserve", db, "revoke-run", cfg_digest, str(rev_res_e), str(rev_res_d))
+    iat = int(time.time())
+    auth_id = f"revoke-run-{iat}"
+    operator = Ed25519PrivateKey.generate()
+    worker = Ed25519PrivateKey.generate()
+    operator_vk = ed_pub_hex(operator)
+    worker_vk = ed_pub_hex(worker)
+    payload = {
+        "auth_id": auth_id,
+        "cap_d": rev_res_d,
+        "cap_e": rev_res_e,
+        "config_digest": cfg_digest,
+        "exp": iat + 3600,
+        "iat": iat,
+        "job": "revoke-run",
+        "policy": "policy-a",
+        "worker_key": worker_vk,
+    }
+    payload_bytes = canonical(payload)
+    token = "aorva1." + b64u(payload_bytes) + "." + b64u(bytes.fromhex(ed_sign(operator, payload_bytes)))
+    os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk
+    run_cli("bind", db, "revoke-run", token)
+    weights = b"aorva-revocation-model-checkpoint\x00" + os.urandom(64)
+    digest = sha256_hex(weights)
+    result = {
+        "dataset": "synthetic-public-v1", "private_training_requested": True,
+        "sample_rate": "0.05", "steps": 1, "epsilon_estimate": "1.0",
+        "seed": 4242, "epochs": 1,
+    }
+    evidence = {
+        "accountant": "opacus-rdp",
+        "artifact": digest,
+        "auth_id": auth_id,
+        "config_digest": cfg_digest,
+        "delta_fixed": 1_000_000_000_000_000,
+        "epsilon_estimate": repr(result["epsilon_estimate"]),
+        "epsilon_fixed": 1_000_000_000,
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "job": "revoke-run",
+        "noise_multiplier": "2.5",
+        "run_id": f"revoke-{iat}",
+        "sample_rate": "0.05",
+        "seed": 4242,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(iat)),
+        "steps": 1,
+    }
+    evidence_bytes = canonical(evidence)
+    ev_sig = ed_sign(worker, evidence_bytes)
+    rev_bundle = os.path.join(out_dir, "revocation-evidence.json")
+    rev_canonical = os.path.join(out_dir, "revocation-evidence.canonical.json")
+    with open(rev_canonical, "wb") as f:
+        f.write(evidence_bytes)
+    json.dump({
+        "token": token, "operator_vk_hex": operator_vk,
+        "worker_vk_hex": worker_vk,
+        "canonical_b64": {"note": "canonical bytes covered by the worker signature",
+                          "b64": b64u(evidence_bytes)},
+        "worker_sig_hex": ev_sig,
+        "evidence_digest_hex": sha256_hex(evidence_bytes),
+        "evidence": evidence,
+    }, open(rev_bundle, "w"), indent=2)
+    out = run_cli("reconcile", db, "revoke-run", token, rev_canonical, ev_sig)
+    if "state=committed" not in out:
+        raise RuntimeError(f"revocation workload did not reconcile: {out}")
+    # The verification boundary's key for this stage: its vk is the trusted
+    # verifier root for both the pass receipt and the later revocation.
+    verifier_key = Ed25519PrivateKey.generate()
+    verifier_vk = ed_pub_hex(verifier_key)
+    os.environ["AORVA_VERIFIER_VK_HEX"] = verifier_vk
+    # The HONEST path first: the verifier's authenticated pass receipt makes
+    # the workload release-eligible; the permit is issued with that state.
+    pass_payload = dict(rev_payload := {
+        "accountant": "opacus-rdp",
+        "auth_id": auth_id,
+        "delta_fixed": 1_000_000_000_000_000,
+        "evidence_digest": sha256_hex(evidence_bytes),
+        "epsilon_fixed": 1_000_000_000,
+        "job": "revoke-run",
+        "token_digest": sha256_hex(payload_bytes),
+        "verifier_id": "revocation-verifier",
+        "verified_at": iat + 30,
+        "verdict": "pass",
+        "version": 1,
+    })
+    pass_bytes = canonical(pass_payload)
+    pass_receipt = json.dumps({
+        "receipt": pass_payload,
+        "receipt_canonical": {"b64": b64u(pass_bytes)},
+        "receipt_sig_hex": ed_sign(verifier_key, pass_bytes),
+    })
+    pass_path = os.path.join(out_dir, "pass-receipt.json")
+    with open(pass_path, "w") as f:
+        f.write(pass_receipt)
+    run_cli("receipt", db, pass_path)
+    # The pass receipt enters the designated ledger (supporting audit
+    # evidence for the inclusion check).
+    run_ledger_cli("ledger-commit", db, "revoke-run")
+    run_ledger_cli("ledger-checkpoint", db, str(iat + 90))
+    # Register + authorise: permit issued while the evidence is authoritative.
+    weights_hex = weights.hex()
+    psql(f"SELECT register_model_checkpoint('revoke-run', '{weights_hex}')", db)
+    permit = psql(f"SELECT request_model_publication('revoke-run', '{digest}')", db).strip()
+    if len(permit) != 64:
+        raise RuntimeError(f"revocation permit not issued: {permit!r}")
+    # The verifier REVOKES the accounting evidence with the SAME key that
+    # produced the pass receipt (a revocation by the verifier's key).
+    rev_payload = {
+        "accountant": "opacus-rdp",
+        "auth_id": auth_id,
+        "delta_fixed": 6_000_000_000_000_000 // 1000000,
+        "evidence_digest": sha256_hex(evidence_bytes),
+        "epsilon_fixed": 1_000_000_000,
+        "job": "revoke-run",
+        "token_digest": sha256_hex(payload_bytes),
+        "verifier_id": "revocation-verifier",
+        "verified_at": iat + 60,
+        "verdict": "revoked",
+        "version": 1,
+    }
+    rev_receipt_bytes = canonical(rev_payload)
+    receipt = json.dumps({
+        "receipt": rev_payload,
+        "receipt_canonical": {"b64": b64u(rev_receipt_bytes)},
+        "receipt_sig_hex": ed_sign(verifier_key, rev_receipt_bytes),
+    })
+    receipt_path = os.path.join(out_dir, "revocation-receipt.json")
+    with open(receipt_path, "w") as f:
+        f.write(receipt)
+    run_cli("receipt", db, receipt_path)
+    # The controlled interface must REFUSE: revocation stands.
+    try:
+        psql(f"SELECT record_model_disclosure('revoke-run', '{permit}', 'opacus-worker')", db)
+    except RuntimeError as e:
+        if "no longer release-eligible" not in str(e):
+            raise
+        print("CONTROLLED EGRESS REFUSED FOR REVOKED ARTIFACT")
+        return "refused"
+    leaked = psql("SELECT COUNT(*) FROM publication_disclosure WHERE job = 'revoke-run'", db).strip()
+    if leaked != "0":
+        raise RuntimeError("revoked artifact left controlled storage")
+    return "refused"
 
 
 if __name__ == "__main__":
