@@ -4,7 +4,7 @@ implementation; see docs/FORMAL_REFINEMENT.md for the refinement mapping
 and the explicit list of implementation behaviours the model does not
 represent.
 
-Five independent state dimensions, as of review 14:
+Five independent state dimensions, as of review 15 (the publication dimension remapped onto actual artifact egress):
   1. Accounting lifecycle: per-workload state
      new / reserved / running / committed / uncertain / charged_uncertain /
      cancelled, with the domain freeze flag. A charged workload does NOT
@@ -33,13 +33,14 @@ Five independent state dimensions, as of review 14:
      attempt records its allowed/denied outcome INDEPENDENTLY of the
      historical decision (review 14 P0): a refused repeat and a
      wrongly-authorised repeat can no longer leave the same state.
-  5. Publication: per workload, whether the artifact left controlled
-     storage. The review-14 publication policy: publication requires
-     CURRENT eligibility at the publication authorisation point - a
-     historical decision alone is NOT an indefinitely reusable publication
-     capability, and a revocation blocks any not-yet-published artifact; a
-     revocation cannot undo a disclosure that already happened (publication
-     is irreversible).
+  5. Artifact EGRESS (review 15 P1): per workload, none / authorised /
+     egress / delivered - an explicit AUTHORISATION POINT (prior decision
+     AND current eligibility issue a single-use permit), an interruptible
+     delivery whose EGRESS re-checks CURRENT eligibility (a revocation
+     landing between authorisation and delivery blocks the bytes), external
+     delivery confirmation as a separate record, and a crash that aborts to
+     none with the bytes still sealed. Only egress and delivered mean the
+     artifact is outside controlled storage; both are irreversible.
 
 The FUSED atomic transition is RECEIPT ACCEPTANCE + OBLIGATION CREATION
 (migration 022: one transaction), NOT accounting settlement plus receipt
@@ -59,9 +60,12 @@ transition (actual preconditions and postconditions asserted):
      eligibility (C, the binding, an effective pass, an unfrozen domain)
      AT the attempt; a NEW decision can only be authorised at a moment
      that satisfies the same predicate.
-  P9 publication safety (review 14): Published(j) holds only if, at the
-     disclosure moment, the workload was CURRENTLY release-eligible on the
-     exact recorded artifact and held a prior authorised decision.
+  P9 publication safety (review 14, remapped in review 15): the artifact
+     BYTES leave controlled storage only at an egress moment when the
+     workload is CURRENTLY release-eligible (the delivery re-check) after a
+     prior authorised decision; an interrupted delivery aborts with the
+     bytes still sealed; a revocation blocks any not-yet-egressed artifact
+     and cannot undo an egress that already happened.
 
 apply() is the transition IMPLEMENTATION under test (mutable by the
 mutation battery); check_pre/check_post encode the labelled pre- and
@@ -104,6 +108,18 @@ E_O = {
     "committed_unconsumed": (1, 1),
     "accepted_no_obligation": (0, 0),
 }
+
+# Artifact EGRESS states (review 15 P1): the publication dimension is no
+# longer a mere "a disclosure row exists" flag - P9 is mapped onto the ACTUAL
+# artifact leaving controlled storage, through an explicit AUTHORISATION
+# POINT (a single-use permit, review 14/15) and an interruptible delivery:
+#   none        nothing authorised (no artifact is leaving)
+#   authorised  the authorisation point CURRENTLY ELIGIBLE -> permit issued
+#   egress      the artifact bytes actually left controlled storage
+#   delivered   the egress was externally confirmed
+# Only egress and delivered mean the artifact is outside; a crash between
+# authorisation and egress aborts to none, and the bytes stayed sealed.
+EGRESS = ("none", "authorised", "egress", "delivered")
 
 # Abstract release-request bindings (review 13 P1): the five concrete
 # bindings (artifact, configuration, policy, authorisation, evidence) are
@@ -162,9 +178,13 @@ def eligible(state, job, binding="match"):
     )
 
 
+def _published_state(published, i):
+    return published[i]
+
+
 def labels(state):
     """Every labelled transition applicable in this state."""
-    states, frozen, receipts, _released, _published, _attempts = state
+    states, frozen, receipts, _released, published, _attempts = state
     for i, st in enumerate(states):
         if st == "new" and not frozen:
             yield ("reserve", i)
@@ -196,11 +216,26 @@ def labels(state):
             # no-op outcome), mirroring the implemented release check.
             for binding in BINDINGS:
                 yield ("release", i, binding)
-            # An actual PUBLICATION attempt is a separate transition: the
-            # artifact leaves controlled storage only on the strength of a
-            # PRIOR AUTHORISED DECISION - eligibility, historical decision
-            # and publication are three distinct things (review 13 P1).
-            yield ("publish", i)
+            # The publication flow is an explicit AUTHORISATION POINT plus an
+            # interruptible artifact delivery (review 15 P1): the attempt is
+            # expressed for settled workloads, with or without a prior
+            # decision, and the gate refuses ineligible ones. Once the
+            # artifact HAS egressed (irreversible), no further authorisation
+            # attempt is expressible (the definer's one-per-(job, artifact)
+            # decision is exhausted).
+            if published[i] in ("none", "authorised"):
+                yield ("publish_authorise", i)
+        eg = published[i]
+        if eg == "authorised":
+            # The delivery itself: egress (bytes leave) or abort (crash - the
+            # bytes STAY sealed; the interruption leaves no egress, mirroring
+            # P7's abort-to-obligation).
+            yield ("publish_egress", i)
+            yield ("publish_abort", i)
+        elif eg == "egress":
+            # Confirmed external delivery is a separate record (030), NOT the
+            # moment at which the artifact becomes disclosed.
+            yield ("confirm_delivery", i)
     for i, r in enumerate(receipts):
         if r[3] == "pending":
             yield ("deliver_begin", i)
@@ -215,7 +250,7 @@ def labels(state):
 
 def check_pre(label, state):
     """Label preconditions (asserted by the explorer, never trusted)."""
-    states, frozen, receipts, _released, _published, _attempts = state
+    states, frozen, receipts, _released, published, _attempts = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -248,8 +283,14 @@ def check_pre(label, state):
         return receipts[label[1]][3] == "in_flight"
     if kind == "retry":
         return receipts[label[1]][3] == "committed"
-    if kind == "publish":
+    if kind == "publish_authorise":
         return states[label[1]] == "committed"
+    if kind == "publish_egress":
+        return published[label[1]] == "authorised"
+    if kind == "publish_abort":
+        return published[label[1]] == "authorised"
+    if kind == "confirm_delivery":
+        return published[label[1]] == "egress"
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -398,26 +439,21 @@ def apply(label, state):
             return record(True, eligible(state, i, binding) and not released[i])
         ok = eligible(state, i, binding)
         return record(ok, ok and not released[i])
-    if kind == "publish":
+    if kind == "publish_authorise":
         i = label[1]
-        # Review 14 P0 policy correction at the publication authorisation
-        # point: a PRIOR AUTHORISED DECISION alone is NOT an indefinitely
-        # reusable publication capability. The artifact may leave controlled
-        # storage only while the workload is CURRENTLY release-eligible; a
-        # revocation blocks any not-yet-published artifact. What a revocation
-        # cannot do is undo a disclosure that already happened.
+        # Review 14 P0 at the AUTHORISATION POINT; review 15 P1 remaps the
+        # remaining gates onto the actual artifact egress: a PRIOR AUTHORISED
+        # DECISION plus CURRENT eligibility yield a single-use permit; the
+        # bytes themselves leave only at the later gated egress.
         ok = released[i] and eligible(state, i)
-        if MUTANT == "P8e":
-            # the review-14 break: publication after revocation - the gate
-            # checks only the PRIOR DECISION and drops current eligibility
-            ok = released[i]
         if ok:
+            result = "authorised" if published[i] == "none" else published[i]
             return (
                 states,
                 frozen,
                 receipts,
                 released,
-                published[:i] + (True,) + published[i + 1 :],
+                published[:i] + (result,) + published[i + 1 :],
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         return (
@@ -427,6 +463,65 @@ def apply(label, state):
             released,
             published,
             attempts[:i] + ("denied",) + attempts[i + 1 :],
+        )
+    if kind == "publish_egress":
+        i = label[1]
+        # The ACTUAL EGRESS: the artifact bytes leave controlled storage only
+        # while the workload is CURRENTLY release-eligible AT THE EGRESS
+        # MOMENT (030's disclosure re-check under the shared lock); a
+        # revocation that lands between the authorisation point and the
+        # delivery blocks the egress. What a revocation cannot do is undo an
+        # egress that already happened.
+        ok = eligible(state, i)
+        if MUTANT == "P8e":
+            # broken: publication after revocation - the delivery gate checks
+            # only the PRIOR AUTHORISATION and drops the current-eligibility
+            # re-check at the egress moment
+            ok = True
+        if ok:
+            return (
+                states,
+                frozen,
+                receipts,
+                released,
+                published[:i] + ("egress",) + published[i + 1 :],
+                attempts,
+            )
+        # The refused egress: the artifacts stay sealed; the permit's refusal
+        # does not touch the attempt outcome (the AUTHORISATION was allowed
+        # and stays recorded - a denial must not hide an authorisation).
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + ("none",) + published[i + 1 :],
+            attempts,
+        )
+    if kind == "publish_abort":
+        i = label[1]
+        # Interrupted delivery: the process died between the authorisation
+        # point and the artifact transfer. NOTHING left controlled storage;
+        # the interruption aborts the whole attempt to none (the persistent
+        # analogue of P7's abort-to-obligation); the attempt-outcome record
+        # is untouched (a crash neither allows nor denies).
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + ("none",) + published[i + 1 :],
+            attempts,
+        )
+    if kind == "confirm_delivery":
+        i = label[1]
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + ("delivered",) + published[i + 1 :],
+            attempts,
         )
     if kind == "deliver_begin":
         i = label[1]
@@ -609,32 +704,74 @@ def check_post(label, before, after):
             assert bs[i] == "committed", (
                 "unauthorised release of an unsettled workload"
             )
-    if kind == "publish":
+    if kind == "publish_authorise":
         i = label[1]
-        # Review 14 P0 - the PUBLICATION-SAFETY property: an artifact leaves
-        # controlled storage only at a moment when the workload is CURRENTLY
-        # release-eligible AND holds a prior authorised decision; a
-        # revocation blocks any not-yet-published artifact (and cannot undo
-        # a disclosure that already happened: publication is irreversible).
-        if apublished[i] and not bpublished[i]:
+        # The AUTHORISATION POINT: an allowed outcome requires a prior
+        # authorised decision AND current eligibility; the decision is
+        # upstream of the artifact (it does not itself move the artifact).
+        if aattempts[i] == "allowed":
+            # A repeated authorisation re-issues a permit (single-use only:
+            # the CONSUMED permit state is the delivery's), so the egress
+            # state must land on 'authorised' from none or authorised.
+            assert apublished[i] == "authorised" and bpublished[i] in ("none", "authorised"), (
+                "an allowed authorisation must issue the permit at the "
+                "authorisation point"
+            )
+        if aattempts[i] == "allowed":
             assert breleased[i], (
-                "publication without a prior authorised release decision"
+                "the authorisation point was allowed without a prior "
+                "authorised release decision"
+            )
+            assert eligible(before, i), (
+                "the authorisation point was allowed without current "
+                "eligibility"
+            )
+        elif aattempts[i] == "denied":
+            assert not breleased[i] or not eligible(before, i), (
+                "the authorisation point was denied although the workload "
+                "held a prior decision and remained eligible"
+            )
+        # The authorisation itself does NOT move the artifact: egress only
+        # happens through the gated delivery below.
+    if kind == "publish_egress":
+        i = label[1]
+        # Review 15 P1 - the PUBLICATION-SAFETY property, remapped onto the
+        # ACTUAL ARTIFACT: the bytes leave controlled storage only at a
+        # moment when the workload is CURRENTLY release-eligible (a
+        # revocation landing between authorisation and delivery blocks the
+        # egress), after a prior authorised decision. An interrupted delivery
+        # leaves nothing outside; egress is irreversible (a later revocation
+        # cannot pull the bytes back).
+        assert apublished[i] in ("egress", "none"), "egress must leave a well-formed state"
+        if apublished[i] == "egress":
+            assert bpublished[i] == "authorised", (
+                "the egress must follow the prior authorisation point"
             )
             assert eligible(before, i), (
                 "publication requires current eligibility at the "
                 "publication authorisation point: publication after "
                 "revocation"
             )
-        # outcome bookkeeping applies to publish attempts as well
-        if aattempts[i] == "allowed":
-            assert breleased[i] and eligible(before, i), (
-                "a publication attempt is recorded allowed without current eligibility"
-            )
-        elif aattempts[i] == "denied":
-            assert not breleased[i] or not eligible(before, i), (
-                "a publication attempt was recorded denied although the "
-                "workload held a prior decision and remained eligible"
-            )
+        else:
+            # the refused egress: back to none
+            assert bpublished[i] == "authorised"
+    if kind == "publish_abort":
+        i = label[1]
+        # Interrupted delivery: the artifact STAYED sealed (this is the
+        # interrupted-delivery analogue of P7) and the attempt outcome is
+        # untouched (a crash neither allows nor denies).
+        assert apublished[i] == "none" and bpublished[i] == "authorised", (
+            "an interrupted publication must abort to sealed: no egress "
+            "without the byte transfer"
+        )
+        assert aattempts == battempts, (
+            "an interrupted publication must not record an attempt outcome"
+        )
+    if kind == "confirm_delivery":
+        i = label[1]
+        assert apublished[i] == "delivered" and bpublished[i] == "egress", (
+            "confirmed delivery records only after the actual egress"
+        )
     if kind == "timeout":
         i = label[1]
         assert astates[i] == "uncertain" and bs[i] == "running", (
@@ -685,13 +822,23 @@ def invariants(state, indep):
     # publishable - revocation blocks it (review 14 P0, enforced at the
     # publish gate and postcondition).
     for j, pub in enumerate(published):
-        assert pub in (False, True), "publication flag must be boolean"
-        if pub:
+        assert pub in EGRESS, f"unknown egress state {pub!r}"
+        # Only egress and delivered mean the artifact is OUTSIDE controlled
+        # storage; both must be downstream of a prior authorised DECISION
+        # (the release flag is terminal) and of a settled workload. An
+        # 'authorised' permit alone does NOT move the artifact.
+        if pub in ("egress", "delivered"):
             assert released[j], (
-                "a published artifact must have a prior authorised release decision"
+                "an artifact outside controlled storage must have a prior "
+                "authorised release decision"
             )
             assert states[j] == "committed", (
-                "a published artifact must belong to a committed workload"
+                "an artifact outside controlled storage must belong to a "
+                "committed workload"
+            )
+        if pub == "authorised":
+            assert states[j] == "committed", (
+                "an issued permit must belong to a settled workload"
             )
     # Attempt outcomes are exactly none/allowed/denied, and 'allowed' outcomes
     # coincide with a decision record (an allowed attempt authorises).
@@ -712,7 +859,7 @@ def invariants(state, indep):
 
 
 def explore():
-    init = (("new",) * JOBS, False, (), (False,) * JOBS, (False,) * JOBS, ("none",) * JOBS)
+    init = (("new",) * JOBS, False, (), (False,) * JOBS, ("none",) * JOBS, ("none",) * JOBS)
     visited: set = {init}
     todo: deque = deque([init])
     edges = 0
