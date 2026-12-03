@@ -235,6 +235,18 @@ const MIGRATIONS: &[(i64, &str)] = &[
         20,
         include_str!("../../../storage/migrations/020_ledger_authoritative_appends.sql"),
     ),
+    (
+        21,
+        include_str!("../../../storage/migrations/021_checkpoint_canonical_persistence.sql"),
+    ),
+    (
+        22,
+        include_str!("../../../storage/migrations/022_receipt_ledger_outbox.sql"),
+    ),
+    (
+        23,
+        include_str!("../../../storage/migrations/023_authoritative_ledger_append.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {

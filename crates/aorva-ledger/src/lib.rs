@@ -16,6 +16,7 @@ pub mod tree;
 pub use event::{LedgerEvent, LedgerEventError, LEDGER_EVENT_DOMAIN};
 pub use persistence::{Ledger, LedgerError, LedgerIdentity};
 pub use proofs::{
-    verify_consistency, verify_inclusion, CheckpointError, LedgerCheckpoint, CHECKPOINT_DOMAIN,
+    checkpoint_bytes, verify_consistency, verify_inclusion, CheckpointError, LedgerCheckpoint,
+    CHECKPOINT_DOMAIN,
 };
 pub use tree::{leaf_node, MerkleTree};

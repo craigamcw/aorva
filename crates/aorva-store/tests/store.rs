@@ -1033,7 +1033,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1043,7 +1043,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 20,
+        versions_after, 23,
         "re-running install_schema must be a no-op"
     );
 
@@ -1665,7 +1665,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 20, "each migration must be recorded exactly once");
+    assert_eq!(rows, 23, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2574,7 +2574,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 20,
+            n, 23,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2583,7 +2583,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 20,
+            checksums, 23,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2677,6 +2677,11 @@ async fn privileged_functions_keep_catalog_security_invariants() {
             "store_authenticated_receipt",
             "job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric, p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint, p_token_digest text, p_verifier_vk text, p_receipt_sig text, p_receipt_hash text, p_receipt_canonical text, p_protocol_version bigint",
             &["aorva_verify"],
+        ),
+        (
+            "append_receipt_ledger_event",
+            "p_ledger text, p_receipt_hash text, p_leaf_payload text, p_event_canonical text",
+            &["aorva_verify", "aorva_app"],
         ),
     ];
     for (name, args, executors) in expectations {
@@ -2836,5 +2841,67 @@ async fn unsupported_receipt_protocol_versions_refused() {
     assert!(
         !elig,
         "release must fail closed on an unsupported receipt protocol version"
+    );
+}
+
+/// Ledger mutation privileges stay at the database boundary (review 9
+/// items 6-7): runtime roles read the ledger tables but cannot mutate them;
+/// every append flows through the definer append_receipt_ledger_event.
+/// RED when written against migration 019's state, which granted INSERT on
+/// ledger_events and ledger_checkpoints to aorva_verify directly.
+#[tokio::test]
+async fn ledger_mutation_privileges_are_definer_only() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    let (v_li, v_lc): (bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('aorva_verify', 'ledger_events', 'INSERT'), \
+         has_table_privilege('aorva_verify', 'ledger_checkpoints', 'INSERT')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(
+        !v_li,
+        "runtime roles must not hold direct INSERT on ledger_events: receipt-derived appends are definer-only"
+    );
+    // v_lc is asserted below in the checkpoint paragraph; bind it here to
+    // keep the destructuring explicit.
+    let _checkpoint_insert_observed = v_lc;
+    let (a_li,): (bool,) =
+        sqlx::query_as("SELECT has_table_privilege('aorva_app', 'ledger_events', 'INSERT')")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert!(
+        !a_li,
+        "the application role must not mutate the ledger events either"
+    );
+    // Observability stays: SELECT remains granted to runtime roles.
+    let (e_sel, c_sel, o_sel): (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('aorva_verify', 'ledger_events', 'SELECT'), \
+         has_table_privilege('aorva_verify', 'ledger_checkpoints', 'SELECT'), \
+         has_table_privilege('aorva_verify', 'ledger_outbox', 'SELECT')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(
+        e_sel && c_sel && o_sel,
+        "auditor-side SELECT must remain available"
+    );
+    // Checkpoint rows are the operator's own signed runtime writes (trusted
+    // configuration, not receipt-derived): the verification identity keeps
+    // INSERT there, as migration 019 granted.
+    let (cp_ins,): (bool,) = sqlx::query_as(
+        "SELECT has_table_privilege('aorva_verify', 'ledger_checkpoints', 'INSERT')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(
+        cp_ins,
+        "the operator-signed checkpoint write remains available"
     );
 }

@@ -16,6 +16,10 @@ use crate::event::LedgerEvent;
 use crate::proofs::LedgerCheckpoint;
 use crate::tree::{leaf_node, MerkleTree};
 
+/// A row of ledger_checkpoints as retrieved by checkpoint():
+/// (root, signature, signed_at_epoch, canonical_payload, protocol_version).
+type CheckpointRow = (String, String, Option<i64>, Option<String>, i64);
+
 #[derive(Debug)]
 pub enum LedgerError {
     Sql(String),
@@ -65,18 +69,29 @@ impl Ledger {
     /// (same database); the event fields are read from that row, never
     /// accepted from the caller. The whole operation is one transaction:
     ///
-    /// 1. a transaction-scoped advisory lock keyed on the ledger id
-    ///    serialises concurrent appends (the leaf index is allocatable only
-    ///    under it, mirroring the receipt ingestion pattern of migration
-    ///    014);
-    /// 2. the receipt row is re-read inside the transaction, so the event
-    ///    provably derives from a committed receipt (receipt persistence
-    ///    and ledger commitment are therefore atomic: no outbox needed
-    ///    while both live in one database);
-    /// 3. the leaf index is allocated under the lock;
-    /// 4. the event is inserted with a UNIQUE (ledger_id, receipt_hash)
-    ///    binding, so one receipt commits at most once per ledger and a
-    ///    repeat call returns the existing leaf.
+    /// 1. the receipt row is re-read inside the transaction, so the event
+    ///    provably derives from a committed receipt;
+    /// 2. the canonical event bytes are built by Rust (byte-exact
+    ///    canonicalisation stays in one language) and the append flows
+    ///    through the definer function `append_receipt_ledger_event`
+    ///    (migration 023): direct INSERT on the ledger tables is revoked
+    ///    from runtime roles, and the definer re-verifies every SQL-checkable
+    ///    binding - the leaf hash is the SHA-256 of the submitted canonical
+    ///    bytes, the bytes carry the version-1 domain prefix and embed the
+    ///    referenced receipt hash, and the referenced receipt exists with
+    ///    protocol version 1;
+    /// 3. inside the definer a transaction-scoped advisory lock keyed on the
+    ///    ledger id serialises concurrent appends before the leaf index is
+    ///    allocated, and the UNIQUE (ledger_id, receipt_hash) index makes a
+    ///    repeat call return the existing leaf;
+    /// 4. the durable outbox obligation written transactionally alongside
+    ///    the receipt (migration 022) is consumed in the same transaction as
+    ///    the event insert.
+    ///
+    /// Receipt-to-ledger completeness (property B): every accepted receipt
+    /// durably has either exactly one event in the designated ledger or one
+    /// pending outbox obligation; `deliver_pending` closes the gap
+    /// recoverably after a crash.
     ///
     /// Unsupported receipt protocol versions fail closed at this boundary
     /// (version 1 only, matching receipt ingestion and release).
@@ -86,14 +101,6 @@ impl Ledger {
             .begin()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        // Deterministic 64-bit lock key from the ledger id text.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(('x' || substr(md5($1), 1, 16))::bit(64)::bigint)",
-        )
-        .bind(&self.identity.ledger_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
         // Idempotency: an already-committed receipt keeps its leaf.
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT leaf_index FROM ledger_events \
@@ -119,7 +126,7 @@ impl Ledger {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        let Some((job_id, evidence_digest, receipt_hash, seq, verified_at)) = row else {
+        let Some((job_id, evidence_digest, receipt_hash_row, seq, verified_at)) = row else {
             // Distinguishing an unknown receipt from an unsupported version
             // keeps the audit trail legible; both fail closed.
             let known: Option<i64> = sqlx::query_scalar(
@@ -140,29 +147,55 @@ impl Ledger {
         let event = LedgerEvent::new(
             &job_id,
             &evidence_digest,
-            &receipt_hash,
+            &receipt_hash_row,
             seq,
             verified_at as u64,
             "receipt-recorded",
         )
         .map_err(|e| LedgerError::NotAppended(format!("event validation failed: {e:?}")))?;
         let payload = hex(&event.leaf_payload());
-        let (leaf_index,): (i64,) = sqlx::query_as(
-            "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash) \
-             SELECT $1, COALESCE(MAX(leaf_index) + 1, 0), $3, $2 \
-             FROM ledger_events WHERE ledger_id = $1 \
-             RETURNING leaf_index",
-        )
-        .bind(&self.identity.ledger_id)
-        .bind(receipt_hash)
-        .bind(&payload)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        let canonical = hex(&event.canonical_bytes());
+        let (leaf_index,): (i64,) =
+            sqlx::query_as("SELECT append_receipt_ledger_event($1, $2, $3, $4)")
+                .bind(&self.identity.ledger_id)
+                .bind(receipt_hash)
+                .bind(&payload)
+                .bind(&canonical)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| LedgerError::Sql(e.to_string()))?;
         tx.commit()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
         Ok(leaf_index as u64)
+    }
+
+    /// Recoverably deliver every outstanding receipt-to-ledger obligation.
+    /// Pending rows are receipts accepted by the store whose ledger event
+    /// does not yet exist (the crash window between receipt acceptance and
+    /// ledger commitment); delivery is the same idempotent authoritative
+    /// append as a fresh commit, so a crash during delivery leaves the
+    /// obligation and a retry completes it.
+    pub async fn deliver_pending(&self, limit: usize) -> Result<Vec<(String, u64)>, LedgerError> {
+        let pending: Vec<(String,)> = sqlx::query_as(
+            "SELECT o.receipt_hash FROM ledger_outbox o \
+             WHERE NOT EXISTS ( \
+               SELECT 1 FROM ledger_events e \
+                WHERE e.ledger_id = $1 AND e.receipt_hash = o.receipt_hash) \
+             ORDER BY o.created_at \
+             LIMIT $2",
+        )
+        .bind(&self.identity.ledger_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        let mut out = Vec::new();
+        for (hash,) in pending {
+            let leaf = self.commit_receipt(&hash).await?;
+            out.push((hash, leaf));
+        }
+        Ok(out)
     }
 
     /// The committed events of this ledger, in leaf order (auditor view).
@@ -178,14 +211,18 @@ impl Ledger {
         Ok(rows.into_iter().map(|(i, p)| (i as u64, p)).collect())
     }
 
-    /// Rebuild the tree from committed events, sign a checkpoint at the
-    /// tree's current size, PERSIST it, and return the persisted checkpoint.
+    /// Rebuild the tree from committed events and return the canonical
+    /// signed checkpoint for the tree's current size.
     ///
-    /// Checkpoint identity is enforced on write: the (ledger_id, tree_size)
-    /// primary key pins one checkpoint per size, an idempotent re-checkpoint
-    /// of the same history returns the canonical persisted row, and a
-    /// different root already persisted at the same size is a hard integrity
-    /// error (it would mean the append-only property was violated).
+    /// Checkpoint identity is enforced on both write and retrieval
+    /// (migration 021): the exact signed-at epoch, the canonical signed
+    /// payload bytes and the protocol version are persisted alongside the
+    /// root and signature, so requesting a checkpoint at a LATER time
+    /// returns the ORIGINAL authenticated checkpoint unchanged (review 9
+    /// item 3); a different root already persisted at the same size is a
+    /// hard integrity error, and the stored canonical payload must equal
+    /// the one recomputed from the stored fields before the stored
+    /// signature is accepted.
     pub async fn checkpoint(&self, signed_at: u64) -> Result<LedgerCheckpoint, LedgerError> {
         let events = self
             .events()
@@ -207,76 +244,99 @@ impl Ledger {
         let root = tree
             .root(size)
             .ok_or_else(|| LedgerError::NotAppended("empty ledger root".to_string()))?;
-        let checkpoint = LedgerCheckpoint::sign(
-            &self.identity.ledger_id,
-            root,
-            size,
-            signed_at,
-            &self.identity.operator,
-        );
-        let root_hex = hex(&checkpoint.root);
-        let sig_hex = hex(&checkpoint.signature);
-        // Persist idempotently; the PK (ledger_id, tree_size) pins identity.
-        sqlx::query(
-            "INSERT INTO ledger_checkpoints(ledger_id, tree_size, root, signature) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (ledger_id, tree_size) DO NOTHING",
+        let stored: Option<CheckpointRow> = sqlx::query_as(
+            "SELECT root, signature, signed_at_epoch, canonical_payload, protocol_version \
+             FROM ledger_checkpoints WHERE ledger_id = $1 AND tree_size = $2",
         )
         .bind(&self.identity.ledger_id)
         .bind(size as i64)
-        .bind(&root_hex)
-        .bind(&sig_hex)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        // The persisted row is canonical: compare it against what we just
-        // computed and refuse divergence.
-        let (stored_root, stored_sig): (String, String) = sqlx::query_as(
-            "SELECT root, signature FROM ledger_checkpoints \
-             WHERE ledger_id = $1 AND tree_size = $2",
-        )
-        .bind(&self.identity.ledger_id)
-        .bind(size as i64)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        if stored_root != root_hex {
+        let Some((root_hex, sig_hex, stored_epoch, stored_canonical, stored_version)) = stored
+        else {
+            // First checkpoint at this size: sign, persist the exact signed
+            // values, and return the freshly signed checkpoint.
+            let checkpoint = LedgerCheckpoint::sign(
+                &self.identity.ledger_id,
+                root,
+                size,
+                signed_at,
+                &self.identity.operator,
+            );
+            sqlx::query(
+                "INSERT INTO ledger_checkpoints(ledger_id, tree_size, root, signature, \
+                 signed_at, signed_at_epoch, canonical_payload, protocol_version) \
+                 VALUES ($1, $2, $3, $4, to_timestamp($5::bigint), $5, $6, 1)",
+            )
+            .bind(&self.identity.ledger_id)
+            .bind(size as i64)
+            .bind(hex(&checkpoint.root))
+            .bind(hex(&checkpoint.signature))
+            .bind(signed_at as i64)
+            .bind(hex(&crate::proofs::checkpoint_bytes(
+                &self.identity.ledger_id,
+                &root,
+                size,
+                signed_at,
+            )))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+            return Ok(checkpoint);
+        };
+        // A checkpoint already exists at this size: the ORIGINAL one is
+        // canonical regardless of the requested timestamp.
+        if root_hex != hex(&root) {
             return Err(LedgerError::NotAppended(format!(
                 "checkpoint identity violation: root for size {size} differs from computed root"
             )));
         }
-        if stored_sig != sig_hex {
-            // A different signature over the same root binds the same tree;
-            // the canonical witnessed one is the persisted row.
-            let mut sig_bytes = [0u8; 64];
-            for (j, chunk) in stored_sig.as_bytes().chunks(2).enumerate() {
-                sig_bytes[j] = u8::from_str_radix(
-                    std::str::from_utf8(chunk).map_err(|_| {
-                        LedgerError::NotAppended("malformed stored signature".to_string())
-                    })?,
-                    16,
-                )
-                .map_err(|_| LedgerError::NotAppended("malformed stored signature".to_string()))?;
-            }
-            let stored = LedgerCheckpoint {
-                ledger_id: self.identity.ledger_id.clone(),
-                root,
-                tree_size: size,
-                signed_at: checkpoint.signed_at,
-                version: 1,
-                signature: sig_bytes.to_vec(),
-            };
-            // The persisted signature must verify against the operator key.
-            stored
-                .verify(&self.identity.operator.verifying_key())
-                .map_err(|e| {
-                    LedgerError::NotAppended(format!(
-                        "persisted checkpoint signature invalid: {e:?}"
-                    ))
-                })?;
-            return Ok(stored);
+        if stored_version != 1 {
+            return Err(LedgerError::NotAppended(format!(
+                "checkpoint protocol version {stored_version} is unsupported"
+            )));
         }
-        Ok(checkpoint)
+        let epoch = stored_epoch.ok_or_else(|| {
+            LedgerError::NotAppended("stored checkpoint lacks its signed timestamp".to_string())
+        })?;
+        let canonical_hex = stored_canonical.ok_or_else(|| {
+            LedgerError::NotAppended("stored checkpoint lacks canonical payload".to_string())
+        })?;
+        // Identity: the stored canonical payload must be exactly the
+        // canonical bytes of the stored fields, and the stored signature
+        // must verify against the trusted operator key over those bytes.
+        let recomputed =
+            crate::proofs::checkpoint_bytes(&self.identity.ledger_id, &root, size, epoch as u64);
+        if hex(&recomputed) != canonical_hex {
+            return Err(LedgerError::NotAppended(
+                "stored checkpoint canonical payload does not match its fields".to_string(),
+            ));
+        }
+        let mut sig_bytes = [0u8; 64];
+        for (j, chunk) in sig_hex.as_bytes().chunks(2).enumerate() {
+            sig_bytes[j] = u8::from_str_radix(
+                std::str::from_utf8(chunk).map_err(|_| {
+                    LedgerError::NotAppended("malformed stored signature".to_string())
+                })?,
+                16,
+            )
+            .map_err(|_| LedgerError::NotAppended("malformed stored signature".to_string()))?;
+        }
+        let stored_checkpoint = LedgerCheckpoint {
+            ledger_id: self.identity.ledger_id.clone(),
+            root,
+            tree_size: size,
+            signed_at: epoch as u64,
+            version: 1,
+            signature: sig_bytes.to_vec(),
+        };
+        stored_checkpoint
+            .verify(&self.identity.operator.verifying_key())
+            .map_err(|e| {
+                LedgerError::NotAppended(format!("persisted checkpoint signature invalid: {e:?}"))
+            })?;
+        Ok(stored_checkpoint)
     }
 }
 
