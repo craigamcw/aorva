@@ -28,3 +28,14 @@ probe is therefore a known race, never acceptable. Every CREATE ROLE in a
 migration uses the established pattern: BEGIN ... CREATE ROLE ... EXCEPTION
 WHEN duplicate_object THEN NULL ... END, followed by an explicit attribute
 verification (e.g. NOLOGIN) that fails closed.
+
+## Negative-control evidence rule
+
+A negative-control test or benchmark control is EVIDENCE only when it has
+reached the intended enforcement boundary and observed the SPECIFIC expected
+security rejection. A missing configuration key, connection failure,
+timeout, migration error or any unrelated failure must fail the experiment;
+it must never be counted as a successful adversarial refusal. Controls
+assert the refusal reason and the post-state (for a refused disclosure: no
+bytes released, no disclosure record, the permit not consumed by the
+refused attempt).

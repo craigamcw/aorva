@@ -153,8 +153,16 @@ fn hex_view(bytes: &[u8]) -> String {
 /// serialised transaction, the written acceptance record, and the expiring
 /// single-use permit bound to the receipt hash, accepted checkpoint identity
 /// and artifact digest.
+/// A store connection with NO key material at all: the publication
+/// operations never sign. The checkpoint signer's private key must not be
+/// required by - or reach through the environment of - the authenticator,
+/// egress or reconciliation operations (review 19 P0).
+async fn store_session(url: &str) -> Result<Store, String> {
+    store_config(url).await
+}
+
 async fn run_model_authorise(url: &str, job: &str, artifact: &str) -> Result<(), String> {
-    let (store, _) = ledger_for(url).await?;
+    let store = store_session(url).await?;
     let authority = aorva_ledger::PublicationAuthority::connect(&store);
     // Review 17: the authenticator holds only the operator's PUBLIC
     // verification key from trusted configuration; the private signing key
@@ -179,7 +187,7 @@ async fn run_model_authorise(url: &str, job: &str, artifact: &str) -> Result<(),
 /// in its own autocommit statement BEFORE the bytes cross the boundary; the
 /// result line carries the artifact bytes to the consumer.
 async fn run_model_egress(url: &str, job: &str, permit: &str) -> Result<(), String> {
-    let (store, _) = ledger_for(url).await?;
+    let store = store_session(url).await?;
     let authority = aorva_ledger::PublicationAuthority::connect(&store);
     let bytes = authority
         .record_model_disclosure(job, permit, "aorva_egress_service")
@@ -191,7 +199,7 @@ async fn run_model_egress(url: &str, job: &str, permit: &str) -> Result<(), Stri
 
 /// The externally acknowledged outcome (a separate audited record).
 async fn run_model_confirm(url: &str, job: &str, permit: &str) -> Result<(), String> {
-    let (store, _) = ledger_for(url).await?;
+    let store = store_session(url).await?;
     let authority = aorva_ledger::PublicationAuthority::connect(&store);
     authority
         .confirm_egress(job, permit)
@@ -203,7 +211,7 @@ async fn run_model_confirm(url: &str, job: &str, permit: &str) -> Result<(), Str
 
 /// Conservative reconciliation of unresolved transfers.
 async fn run_model_reconcile_egress(url: &str) -> Result<(), String> {
-    let (store, _) = ledger_for(url).await?;
+    let store = store_session(url).await?;
     let authority = aorva_ledger::PublicationAuthority::connect(&store);
     let moved = authority
         .reconcile_egress()

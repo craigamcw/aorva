@@ -94,7 +94,15 @@ def run_cli(*args: str) -> str:
 
 def run_ledger_cli(*args: str) -> str:
     cmd = [cargo_path(), "run", "-q", "-p", "aorva-ledger", "--bin", "aorva_ledger_cli", *args]
-    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    # Review 19: the authenticator (model-authorise) and egress (
+    # model-egress / model-confirm) operations never sign: their subprocess
+    # environments carry NO checkpoint-signer private key material.
+    env = os.environ
+    if args and args[0] in ("model-authorise", "model-egress", "model-confirm",
+                            "model-reconcile-egress"):
+        env = {k: v for k, v in os.environ.items()
+               if k != "AORVA_LEDGER_OPERATOR_SK_HEX"}
+    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"aorva_cli {args[0]} failed: {r.stderr.strip()}")
     return r.stdout.strip()
