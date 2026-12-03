@@ -13,8 +13,18 @@ use aorva_store::Store;
 use sqlx::PgPool;
 
 use crate::event::LedgerEvent;
-use crate::proofs::LedgerCheckpoint;
+use crate::proofs::{checkpoint_bytes, LedgerCheckpoint};
 use crate::tree::{leaf_node, MerkleTree};
+
+/// Rows for the populated-v20 upgrade procedure.
+mod hist {
+    /// (receipt_hash, job_id, evidence_digest, seq, leaf_payload, leaf_index,
+    /// epoch, ledger_id) - a historical event joined with its receipt.
+    pub type SourceRow = (String, String, String, i64, String, i64, i64, String);
+    /// (receipt_hash, leaf_index, canonical_hex, leaf_payload, job_id, seq,
+    /// epoch, ledger_id) - the validated reconstruction, ready to stash.
+    pub type StashedRow = (String, i64, String, String, String, i64, i64, String);
+}
 
 /// A row of ledger_checkpoints as retrieved by checkpoint():
 /// (root, signature, signed_at_epoch, canonical_payload, protocol_version).
@@ -217,12 +227,17 @@ impl Ledger {
     /// Checkpoint identity is enforced on both write and retrieval
     /// (migration 021): the exact signed-at epoch, the canonical signed
     /// payload bytes and the protocol version are persisted alongside the
-    /// root and signature, so requesting a checkpoint at a LATER time
-    /// returns the ORIGINAL authenticated checkpoint unchanged (review 9
-    /// item 3); a different root already persisted at the same size is a
-    /// hard integrity error, and the stored canonical payload must equal
-    /// the one recomputed from the stored fields before the stored
-    /// signature is accepted.
+    /// root and signature. Creation is idempotent UNDER CONCURRENCY
+    /// (review 10, P1): the freshly signed row is inserted with ON CONFLICT
+    /// DO NOTHING first, then the STORED row is authoritatively retrieved
+    /// and verified, so two racing requests at different timestamps both
+    /// succeed and both return the SAME original checkpoint.
+    ///
+    /// A different root already persisted at the same size is a hard
+    /// integrity error. Checkpoints written before migration 021 lack the
+    /// signed metadata and are refused by the documented historical
+    /// policy: they are never rewritten or re-signed, and the NULL columns
+    /// keep them distinguishable (review 10, P0).
     pub async fn checkpoint(&self, signed_at: u64) -> Result<LedgerCheckpoint, LedgerError> {
         let events = self
             .events()
@@ -244,6 +259,38 @@ impl Ledger {
         let root = tree
             .root(size)
             .ok_or_else(|| LedgerError::NotAppended("empty ledger root".to_string()))?;
+        // Race-safe first write: the freshly signed checkpoint claims the
+        // (ledger, size) slot if it is free; a racing request loses quietly
+        // and falls through to authoritative retrieval.
+        let fresh = LedgerCheckpoint::sign(
+            &self.identity.ledger_id,
+            root,
+            size,
+            signed_at,
+            &self.identity.operator,
+        );
+        sqlx::query(
+            "INSERT INTO ledger_checkpoints(ledger_id, tree_size, root, signature, \
+             signed_at, signed_at_epoch, canonical_payload, protocol_version) \
+             VALUES ($1, $2, $3, $4, to_timestamp($5::bigint), $5, $6, 1) \
+             ON CONFLICT (ledger_id, tree_size) DO NOTHING",
+        )
+        .bind(&self.identity.ledger_id)
+        .bind(size as i64)
+        .bind(hex(&fresh.root))
+        .bind(hex(&fresh.signature))
+        .bind(signed_at as i64)
+        .bind(hex(&checkpoint_bytes(
+            &self.identity.ledger_id,
+            &root,
+            size,
+            signed_at,
+        )))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // Authoritative retrieval: the STORED row wins over the freshly
+        // signed one in every race.
         let stored: Option<CheckpointRow> = sqlx::query_as(
             "SELECT root, signature, signed_at_epoch, canonical_payload, protocol_version \
              FROM ledger_checkpoints WHERE ledger_id = $1 AND tree_size = $2",
@@ -255,38 +302,10 @@ impl Ledger {
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
         let Some((root_hex, sig_hex, stored_epoch, stored_canonical, stored_version)) = stored
         else {
-            // First checkpoint at this size: sign, persist the exact signed
-            // values, and return the freshly signed checkpoint.
-            let checkpoint = LedgerCheckpoint::sign(
-                &self.identity.ledger_id,
-                root,
-                size,
-                signed_at,
-                &self.identity.operator,
-            );
-            sqlx::query(
-                "INSERT INTO ledger_checkpoints(ledger_id, tree_size, root, signature, \
-                 signed_at, signed_at_epoch, canonical_payload, protocol_version) \
-                 VALUES ($1, $2, $3, $4, to_timestamp($5::bigint), $5, $6, 1)",
-            )
-            .bind(&self.identity.ledger_id)
-            .bind(size as i64)
-            .bind(hex(&checkpoint.root))
-            .bind(hex(&checkpoint.signature))
-            .bind(signed_at as i64)
-            .bind(hex(&crate::proofs::checkpoint_bytes(
-                &self.identity.ledger_id,
-                &root,
-                size,
-                signed_at,
-            )))
-            .execute(&self.pool)
-            .await
-            .map_err(|e| LedgerError::Sql(e.to_string()))?;
-            return Ok(checkpoint);
+            return Err(LedgerError::NotAppended(
+                "checkpoint vanished after insert: database integrity failure".to_string(),
+            ));
         };
-        // A checkpoint already exists at this size: the ORIGINAL one is
-        // canonical regardless of the requested timestamp.
         if root_hex != hex(&root) {
             return Err(LedgerError::NotAppended(format!(
                 "checkpoint identity violation: root for size {size} differs from computed root"
@@ -298,16 +317,25 @@ impl Ledger {
             )));
         }
         let epoch = stored_epoch.ok_or_else(|| {
-            LedgerError::NotAppended("stored checkpoint lacks its signed timestamp".to_string())
+            LedgerError::NotAppended(
+                "historical checkpoint lacks signed metadata: recovery policy refuses retrieval \
+                 and never re-signs a previously witnessed commitment; see \
+                 docs/TRANSPARENCY_LEDGER.md (historical checkpoint recovery)"
+                    .to_string(),
+            )
         })?;
         let canonical_hex = stored_canonical.ok_or_else(|| {
-            LedgerError::NotAppended("stored checkpoint lacks canonical payload".to_string())
+            LedgerError::NotAppended(
+                "historical checkpoint lacks canonical payload: recovery policy refuses retrieval \
+                 and never re-signs a previously witnessed commitment; see \
+                 docs/TRANSPARENCY_LEDGER.md (historical checkpoint recovery)"
+                    .to_string(),
+            )
         })?;
         // Identity: the stored canonical payload must be exactly the
         // canonical bytes of the stored fields, and the stored signature
         // must verify against the trusted operator key over those bytes.
-        let recomputed =
-            crate::proofs::checkpoint_bytes(&self.identity.ledger_id, &root, size, epoch as u64);
+        let recomputed = checkpoint_bytes(&self.identity.ledger_id, &root, size, epoch as u64);
         if hex(&recomputed) != canonical_hex {
             return Err(LedgerError::NotAppended(
                 "stored checkpoint canonical payload does not match its fields".to_string(),
@@ -362,4 +390,211 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 /// rather than trusting stored hashes).
 pub fn leaf_nodes_from_payloads(payloads: &[[u8; 32]]) -> Vec<[u8; 32]> {
     payloads.iter().map(leaf_node).collect()
+}
+
+/// Populated-database upgrade procedure for version-20 databases (review
+/// 10, P0). Migration 023's literal `ADD COLUMN event_canonical text NOT
+/// NULL` cannot apply to a populated table (no default, no backfill in the
+/// published migration) and published migrations are never rewritten, so
+/// the documented compatibility procedure works around it WITHOUT weakening
+/// or regenerating anything:
+///
+/// 1. [`prepare_populated_v20_upgrade`]: reconstruct every historical
+///    event's canonical bytes from its AUTHORITATIVE receipt and validate
+///    the reconstruction against the stored leaf payload. ANY divergence
+///    fails explicitly with the offending receipt hash and NO change is
+///    made. On success the validated rows are moved to a scratch table so
+///    migration 023 applies to an empty ledger_events (its own NOT NULL/CHECK
+///    then guarantees the shape for all future rows).
+/// 2. Complete the upgrade with `Store::install_schema` (migrations 21-24
+///    apply; migration 024's backfill temporarily records obligations for
+///    the vacated receipts - the invariant is restored by step 3).
+/// 3. [`complete_populated_v20_upgrade`]: re-insert the validated rows with
+///    their reconstructed canonical bytes and ORIGINAL leaf indices, and
+///    consume the temporarily-recorded obligations in the same transaction,
+///    restoring E_L(r) + O_L(r) = 1 atomically. Idempotent: an empty
+///    scratch table is a no-op.
+pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize, LedgerError> {
+    // Empty non-populated databases upgrade directly; nothing to prepare.
+    let (populated,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_events")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    if populated == 0 {
+        return Ok(0);
+    }
+    let rows: Vec<hist::SourceRow> = sqlx::query_as(
+        "SELECT e.receipt_hash, r.job_id, r.evidence_digest, r.seq, e.leaf_payload, \
+                e.leaf_index, EXTRACT(EPOCH FROM r.verified_at)::bigint AS epoch, e.ledger_id \
+         FROM ledger_events e JOIN verification_receipt r ON r.receipt_hash = e.receipt_hash \
+         WHERE EXTRACT(EPOCH FROM r.verified_at)::bigint IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    let (orphans,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM ledger_events e WHERE NOT EXISTS ( \
+           SELECT 1 FROM verification_receipt r WHERE r.receipt_hash = e.receipt_hash)",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    if orphans > 0 {
+        return Err(LedgerError::NotAppended(format!(
+            "{orphans} historical event(s) reference receipts that no longer exist; \
+             reconstruction is impossible and the upgrade would fail explicitly - \
+             resolve the orphaned events with an operator procedure before repairing"
+        )));
+    }
+    // Phase 1 validation BEFORE any change: reconstruct, compare with the
+    // stored leaf payload.
+    let mut validated: Vec<hist::StashedRow> = Vec::new();
+    for (receipt_hash, job_id, evidence_digest, seq, stored_leaf, leaf_index, epoch, ledger_id) in
+        rows
+    {
+        let event = LedgerEvent::new(
+            &job_id,
+            &evidence_digest,
+            &receipt_hash,
+            seq,
+            epoch as u64,
+            "receipt-recorded",
+        )
+        .map_err(|e| {
+            LedgerError::NotAppended(format!(
+                "historical event for receipt {receipt_hash} cannot be reconstructed: {e:?}"
+            ))
+        })?;
+        let payload = hex(&event.leaf_payload());
+        if payload != stored_leaf {
+            return Err(LedgerError::NotAppended(format!(
+                "historical event for receipt {receipt_hash} does not match its receipt: \
+                 reconstruction hash diverges from the stored leaf commitment; refusing to repair"
+            )));
+        }
+        validated.push((
+            receipt_hash,
+            leaf_index,
+            hex(&event.canonical_bytes()),
+            stored_leaf,
+            job_id,
+            seq,
+            epoch,
+            ledger_id,
+        ));
+    }
+    // Phase 2: vacate into a scratch table (one transaction), preserving
+    // leaf indices and payload bytes byte-for-byte.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ledger_events_upgrade20_scratch ( \
+             ledger_id text NOT NULL, leaf_index bigint NOT NULL, \
+             leaf_payload text NOT NULL CHECK (leaf_payload ~ '^[0-9a-f]{64}$'), \
+             receipt_hash text NOT NULL, event_payload_hex text NOT NULL, \
+             job_id text NOT NULL, seq bigint NOT NULL, epoch bigint NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    // Idempotent prepare: a second call with the scratch table already
+    // carrying a receipt is refused rather than double-stashed.
+    let already: Vec<(String,)> =
+        sqlx::query_as("SELECT receipt_hash FROM ledger_events_upgrade20_scratch LIMIT 1")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    if !already.is_empty() {
+        return Err(LedgerError::NotAppended(
+            "a previous prepare already stashed upgrade rows; complete the upgrade with \
+             complete_populated_v20_upgrade instead of preparing twice"
+                .to_string(),
+        ));
+    }
+    for (receipt_hash, leaf_index, canonical_hex, leaf_payload, job_id, seq, epoch, ledger_id) in
+        &validated
+    {
+        sqlx::query(
+            "INSERT INTO ledger_events_upgrade20_scratch(ledger_id, leaf_index, leaf_payload, \
+                receipt_hash, event_payload_hex, job_id, seq, epoch) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(ledger_id)
+        .bind(leaf_index)
+        .bind(leaf_payload)
+        .bind(receipt_hash)
+        .bind(canonical_hex)
+        .bind(job_id)
+        .bind(seq)
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    }
+    sqlx::query("DELETE FROM ledger_events")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    Ok(validated.len())
+}
+
+/// Phase 3 of the populated-database upgrade: restore the validated
+/// historical events with their reconstructed canonical bytes and ORIGINAL
+/// leaf indices, consuming the temporarily-backfilled obligations in the
+/// same transaction. Idempotent; the scratch table is dropped on success.
+pub async fn complete_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize, LedgerError> {
+    let (has_scratch,): (bool,) =
+        sqlx::query_as("SELECT to_regclass('ledger_events_upgrade20_scratch') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    if !has_scratch {
+        return Ok(0);
+    }
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    let rows: Vec<(String, i64, String, String, String)> = sqlx::query_as(
+        "SELECT ledger_id, leaf_index, leaf_payload, receipt_hash, event_payload_hex \
+         FROM ledger_events_upgrade20_scratch ORDER BY ledger_id, leaf_index",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    let count = rows.len();
+    for (ledger_id, leaf_index, leaf_payload, receipt_hash, canonical_hex) in rows {
+        sqlx::query(
+            "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash, \
+                event_canonical) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&ledger_id)
+        .bind(leaf_index)
+        .bind(&leaf_payload)
+        .bind(&receipt_hash)
+        .bind(&canonical_hex)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // The obligation 024 recorded while the row was vacated is consumed
+        // exactly as a fresh definer append would consume it.
+        sqlx::query("DELETE FROM ledger_outbox WHERE receipt_hash = $1")
+            .bind(&receipt_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    }
+    sqlx::query("DROP TABLE ledger_events_upgrade20_scratch")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    Ok(count)
 }

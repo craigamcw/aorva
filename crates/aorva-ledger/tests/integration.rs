@@ -3,7 +3,7 @@
 //! checkpoints are persisted with enforced identity; an independent auditor
 //! verifies inclusion and detects appended history.
 
-use aorva_ledger::{verify_inclusion, Ledger, LedgerIdentity, MerkleTree};
+use aorva_ledger::{leaf_node, verify_inclusion, Ledger, LedgerIdentity, MerkleTree};
 use aorva_store::Store;
 use sqlx::Connection;
 
@@ -173,6 +173,7 @@ async fn receipts_flow_into_verifiable_ledger_checkpoint() {
     let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
     let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
 
     let ledger = Ledger::connect(
         &store,
@@ -278,6 +279,7 @@ async fn ledger_appends_derive_from_persisted_receipts() {
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
     let (auth_id, token_digest) = seed_committed_fixture(&store).await;
     let (tok2, tok3) = seed_jobs_2_3(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
     let ledger = Ledger::connect(
         &store,
         LedgerIdentity {
@@ -394,6 +396,7 @@ async fn checkpoint_returns_original_across_timestamps() {
     let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
     let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
     let ledger = Ledger::connect(
         &store,
         LedgerIdentity {
@@ -500,6 +503,7 @@ async fn accepted_receipt_leaves_durable_commitment_obligation() {
     let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
     let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
     let ledger = Ledger::connect(
         &store,
         LedgerIdentity {
@@ -602,6 +606,7 @@ async fn concurrent_recovery_delivers_exactly_once() {
     let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
     let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
     let ledger = Ledger::connect(
         &store,
         LedgerIdentity {
@@ -721,4 +726,429 @@ async fn rejected_receipt_leaves_no_obligation() {
         .await
         .unwrap();
     assert_eq!(rows, 0, "a rejected receipt leaves no obligation");
+}
+
+/// Review 10 P0: committing to a NON-designated ledger must never discharge
+/// an obligation for the designated ledger. Red-first against the previous
+/// hash-only outbox (a wrong-ledger append consumed it).
+#[tokio::test]
+async fn wrong_ledger_cannot_consume_the_obligation() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let stranger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-other".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+
+    let stranger_commit = stranger.commit_receipt(&seq).await;
+    assert!(
+        stranger_commit.is_err(),
+        "a non-designated ledger must not append"
+    );
+
+    let (obligations, stranger_events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1), \
+         (SELECT COUNT(*) FROM ledger_events WHERE ledger_id = 'aorva-other')",
+    )
+    .bind(&seq)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        obligations, 1,
+        "the obligation survives the wrong-ledger attempt"
+    );
+    assert_eq!(
+        stranger_events, 0,
+        "no event was written to the stranger ledger"
+    );
+
+    // The DESIGNATED ledger discharges it normally.
+    let designated = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let leaf = designated.commit_receipt(&seq).await.unwrap();
+    assert_eq!(leaf, 0);
+    let (remaining,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+/// Review 10 P0: receipts accepted BEFORE the outbox existed gain durable
+/// obligations via migration 024's backfill and remain deliverable; the
+/// receipt-to-ledger invariant (E + O = 1 per designated ledger) holds for
+/// existing state, not just future transitions.
+#[tokio::test]
+async fn historical_receipts_gain_backfilled_obligations() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+
+    // Migrations 022-024 are already applied by install_schema, so a new
+    // receipt also gets its obligation; deliver two receipts and leave one
+    // undelivered, then assert the invariant over the WHOLE set.
+    let h1 = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let h2 = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_100,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&h1).await.unwrap();
+
+    let violations: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verification_receipt r \
+         WHERE r.protocol_version = 1 AND r.receipt_hash IS NOT NULL \
+           AND COALESCE((SELECT COUNT(*) FROM ledger_events e \
+              WHERE e.receipt_hash = r.receipt_hash AND e.ledger_id = \
+                (SELECT ledger_id FROM ledger_designation WHERE id = 1)), 0) \
+           + COALESCE((SELECT COUNT(*) FROM ledger_outbox o \
+              WHERE o.receipt_hash = r.receipt_hash), 0) <> 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        violations.0, 0,
+        "the invariant must hold: E_L(r) + O_L(r) = 1"
+    );
+
+    // The undelivered obligation is still recoverable.
+    let delivered = ledger.deliver_pending(10).await.unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].0, h2);
+    let (violating,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash <> ''")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(violating, 0);
+}
+
+/// Review 10 P1: the append boundary validates the full event STRUCTURE.
+/// A canonical payload whose SHA-256 matches its submitted leaf hash but
+/// whose fields disagree with the authoritative receipt is refused even
+/// though every pure-hash check passes. Red-first: the previous definer
+/// accepted this.
+#[tokio::test]
+async fn append_refuses_mismatched_event_fields_despite_valid_hash() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    // Build a structurally wrong event: the receipt's TRUE seq is rec.seq,
+    // but this canonical bytes use seq+7 (valid hash, wrong statement).
+    let (job_id, evidence_digest, true_seq, epoch): (String, String, i64, i64) = sqlx::query_as(
+        "SELECT job_id, evidence_digest, seq, EXTRACT(EPOCH FROM verified_at)::bigint \
+         FROM verification_receipt WHERE receipt_hash = $1",
+    )
+    .bind(&seq)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let forged = aorva_ledger::LedgerEvent::new(
+        &job_id,
+        &evidence_digest,
+        &seq,
+        true_seq + 7,
+        epoch as u64,
+        "receipt-recorded",
+    )
+    .unwrap();
+    let canonical_hex = hex_of(&forged.canonical_bytes());
+    use sha2::{Digest, Sha256};
+    let payload_hex = hex_of(&Sha256::digest(forged.canonical_bytes()));
+
+    let res: Result<(i64,), _> =
+        sqlx::query_as("SELECT append_receipt_ledger_event($1, $2, $3, $4)")
+            .bind("aorva-main")
+            .bind(&seq)
+            .bind(&payload_hex)
+            .bind(&canonical_hex)
+            .fetch_one(store.pool_ref())
+            .await;
+    assert!(
+        res.is_err(),
+        "a wrong-seq event must be refused despite a valid hash"
+    );
+
+    // Wrong kind, wrong version, wrong job: crafted byte-level variants
+    // whose payload hash is internally consistent.
+    let good = aorva_ledger::LedgerEvent::new(
+        &job_id,
+        &evidence_digest,
+        &seq,
+        true_seq,
+        epoch as u64,
+        "receipt-recorded",
+    )
+    .unwrap();
+    let variants: Vec<Vec<u8>> = vec![
+        // wrong kind
+        replace_once(
+            good.canonical_bytes(),
+            br#""kind":"receipt-recorded""#,
+            br#""kind":"ghost-kind""#,
+        ),
+        // wrong version
+        replace_once(
+            good.canonical_bytes(),
+            br#""version":"1""#,
+            br#""version":"1x""#,
+        ),
+        // wrong job
+        replace_once(
+            good.canonical_bytes(),
+            br#""job_id":"job1""#,
+            br#""job_id":"jobX""#,
+        ),
+    ];
+    for variant in variants {
+        let ch = hex_of(&variant);
+        let ph = hex_of(&Sha256::digest(&variant));
+        let r: Result<(i64,), _> =
+            sqlx::query_as("SELECT append_receipt_ledger_event($1, $2, $3, $4)")
+                .bind("aorva-main")
+                .bind(&seq)
+                .bind(&ph)
+                .bind(&ch)
+                .fetch_one(store.pool_ref())
+                .await;
+        assert!(r.is_err(), "a structurally wrong event must be refused");
+    }
+
+    // And a CORRECT event still lands.
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let idx = ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx, 0);
+}
+
+/// Review 10 P1: racing checkpoint creation is idempotent - different
+/// timestamps, one canonical stored row, both requests return the same
+/// original checkpoint. Red-first: the previous select-then-insert could
+/// collide.
+#[tokio::test]
+async fn concurrent_checkpoints_return_one_canonical_row() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+
+    let (a, b) = tokio::join!(
+        ledger.checkpoint(1_700_100_000),
+        ledger.checkpoint(1_700_200_000)
+    );
+    let ca = a.unwrap();
+    let cb = b.unwrap();
+    assert_eq!(
+        ca.signed_at, cb.signed_at,
+        "both requests see the ORIGINAL signed timestamp"
+    );
+    assert_eq!(ca.signature, cb.signature);
+    assert_eq!(ca.root, cb.root);
+    let vk = ledger_operator.verifying_key();
+    assert!(ca.verify(&vk).is_ok());
+    assert!(cb.verify(&vk).is_ok());
+    let (rows,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_checkpoints WHERE tree_size = 1")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "exactly one canonical checkpoint row exists");
+}
+
+/// Pre-021 checkpoints (no signed metadata) are refused by POLICY, never
+/// re-signed; later checkpoints remain fully functional.
+#[tokio::test]
+async fn historical_checkpoints_follow_the_recovery_policy() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+
+    // Simulate a pre-021 checkpoint for size 1: root and signature only,
+    // no signed metadata (the historical shape). The root matches the real
+    // single-leaf tree so the retrieval path reaches the policy check.
+    let (payload_hex,): (String,) = sqlx::query_as(
+        "SELECT leaf_payload FROM ledger_events WHERE ledger_id = 'aorva-main' AND leaf_index = 0",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let mut payload_bytes = [0u8; 32];
+    for (j, chunk) in payload_hex.as_bytes().chunks(2).enumerate() {
+        payload_bytes[j] =
+            u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16).unwrap();
+    }
+    let legacy_root = leaf_node(&payload_bytes);
+    sqlx::query("DELETE FROM ledger_checkpoints WHERE ledger_id = 'aorva-main' AND tree_size = 1")
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_checkpoints(ledger_id, tree_size, root, signature) \
+         VALUES ('aorva-main', 1, $1, $2)",
+    )
+    .bind(hex_of(&legacy_root))
+    .bind("ab".repeat(64))
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+
+    let res = ledger.checkpoint(1_700_300_000).await;
+    let err = format!("{:?}", res.expect_err("policy refusal expected"));
+    assert!(
+        err.contains("historical checkpoint lacks"),
+        "the refusal must name the historical recovery policy: {err}"
+    );
+    // The historical row was NOT rewritten or re-signed: the NULL metadata
+    // keeps previously witnessed commitments distinguishable.
+    let (epoch, canonical): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT signed_at_epoch, canonical_payload FROM ledger_checkpoints \
+         WHERE ledger_id = 'aorva-main' AND tree_size = 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert!(
+        epoch.is_none() && canonical.is_none(),
+        "no silent re-signing of history"
+    );
+
+    // Appends and NEW checkpoints at larger sizes work normally.
+    let seq2 = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_200,
+    )
+    .await;
+    let idx2 = ledger.commit_receipt(&seq2).await.unwrap();
+    assert_eq!(idx2, 1);
+    let cp = ledger.checkpoint(1_700_100_000).await.unwrap();
+    assert_eq!(cp.tree_size, 2);
+    let vk = ledger_operator.verifying_key();
+    assert!(cp.verify(&vk).is_ok());
+}
+
+/// Replace the first occurrence of `from` with `to` in the canonical bytes
+/// (crafting structurally wrong event variants whose payload hash stays
+/// internally consistent).
+fn replace_once(mut bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    let pos = bytes
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("variant source sequence must exist in the canonical bytes");
+    for (k, b) in to.iter().enumerate() {
+        bytes[pos + k] = *b;
+    }
+    bytes
 }

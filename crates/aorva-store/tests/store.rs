@@ -1033,7 +1033,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1043,7 +1043,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 23,
+        versions_after, 24,
         "re-running install_schema must be a no-op"
     );
 
@@ -1665,7 +1665,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 23, "each migration must be recorded exactly once");
+    assert_eq!(rows, 24, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2574,7 +2574,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 23,
+            n, 24,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2583,7 +2583,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 23,
+            checksums, 24,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2681,7 +2681,7 @@ async fn privileged_functions_keep_catalog_security_invariants() {
         (
             "append_receipt_ledger_event",
             "p_ledger text, p_receipt_hash text, p_leaf_payload text, p_event_canonical text",
-            &["aorva_verify", "aorva_app"],
+            &["aorva_verify"],
         ),
     ];
     for (name, args, executors) in expectations {
@@ -2904,4 +2904,191 @@ async fn ledger_mutation_privileges_are_definer_only() {
         cp_ins,
         "the operator-signed checkpoint write remains available"
     );
+}
+
+/// Review 10 P0: populated version-20 databases upgrade through migration
+/// 023's non-null event_canonical column ONLY via the documented repair
+/// procedure (aorva_ledger::repair_historical_events) - reconstruction is
+/// validated against each stored leaf commitment, never silently
+/// regenerated. RED as written: the raw upgrade fails on the populated
+/// table, which is the published migration's real behaviour and the reason
+/// the procedure exists.
+#[tokio::test]
+async fn populated_v20_upgrades_via_documented_repair() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let url = legacy_snapshot(&admin, 20).await;
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
+    let store = Store::connect_with_config(
+        &url,
+        4,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(
+                &SigningKey::from_bytes(&[0x11; 32]).verifying_key(),
+            ),
+            verifier_vk_hex: Some(aorva_store::signing::vk_hex(&verifier.verifying_key())),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    store
+        .seed(80_000_000_000, 60_000_000_000_000, POLICY)
+        .await
+        .unwrap();
+    // Committed-workload fixture (admin stand-in for the reconcile chain).
+    const CFG20: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const ART20: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    sqlx::raw_sql(&format!(
+        "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
+         VALUES ('job20', 'population-v1', '{CFG20}', '{}', 8000000000, 6000000000000, 'committed', '{ART20}', 'auth-20', '0000000000000000000000000000000000000000000000000000000000000000');
+         INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+         VALUES ('job20', 'committed', '{ART20}', 8000000000, 6000000000000);", POLICY
+    ))
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: "auth-20".into(),
+        delta_fixed: 6_000_000_000_000,
+        evidence_digest: ART20.into(),
+        epsilon_fixed: 8_000_000_000,
+        job: "job20".into(),
+        token_digest: "0".repeat(64),
+        verifier_id: "v20-verifier".into(),
+        verified_at: 1_700_000_000,
+        verdict: "pass".into(),
+        version: 1,
+    };
+    let (_canonical, envelope) =
+        aorva_store::signing::receipt_envelope_for_test(&verifier, &payload);
+    store.record_signed_receipt(&envelope).await.unwrap();
+    let (receipt_hash,): (String,) =
+        sqlx::query_as("SELECT receipt_hash FROM verification_receipt WHERE job_id = 'job20'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+
+    // The event as a v20 database holds it: pre-023 shape, canonical bytes
+    // never persisted. The leaf payload is the correct RFC leaf over the
+    // receipt's canonical event bytes (the old Rust path computed it).
+    let event = aorva_ledger::LedgerEvent::new(
+        "job20",
+        ART20,
+        &receipt_hash,
+        1,
+        1_700_000_000,
+        "receipt-recorded",
+    )
+    .unwrap();
+    use sha2::{Digest, Sha256};
+    // The events table stores the raw leaf payload (SHA-256 of the canonical
+    // event bytes); the RFC leaf node derives from it at tree-build time.
+    let leaf_hex: String = event
+        .leaf_payload()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    sqlx::query(
+        "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash) \
+         VALUES ('aorva-main', 0, $1, $2)",
+    )
+    .bind(&leaf_hex)
+    .bind(&receipt_hash)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+
+    // The raw upgrade FAILS on the populated table (migration 023's
+    // non-null column with no backfill), which is the documented reason the
+    // repair procedure exists.
+    assert!(
+        store.install_schema().await.is_err(),
+        "the raw populated upgrade must fail before the documented repair"
+    );
+
+    // The documented procedure: prepare (validate + vacate), complete the
+    // upgrade, restore (validated rows return with their canonical bytes
+    // and ORIGINAL indices; the temporarily-backfilled obligation is
+    // consumed).
+    let stashed = aorva_ledger::prepare_populated_v20_upgrade(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(stashed, 1, "exactly the one historical event is stashed");
+
+    store
+        .install_schema()
+        .await
+        .unwrap_or_else(|e| panic!("upgrade must complete after the documented repair: {e:?}"));
+
+    // While vacated, migration 024 recorded the obligation; restoring
+    // consumes it and restores the invariant atomically.
+    let (mid_invariant,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verification_receipt r \
+         WHERE COALESCE((SELECT COUNT(*) FROM ledger_events e \
+              WHERE e.receipt_hash = r.receipt_hash AND e.ledger_id = 'aorva-main'), 0) \
+           + COALESCE((SELECT COUNT(*) FROM ledger_outbox o \
+              WHERE o.receipt_hash = r.receipt_hash), 0) <> 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(mid_invariant, 0, "the invariant holds even mid-upgrade");
+
+    let restored = aorva_ledger::complete_populated_v20_upgrade(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(restored, 1, "the validated historical event is restored");
+
+    store.designate_ledger("aorva-main").await.unwrap();
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM schema_migrations")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        n, 24,
+        "the populated v20 database reaches the current history"
+    );
+
+    // The repaired canonical bytes match the receipt and hash to the
+    // stored leaf; the receipt-to-ledger invariant holds for the migrated
+    // state (E + O = 1 per receipt, designation now set).
+    // The repaired canonical bytes hash (through the RFC leaf pipeline) to
+    // the stored leaf_payload: payload = SHA-256(canonical bytes), leaf =
+    // SHA-256(0x00 || payload).
+    let (stored_canonical, stored_leaf): (String, String) = sqlx::query_as(
+        "SELECT event_canonical, leaf_payload FROM ledger_events WHERE receipt_hash = $1",
+    )
+    .bind(&receipt_hash)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let decoded: Vec<u8> = (0..stored_canonical.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&stored_canonical[i..i + 2], 16).unwrap())
+        .collect();
+    let payload_hash = Sha256::digest(&decoded);
+    let payload_hex_recomputed: String = payload_hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        stored_leaf, payload_hex_recomputed,
+        "the repaired canonical bytes must re-derive the stored leaf payload"
+    );
+    // The receipt-to-ledger invariant holds for the migrated state:
+    // the committed receipt has E=1; a second receipt... the fixture has
+    // exactly one eligible receipt, committed, so no obligation remains.
+    let (violating,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verification_receipt r \
+         WHERE r.protocol_version = 1 AND r.receipt_hash IS NOT NULL \
+           AND COALESCE((SELECT COUNT(*) FROM ledger_events e \
+              WHERE e.receipt_hash = r.receipt_hash AND e.ledger_id = \
+                (SELECT ledger_id FROM ledger_designation WHERE id = 1)), 0) \
+           + COALESCE((SELECT COUNT(*) FROM ledger_outbox o \
+              WHERE o.receipt_hash = r.receipt_hash), 0) <> 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(violating, 0, "the invariant must hold for migrated state");
 }

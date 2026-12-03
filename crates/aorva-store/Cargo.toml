@@ -10,3 +10,6 @@ base64 = "0.22"
 serde_json = { version = "1", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }
+
+[dev-dependencies]
+aorva-ledger = { path = "../aorva-ledger" }

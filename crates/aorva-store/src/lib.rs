@@ -247,6 +247,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         23,
         include_str!("../../../storage/migrations/023_authoritative_ledger_append.sql"),
     ),
+    (
+        24,
+        include_str!("../../../storage/migrations/024_ledger_designation_and_backfill.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -536,6 +540,46 @@ impl Store {
         .await
         .map_err(map_db)?;
         Ok(())
+    }
+
+    /// Designate THE transparency ledger identity (trusted configuration
+    /// stored in the database; administrative path only). The ledger's
+    /// definer append refuses commitments made in the name of any other
+    /// ledger, and refuses everything while no designation exists, so
+    /// receipt-to-ledger obligations can only ever be discharged by the
+    /// designated ledger (review 10: designated-ledger binding). A
+    /// conflicting later designation is refused: historical commitments are
+    /// pinned to the ledger identity they were made under.
+    pub async fn designate_ledger(&self, ledger_id: &str) -> Result<(), Error> {
+        if ledger_id.is_empty() || ledger_id.len() > 128 {
+            return Err(Error::Invalid);
+        }
+        let inserted: Result<(i16,), sqlx::Error> = sqlx::query_as(
+            "INSERT INTO ledger_designation(id, ledger_id) VALUES (1, $1) \
+             ON CONFLICT (id) DO NOTHING \
+             RETURNING id",
+        )
+        .bind(ledger_id)
+        .fetch_one(&self.pool)
+        .await;
+        match inserted {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::RowNotFound) => {
+                // A designation already exists: identical is fine, divergent
+                // is refused.
+                let current: (String,) =
+                    sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| Error::Db(e.to_string()))?;
+                if current.0 == ledger_id {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                }
+            }
+            Err(e) => Err(Error::Db(e.to_string())),
+        }
     }
 
     /// Reserve a workload budget. Idempotent on identical (job, config, budget).
