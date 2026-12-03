@@ -666,54 +666,109 @@ impl PublicationAuthority {
         job: &str,
         artifact_hash: &str,
     ) -> Result<String, LedgerError> {
-        let (receipt_hash,): (String,) = sqlx::query_as(
-            "SELECT receipt_hash FROM verification_receipt \
-             WHERE job_id = $1 AND verdict = 'pass' AND receipt_hash IS NOT NULL \
-             ORDER BY verified_at DESC, seq DESC LIMIT 1",
+        use crate::tree::MerkleTree;
+        use ed25519_dalek::Verifier;
+        // Review 16: the ENTIRE authorisation is one transaction. The locks
+        // are taken FIRST in the consistent domain-then-job order, so the
+        // effective receipt read, the signature and Merkle verification, the
+        // acceptance write and the permit issuance share one serialised
+        // boundary - the receipt cannot change between verification and
+        // permit issuance.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock( \
+                 hashtextextended('aorva_domain:population-v1', 0)), \
+                 pg_advisory_xact_lock(hashtextextended('aorva_publication:' || $1, 0))",
         )
         .bind(job)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(map_definer_error)?;
-        let designated: Option<(String,)> =
-            sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_definer_error)?;
-        let Some((designated_id,)) = designated else {
-            return Err(LedgerError::NotAppended(
-                "publication refused: no designated ledger identity configured".to_string(),
-            ));
-        };
-        let leaf: Option<(i64,)> = sqlx::query_as(
-            "SELECT e.leaf_index FROM ledger_events e \
-             WHERE e.ledger_id = $1 AND e.receipt_hash = $2",
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // The SINGLE authoritative receipt identity (the same selection the
+        // release gate uses - migration 031's authoritative_receipt()).
+        let Some((verdict, receipt_hash)) = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT verdict, receipt_hash FROM authoritative_receipt($1)",
         )
-        .bind(&designated_id)
-        .bind(&receipt_hash)
-        .fetch_optional(&self.pool)
+        .bind(job)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(map_definer_error)?;
-        let Some((leaf_index,)) = leaf else {
+        .map_err(|e| LedgerError::Sql(e.to_string()))?
+        else {
             return Err(LedgerError::NotAppended(
-                "publication refused: the effective passing receipt has not been committed to the designated ledger (no inclusion)".to_string(),
+                "publication refused: no authoritative receipt is associated with the committed evidence digest"
+                    .to_string(),
             ));
         };
+        let Some(receipt_hash) = receipt_hash else {
+            return Err(LedgerError::NotAppended(
+                "publication refused: no authoritative receipt is associated with the committed evidence digest"
+                    .to_string(),
+            ));
+        };
+        if verdict != "pass" || receipt_hash.is_empty() {
+            return Err(LedgerError::NotAppended(
+                "publication refused: the authoritative receipt for the committed evidence is not an authenticated pass receipt"
+                    .to_string(),
+            ));
+        }
+        // Commitment of THAT SPECIFIC receipt in the designated ledger.
+        let Some((leaf_index,)) = sqlx::query_as::<_, (i64,)>(
+            "SELECT e.leaf_index FROM ledger_events e \
+                 WHERE e.ledger_id = \
+                   (SELECT ledger_id FROM ledger_designation WHERE id = 1) \
+                 AND e.receipt_hash = $1",
+        )
+        .bind(&receipt_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?
+        else {
+            return Err(LedgerError::NotAppended(
+                "publication refused: the authoritative receipt has not been committed to the designated ledger (no inclusion)"
+                    .to_string(),
+            ));
+        };
+        // The SIGNATURE verification and the MERKLE verification: the
+        // covering protocol-1 checkpoint must verify against the trusted
+        // operator key AND its signed root must equal the root of the
+        // committed event prefix recomputed from the ledger's own event
+        // bytes (the existing Merkle implementation; the recomputed prefix
+        // IS the inclusion proof - review 16 P0: a tree size alone is not
+        // inclusion). The events are read INSIDE the serialised transaction.
+        // The Rust identity must BE the designated ledger: checkpoint_bytes
+        // is bound to the ledger id, so a mixed identity would verify a
+        // foreign ledger's commitment.
+        let (designated,): (String,) =
+            sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        if designated != identity.ledger_id {
+            return Err(LedgerError::NotAppended(
+                "publication refused: the operator identity does not designate this ledger"
+                    .to_string(),
+            ));
+        }
         let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
             "SELECT root, signature, tree_size, COALESCE(signed_at_epoch, 0) \
              FROM ledger_checkpoints \
-             WHERE ledger_id = $1 AND protocol_version = 1 AND tree_size > $2",
+             WHERE ledger_id = \
+               (SELECT ledger_id FROM ledger_designation WHERE id = 1) \
+             AND protocol_version = 1 AND tree_size > $1 \
+             ORDER BY tree_size ASC LIMIT 8",
         )
-        .bind(&designated_id)
         .bind(leaf_index)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(map_definer_error)?;
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
         let verifying_key = identity.operator.verifying_key();
-        use ed25519_dalek::Verifier;
-        let mut any_verified = false;
+        let mut accepted: Option<(i64, String)> = None;
         for (root_hex, sig_hex, size_raw, epoch) in &rows {
-            let Some(root) = unhex(root_hex) else {
+            let Some(root_bytes) = unhex(root_hex) else {
                 continue;
             };
             let Some(sig_bytes) = unhex_raw(sig_hex) else {
@@ -728,25 +783,84 @@ impl PublicationAuthority {
             let Ok(size) = u64::try_from(*size_raw) else {
                 continue;
             };
-            let bytes = checkpoint_bytes(&designated_id, &root, size, *epoch as u64);
-            if verifying_key.verify(&bytes, &sig).is_ok() {
-                any_verified = true;
-                break;
+            let bytes = checkpoint_bytes(&identity.ledger_id, &root_bytes, size, *epoch as u64);
+            if verifying_key.verify(&bytes, &sig).is_err() {
+                continue;
             }
+            // Merkle inclusion: recompute the committed prefix root from the
+            // ledger's own event bytes and compare it with the SIGNED root.
+            let events: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT leaf_index, leaf_payload FROM ledger_events \
+                 WHERE ledger_id = \
+                   (SELECT ledger_id FROM ledger_designation WHERE id = 1) \
+                 AND leaf_index < $1 ORDER BY leaf_index",
+            )
+            .bind(size_raw)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+            if (events.len() as u64) != size {
+                // A checkpoint beyond the committed prefix cannot be verified
+                // against a full-tree recomputation; the ledger's checkpoints
+                // snapshot exactly the committed prefix, so a mismatch is a
+                // foreign checkpoint and is skipped.
+                continue;
+            }
+            let mut tree = MerkleTree::new();
+            let mut contiguous = true;
+            for (k, payload_hex) in events.iter().enumerate() {
+                if events[k].0 != k as i64 {
+                    contiguous = false;
+                    break;
+                }
+                let Some(payload) = unhex(payload_hex.1.as_str()) else {
+                    contiguous = false;
+                    break;
+                };
+                tree.push(payload);
+            }
+            if !contiguous {
+                continue;
+            }
+            if tree.root(size) != Some(root_bytes) {
+                continue;
+            }
+            accepted = Some((*size_raw, root_hex.clone()));
+            break;
         }
-        if !any_verified {
+        let Some((size, root_hex)) = accepted else {
             return Err(LedgerError::NotAppended(
-                "publication refused: NO persisted checkpoint covering the effective passing receipt verifies against the trusted operator key (unauthentic checkpoint)".to_string(),
+                "publication refused: NO persisted checkpoint covering the authoritative receipt verifies against the trusted operator key with Merkle inclusion and prefix recomputation (unauthentic checkpoint)"
+                    .to_string(),
             ));
-        }
+        };
+        // The AUTHENTICATED ACCEPTANCE RECORD: written by the trusted
+        // verification boundary inside the same serialised transaction; the
+        // SQL definer requires it, so a direct SQL caller cannot obtain a
+        // permit without the Rust-side authentication (review 16 P0).
+        sqlx::query(
+            "SELECT accept_verified_checkpoint( \
+               (SELECT ledger_id FROM ledger_designation WHERE id = 1), $1, $2, $3)",
+        )
+        .bind(size)
+        .bind(&root_hex)
+        .bind(&receipt_hash)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_definer_error)?;
         // The authoritative definer: eligibility, three-way digest binding,
-        // inclusion, and the expiring single-use permit.
+        // the SAME receipt identity's inclusion against the accepted
+        // checkpoint, and the expiring single-use permit bound to the
+        // receipt hash, checkpoint identity and artifact digest.
         let (token,): (String,) = sqlx::query_as("SELECT request_model_publication($1, $2)")
             .bind(job)
             .bind(artifact_hash)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_definer_error)?;
+        tx.commit()
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
         Ok(token)
     }
 
@@ -770,23 +884,31 @@ impl PublicationAuthority {
         Ok(bytes)
     }
 
-    /// Confirmed EXTERNAL delivery: distinct from the committed disclosure.
-    pub async fn confirm_model_delivery(
-        &self,
-        job: &str,
-        artifact_hash: &str,
-        confirmed_by: &str,
-        reference: &str,
-    ) -> Result<(), LedgerError> {
-        sqlx::query("SELECT confirm_model_delivery($1, $2, $3, $4)")
+    /// The externally acknowledged outcome: a separate audited record
+    /// (transfer_started -> confirmed_delivery). Distinct from the durable
+    /// disclosure fact: an interrupted transfer stays potentially-disclosed
+    /// until its outcome is established; the acknowledgement is recorded
+    /// only after the external consumer reports receipt.
+    pub async fn confirm_egress(&self, job: &str, permit_token: &str) -> Result<(), LedgerError> {
+        sqlx::query("SELECT confirm_egress($1, $2)")
             .bind(job)
-            .bind(artifact_hash)
-            .bind(confirmed_by)
-            .bind(reference)
+            .bind(permit_token)
             .execute(&self.pool)
             .await
             .map_err(map_definer_error)?;
         Ok(())
+    }
+
+    /// Conservative reconciliation of unresolved transfers: past the horizon
+    /// the state becomes potentially_disclosed - the absence of an
+    /// acknowledgement does NOT imply the absence of disclosure. Returns
+    /// the number of records reconciled.
+    pub async fn reconcile_egress(&self) -> Result<i64, LedgerError> {
+        let (moved,): (i64,) = sqlx::query_as("SELECT reconcile_egress()")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(moved)
     }
 }
 

@@ -27,8 +27,16 @@ async fn main() {
         [cmd, url] if cmd == "ledger-designate" => run_ledger_designate(url).await,
         [cmd, url, job] if cmd == "ledger-commit" => run_ledger_commit(url, job).await,
         [cmd, url, epoch] if cmd == "ledger-checkpoint" => run_ledger_checkpoint(url, epoch).await,
+        [cmd, url, job, artifact] if cmd == "model-authorise" => {
+            run_model_authorise(url, job, artifact).await
+        }
+        [cmd, url, job, permit] if cmd == "model-egress" => run_model_egress(url, job, permit).await,
+        [cmd, url, job, permit] if cmd == "model-confirm" => {
+            run_model_confirm(url, job, permit).await
+        }
+        [cmd, url] if cmd == "model-reconcile-egress" => run_model_reconcile_egress(url).await,
         _ => Err(
-            "usage: aorva_ledger_cli ledger-designate|ledger-commit|ledger-checkpoint ... \
+            "usage: aorva_ledger_cli ledger-designate|ledger-commit|ledger-checkpoint|model-authorise|model-egress|model-confirm|model-reconcile-egress ... \
                   (the ledger operator key is read from AORVA_LEDGER_OPERATOR_SK_HEX)"
                 .to_string(),
         ),
@@ -138,4 +146,71 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 
 fn hex_view(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The AUTHENTICATED authorisation point for the actual ML model checkpoint:
+/// signature and Merkle verification under the trusted operator key inside a
+/// serialised transaction, the written acceptance record, and the expiring
+/// single-use permit bound to the receipt hash, accepted checkpoint identity
+/// and artifact digest.
+async fn run_model_authorise(url: &str, job: &str, artifact: &str) -> Result<(), String> {
+    let (store, _) = ledger_for(url).await?;
+    let authority = aorva_ledger::PublicationAuthority::connect(&store);
+    let ident = identity()?;
+    let permit = authority
+        .authorise_model_publication(&ident, job, artifact)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    println!("aorva-model-authorise job={job} permit={permit}");
+    Ok(())
+}
+
+/// The durable egress: the trusted service commits the disclosure
+/// authorisation (disclosure row, consumed permit, transfer_started record)
+/// in its own autocommit statement BEFORE the bytes cross the boundary; the
+/// result line carries the artifact bytes to the consumer.
+async fn run_model_egress(url: &str, job: &str, permit: &str) -> Result<(), String> {
+    let (store, _) = ledger_for(url).await?;
+    let authority = aorva_ledger::PublicationAuthority::connect(&store);
+    let bytes = authority
+        .record_model_disclosure(job, permit, "aorva_egress_service")
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    println!("aorva-model-egress job={job} bytes_hex={bytes}");
+    Ok(())
+}
+
+/// The externally acknowledged outcome (a separate audited record).
+async fn run_model_confirm(url: &str, job: &str, permit: &str) -> Result<(), String> {
+    let (store, _) = ledger_for(url).await?;
+    let authority = aorva_ledger::PublicationAuthority::connect(&store);
+    authority
+        .confirm_egress(job, permit)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    println!("aorva-model-confirm job={job} confirmed=true");
+    Ok(())
+}
+
+/// Conservative reconciliation of unresolved transfers.
+async fn run_model_reconcile_egress(url: &str) -> Result<(), String> {
+    let (store, _) = ledger_for(url).await?;
+    let authority = aorva_ledger::PublicationAuthority::connect(&store);
+    let moved = authority
+        .reconcile_egress()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    println!("aorva-model-reconcile-egress resolved={moved}");
+    Ok(())
+}
+
+fn identity() -> Result<LedgerIdentity, String> {
+    let sk_hex = std::env::var("AORVA_LEDGER_OPERATOR_SK_HEX").map_err(|_| {
+        "AORVA_LEDGER_OPERATOR_SK_HEX not set: ledger operator key missing".to_string()
+    })?;
+    let sk_bytes = hex_to_32(&sk_hex)?;
+    Ok(LedgerIdentity {
+        ledger_id: "aorva-main".into(),
+        operator: ed25519_dalek::SigningKey::from_bytes(&sk_bytes),
+    })
 }
