@@ -263,6 +263,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
             "../../../storage/migrations/026_durable_maintenance_and_designation_reconciliation.sql"
         ),
     ),
+    (
+        27,
+        include_str!("../../../storage/migrations/027_trusted_ledger_administration.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {

@@ -1720,3 +1720,300 @@ async fn designation_reconciliation_settles_historical_obligations() {
         .unwrap();
     assert_eq!(total, 1);
 }
+
+/// Review 13 P0 (High): a dedicated helper for REAL restricted sessions. The
+/// session role is created with LOGIN, granted membership of the named
+/// NOLOGIN group (aorva_verify / aorva_app / aorva_admin), and CONNECT on
+/// the test database. It is dropped at the end of each test.
+async fn create_restricted_session(
+    admin_base: &str,
+    db_name: &str,
+    session_role: &str,
+    group: &str,
+) -> String {
+    let mut conn = sqlx::PgConnection::connect(admin_base).await.unwrap();
+    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {session_role};"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {session_role} LOGIN PASSWORD 'session-{session_role}';"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!("GRANT {group} TO {session_role};"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!(
+        "GRANT CONNECT ON DATABASE {db_name} TO {session_role};"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let scheme_authority = admin_base.rsplit_once('/').unwrap().0;
+    format!("{scheme_authority}/{db_name}?user={session_role}&password=session-{session_role}")
+}
+
+/// Revoke CONNECT and drop the session role (the CONNECT grant creates a
+/// database dependency that blocks DROP ROLE).
+async fn drop_restricted_session(admin_base_str: &str, db_name: &str, session_role: &str) {
+    let mut conn = sqlx::PgConnection::connect(admin_base_str).await.unwrap();
+    sqlx::raw_sql(&format!(
+        "REVOKE CONNECT ON DATABASE {db_name} FROM {session_role}; DROP ROLE IF EXISTS {session_role};"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+/// Review 13 P0 (High): under RESTRICTED verification credentials, idempotent
+/// delivery must succeed WITHOUT any application-layer mutation - the old
+/// Rust fast path DELETEd from ledger_outbox directly, which failed for the
+/// restricted role (SELECT only). Every delivery now routes through the
+/// authoritative definer, and the redundant-obligation consumption happens
+/// inside the definer's own transaction.
+#[tokio::test]
+async fn restricted_session_idempotent_delivery_routes_through_definer() {
+    let (store,) = connect_fresh().await;
+    let admin = required_admin().unwrap();
+    let (db_name,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    let session_role = format!("aorva_it_rsid_{}", std::process::id());
+    let restricted_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &session_role, "aorva_verify")
+            .await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    // The RESTRICTED verification identity performs the delivery.
+    let restricted = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let _ = &restricted;
+    let restricted_ledger = Ledger::connect_restricted(
+        &restricted_url,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .await
+    .unwrap();
+    let idx = restricted_ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(
+        idx, 0,
+        "the restricted identity delivers through the definer"
+    );
+    // A redundant obligation (the artifact the old fast path deleted in the
+    // application layer): the retry must consume it INSIDE the definer.
+    sqlx::query(
+        "INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING",
+    )
+    .bind(&seq)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let idx_again = restricted_ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx_again, 0, "the idempotent retry keeps the original leaf");
+    let (obligations,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1")
+            .bind(&seq)
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        obligations, 0,
+        "the definer consumed the redundant obligation"
+    );
+    // The restricted role genuinely has no direct mutation privilege on the
+    // outbox (the boundary the fast path used to bypass).
+    let mut restricted_conn = sqlx::PgConnection::connect(&restricted_url).await.unwrap();
+    let denied = sqlx::raw_sql("DELETE FROM ledger_outbox")
+        .execute(&mut restricted_conn)
+        .await;
+    assert!(
+        denied.is_err(),
+        "the restricted role must not DELETE from ledger_outbox"
+    );
+    drop_restricted_session(&admin_base(&admin), &db_name, &session_role).await;
+}
+
+/// Review 13 P0 (High): under RESTRICTED credentials, a wrong-ledger
+/// historical commitment is refused by the authoritative definer and the
+/// designated ledger's obligation survives.
+#[tokio::test]
+async fn restricted_session_wrong_ledger_historical_commitment() {
+    let (store,) = connect_fresh().await;
+    let admin = required_admin().unwrap();
+    let (db_name,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    let session_role = format!("aorva_it_rswl_{}", std::process::id());
+    let restricted_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &session_role, "aorva_verify")
+            .await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    // The designated ledger is 'aorva-main'; the receipt's historical
+    // commitment lives in 'aorva-legacy-b'.
+    store.designate_ledger("aorva-main").await.unwrap();
+    let event =
+        aorva_ledger::LedgerEvent::new("job1", ART, &seq, 1, 1_700_000_000, "receipt-recorded")
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash, event_canonical) \
+         VALUES ('aorva-legacy-b', 0, $1, $2, $3)",
+    )
+    .bind(event.leaf_payload().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    .bind(&seq)
+    .bind(event.canonical_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // The designated ledger's obligation for the same receipt.
+    sqlx::query(
+        "INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING",
+    )
+    .bind(&seq)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // The restricted identity attempts a delivery naming the WRONG ledger.
+    let wrong_ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-legacy-b".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    let err = wrong_ledger
+        .commit_receipt_with_pool(&restricted_url, &seq)
+        .await
+        .unwrap_err();
+    let message = match err {
+        LedgerError::NotAppended(m) => m,
+        LedgerError::Sql(m) => m,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert!(
+        message.contains("not the designated ledger"),
+        "the definer must refuse the wrong ledger: {message}"
+    );
+    // The obligation was NOT consumed by the refused attempt.
+    let (obligations,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1")
+            .bind(&seq)
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        obligations, 1,
+        "the wrong-ledger attempt may not discharge the obligation"
+    );
+    drop_restricted_session(&admin_base(&admin), &db_name, &session_role).await;
+}
+
+/// Review 13 P0 (High): ledger designation is restricted to the trusted
+/// administrative identity. Application and verification credentials cannot
+/// establish the initial designation or alter it; an identity granted
+/// aorva_admin membership can.
+#[tokio::test]
+async fn unauthorised_designation_refused_for_application_roles() {
+    // Undesignated database: an application identity must not establish the
+    // initial ledger identity.
+    let (store,) = connect_fresh().await;
+    let admin = required_admin().unwrap();
+    let (db_name,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    let app_role = format!("aorva_it_rsap_{}", std::process::id());
+    let app_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &app_role, "aorva_app").await;
+    let mut app_conn = sqlx::PgConnection::connect(&app_url).await.unwrap();
+    let denied = sqlx::query("SELECT designate_ledger('intruder')")
+        .fetch_one(&mut app_conn)
+        .await;
+    assert!(
+        denied.is_err(),
+        "an application identity must not establish the initial designation"
+    );
+    let (none,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_designation WHERE id = 1")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        none, 0,
+        "designation remains unset after the denied attempt"
+    );
+    // Designated database: a verification identity must not alter it.
+    let verify_role = format!("aorva_it_rsdv_{}", std::process::id());
+    let verify_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &verify_role, "aorva_verify")
+            .await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let mut verify_conn = sqlx::PgConnection::connect(&verify_url).await.unwrap();
+    let denied = sqlx::query("SELECT designate_ledger('other-ledger')")
+        .fetch_one(&mut verify_conn)
+        .await;
+    assert!(
+        denied.is_err(),
+        "a verification identity must not alter the designation"
+    );
+    let (current,): (String,) =
+        sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        current, "aorva-main",
+        "the designation is unchanged after the denied attempt"
+    );
+    // The intended administrative path: aorva_admin membership CAN designate.
+    let admin_role = format!("aorva_it_rsda_{}", std::process::id());
+    let admin_role_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &admin_role, "aorva_admin").await;
+    // The designation already exists and matches: idempotent no-op.
+    let mut admin_conn = sqlx::PgConnection::connect(&admin_role_url).await.unwrap();
+    let ok: (bool,) = sqlx::query_as("SELECT designate_ledger('aorva-main')")
+        .fetch_one(&mut admin_conn)
+        .await
+        .unwrap();
+    assert!(!ok.0, "an identical re-designation is the idempotent no-op");
+    drop_restricted_session(&admin_base(&admin), &db_name, &app_role).await;
+    drop_restricted_session(&admin_base(&admin), &db_name, &verify_role).await;
+    drop_restricted_session(&admin_base(&admin), &db_name, &admin_role).await;
+}

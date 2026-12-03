@@ -63,6 +63,31 @@ impl std::fmt::Display for LedgerError {
     }
 }
 
+/// Map the authoritative definer's refusals to the typed ledger errors.
+/// Every append and retry is routed through the definer (review 13 P0), so
+/// its refusals are the system's refusals; the messages below mirror the
+/// SQL exceptions verbatim.
+fn map_definer_error(e: sqlx::Error) -> LedgerError {
+    if let sqlx::Error::Database(db) = &e {
+        let message = db.message();
+        if message.contains("ledger recovery in progress") {
+            return LedgerError::MaintenanceWindow(message.to_string());
+        }
+        if message.contains("unknown receipt") {
+            return LedgerError::UnknownReceipt;
+        }
+        if message.contains("unsupported receipt protocol version") {
+            return LedgerError::UnsupportedReceiptVersion;
+        }
+        if message.contains("not the designated ledger")
+            || message.contains("no designated ledger identity configured")
+        {
+            return LedgerError::NotAppended(format!("append refused: {message}"));
+        }
+    }
+    LedgerError::Sql(e.to_string())
+}
+
 /// Durable maintenance-state guard (review 12 HIGH, migration 026): runtime
 /// ledger operations refuse while an incomplete historical recovery is in
 /// progress. The marker persists ACROSS the prepare/complete transaction
@@ -91,6 +116,7 @@ async fn ensure_recovery_healthy(executor: impl sqlx::PgExecutor<'_>) -> Result<
 /// The ledger's Ed25519 identity: a versioned identifier plus the operator
 /// signing key held in trusted configuration (never provisioned from the
 /// ledger's own tables).
+#[derive(Clone)]
 pub struct LedgerIdentity {
     pub ledger_id: String,
     pub operator: ed25519_dalek::SigningKey,
@@ -109,6 +135,43 @@ impl Ledger {
             pool: store.pool_ref().clone(),
             identity,
         })
+    }
+
+    /// Connect with an EXPLICIT database URL: used by review-13 restricted
+    /// -session tests to exercise the authoritative boundary under the
+    /// verification role's own privileges (the definer does every mutation;
+    /// the Rust layer only reads).
+    pub async fn connect_restricted(
+        url: &str,
+        identity: LedgerIdentity,
+    ) -> Result<Self, LedgerError> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        Ok(Self { pool, identity })
+    }
+
+    /// Same delivery, but executed against an alternate pool URL (restricted
+    /// credential probe for a given ledger identity).
+    pub async fn commit_receipt_with_pool(
+        &self,
+        url: &str,
+        receipt_hash: &str,
+    ) -> Result<u64, LedgerError> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(url)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        let scoped = Self {
+            pool,
+            identity: self.identity.clone(),
+        };
+        let result = scoped.commit_receipt(receipt_hash).await;
+        scoped.pool.close().await;
+        result
     }
 
     /// Authoritatively commit the receipt-existence event for one persisted
@@ -148,34 +211,25 @@ impl Ledger {
             .begin()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // One maintenance lock for the whole delivery (review 13 P0): the
+        // health check below is held under the same lock the authoritative
+        // definer re-acquires inside its own transaction (xact-level locks
+        // are re-entrant), so recovery can never interleave between the
+        // health check and the append.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LEDGER_MAINTENANCE_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
         // Durable maintenance state (review 12 HIGH): refuse while an
-        // incomplete historical recovery is in progress.
+        // incomplete historical recovery is in progress (typed error early;
+        // the definer remains the authoritative refusal point under the lock).
         ensure_recovery_healthy(&mut *tx).await?;
-        // Idempotency: an already-committed receipt keeps its leaf.
-        let existing: Option<(i64,)> = sqlx::query_as(
-            "SELECT leaf_index FROM ledger_events \
-             WHERE ledger_id = $1 AND receipt_hash = $2",
-        )
-        .bind(&self.identity.ledger_id)
-        .bind(receipt_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        if let Some((leaf,)) = existing {
-            // Review 12 MEDIUM: the idempotent fast path must not leave both
-            // a valid commitment and an outstanding obligation - consume the
-            // redundant obligation in the same transaction that proves the
-            // commitment.
-            sqlx::query("DELETE FROM ledger_outbox WHERE receipt_hash = $1")
-                .bind(receipt_hash)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| LedgerError::Sql(e.to_string()))?;
-            tx.commit()
-                .await
-                .map_err(|e| LedgerError::Sql(e.to_string()))?;
-            return Ok(leaf as u64);
-        }
+        // Review 13 P0: there is NO application-layer fast path. Every
+        // delivery - first append, idempotent retry, redundant-obligation
+        // consumption - goes through the authoritative definer function,
+        // which performs the maintenance, designation and recovery checks
+        // and the obligation consumption under the installer's role.
         // The authoritative source: the persisted receipt row itself,
         // identified by its globally unique receipt hash.
         let row: Option<(String, String, String, i64, i64)> = sqlx::query_as(
@@ -225,7 +279,7 @@ impl Ledger {
                 .bind(&canonical)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| LedgerError::Sql(e.to_string()))?;
+                .map_err(map_definer_error)?;
         tx.commit()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
@@ -291,13 +345,47 @@ impl Ledger {
     /// policy: they are never rewritten or re-signed, and the NULL columns
     /// keep them distinguishable (review 10, P0).
     pub async fn checkpoint(&self, signed_at: u64) -> Result<LedgerCheckpoint, LedgerError> {
-        // Durable maintenance state (review 12 HIGH): checkpoint creation is
-        // refused during an incomplete historical recovery.
-        ensure_recovery_healthy(&self.pool).await?;
-        let events = self
-            .events()
+        // Review 13 P0 (Medium): checkpoint creation holds the maintenance
+        // lock for the ENTIRE operation - health check, authoritative event
+        // snapshot and persistence - inside ONE transaction, so an
+        // interleaved historical recovery cannot split the check from the
+        // act (check-then-act race closed; the definer appends and the
+        // repair procedures take the same lock, consistently as the FIRST
+        // lock, with the per-ledger lock second).
+        let mut tx = self
+            .pool
+            .begin()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LEDGER_MAINTENANCE_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(('x' || substr(md5($1), 1, 16))::bit(64)::bigint)",
+        )
+        .bind(&self.identity.ledger_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // Durable maintenance state (review 12 HIGH): refused while an
+        // incomplete historical recovery is in progress - now atomically
+        // with the snapshot and persistence under the same lock.
+        ensure_recovery_healthy(&mut *tx).await?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT leaf_index, leaf_payload FROM ledger_events \
+             WHERE ledger_id = $1 ORDER BY leaf_index",
+        )
+        .bind(&self.identity.ledger_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        let mut events: Vec<(u64, String)> = Vec::with_capacity(rows.len());
+        for (i, p) in rows {
+            let idx = u64::try_from(i).map_err(|e| LedgerError::Sql(e.to_string()))?;
+            events.push((idx, p));
+        }
         let mut tree = MerkleTree::new();
         for (i, payload_hex) in events.iter().enumerate() {
             if i as u64 != payload_hex.0 {
@@ -341,7 +429,7 @@ impl Ledger {
             size,
             signed_at,
         )))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
         // Authoritative retrieval: the STORED row wins over the freshly
@@ -352,7 +440,7 @@ impl Ledger {
         )
         .bind(&self.identity.ledger_id)
         .bind(size as i64)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
         let Some((root_hex, sig_hex, stored_epoch, stored_canonical, stored_version)) = stored
@@ -419,6 +507,9 @@ impl Ledger {
             .map_err(|e| {
                 LedgerError::NotAppended(format!("persisted checkpoint signature invalid: {e:?}"))
             })?;
+        tx.commit()
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
         Ok(stored_checkpoint)
     }
 }
