@@ -2,7 +2,6 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::tree::{leaf_node, mth, node_hash};
 

@@ -62,7 +62,7 @@ fn tampered_leaf_is_detected() {
     let n = 7;
     let root = tree.root(n).unwrap();
     let proof = tree.inclusion_path(3, n as usize).unwrap();
-    let tampered = event("job", 3, &"f".repeat(1), events[3].committed_at);
+    let tampered = event("job", 3, "f", events[3].committed_at);
     assert!(!aorva_ledger::verify_inclusion(
         &tampered.leaf_payload(),
         3,
