@@ -28,17 +28,25 @@ jobs:
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      # Required integration tests must actually run: the store suite reports
-      # ok for EVERY test it started, and none are skipped by a missing URL.
-      # The expected count is taken from the suite's own 'running N tests' so
-      # this guard cannot drift with the suite.
-      - run: |
-          output=$(DATABASE_URL=postgres://postgres:***@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1) || true
-          echo "$output"
-          n=$(echo "$output" | grep -oE 'running [0-9]+ tests' | tail -1 | grep -oE '[0-9]+')
-          echo "$output" | grep -F "test result: ok. ${n} passed; 0 failed"
-          if echo "$output" | grep -q "skipping live-store test"; then
+      - name: Workspace checks with live-store guard
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/workspace.log"
+          # The live store suite must actually run inside the workspace gate:
+          # the trust-boundary regression tests must report ok, and none may
+          # be skipped by a missing database URL. The names are pinned
+          # deliberately (a frozen count drifted once already); adding a test
+          # does not touch this guard.
+          grep -q "Running tests/store.rs" "$RUNNER_TEMP/workspace.log"
+          for t in \
+            no_login_roles_in_authoritative_schema \
+            receipt_trust_root_anchored_in_config \
+            unsigned_receipts_cannot_unlock_release \
+            replay_cannot_undo_revocation \
+            least_privilege_reconcile_restricted_to_verify_boundary; do
+            grep -qF "test $t ... ok" "$RUNNER_TEMP/workspace.log"
+          done
+          if grep -q "skipping live-store test" "$RUNNER_TEMP/workspace.log"; then
             echo "database integration tests silently skipped"; exit 1
           fi
 
