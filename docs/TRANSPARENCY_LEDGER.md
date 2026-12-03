@@ -177,6 +177,75 @@ post-construction mutation cannot produce events; the authoritative append
 re-derives events from the persisted receipt row. Unsupported event
 versions fail closed, as with receipt protocol versions.
 
+## The receipt-to-ledger invariant (reviews 9-10)
+
+With L the DESIGNATED ledger (trusted configuration stored in the database,
+set once via the store's administrative path; migration 024), the
+completeness property is:
+
+    forall r in R_accepted:  E_L(r) + O_L(r) = 1
+
+- R_accepted: accepted authenticated receipts
+- E_L(r): the number of commitments for receipt r in ledger L
+- O_L(r): the number of outstanding commitment obligations for r (and L)
+
+It holds after migration (024 backfills obligations for eligible
+historical receipts lacking commitments; receipts whose canonical metadata
+predates migration 015 are outside the commitment scope - receipt_hash is
+the commitment key and they have none), after receipt acceptance (022
+writes the obligation in the acceptance transaction), after interrupted
+delivery (the obligation persists), after successful delivery (023
+consumes the obligation in the same transaction as the event) and under
+concurrent retries (advisory lock + UNIQUE (ledger_id, receipt_hash) +
+idempotent retrieval). The definer refuses appends from any ledger other
+than the designated one and refuses everything while no designation
+exists, so committing to ledger B can never discharge an obligation for
+ledger A - the wrong-ledger regression test pins both directions.
+
+This is a RELATIONAL guarantee about one PostgreSQL database; it is not a
+claim against a hostile database, and it does not establish execution
+completeness (below).
+
+## Historical checkpoint recovery policy (review 10)
+
+Checkpoints written before migration 021 carry no signed timestamp and no
+canonical payload, and the original signed values were not persisted
+reliably by the pre-021 implementation. Policy: they are NEVER rewritten or
+re-signed. The NULL metadata columns mark them permanently as
+pre-canonical; retrieval refuses them with an error naming this policy; a
+newly generated checkpoint for a LARGER size is unaffected. Previously
+witnessed commitments therefore remain distinguishable from newly generated
+ones; an auditor needing the pre-canonical checkpoint's value relies on
+whatever external witnessing existed at the time.
+
+## Populated-database upgrade procedure (review 10, P0)
+
+Migration 023's non-null event_canonical column cannot apply to a
+populated version-20 ledger_events table (no default, no backfill in the
+published migration) and published migrations are never rewritten. The
+documented compatibility procedure, implemented in
+`aorva_ledger::{prepare_populated_v20_upgrade, complete_populated_v20_upgrade}`:
+
+1. **Prepare**: reconstruct every historical event's canonical bytes from
+   its authoritative receipt (job, evidence digest, receipt hash, sequence,
+   timestamp - the same validated construction the append boundary uses)
+   and validate the reconstruction against the stored leaf payload. Any
+   divergence or orphaned event fails EXPLICITLY with the offending receipt
+   hash, changing nothing. On success the validated rows move to a scratch
+   table so migration 023 applies to an empty table.
+2. **Upgrade**: run the installer as usual (migrations 21-24 apply;
+   024's backfill temporarily records obligations for the vacated
+   receipts).
+3. **Complete**: re-insert the validated rows with their reconstructed
+   canonical bytes and ORIGINAL leaf indices, consuming the temporary
+   obligations in the same transaction - restoring
+   E_L(r) + O_L(r) = 1 atomically. Idempotent.
+
+Historical commitments are never silently regenerated: validation precedes
+and gates every step, the scratch rows preserve the stored leaf payloads
+byte-for-byte, and the reconstruction equality is the same one the live
+append boundary enforces.
+
 ## Appends are authoritative (reviews 8 and 9)
 
 Review 9's correction stands first: an atomic LEDGER APPEND is not atomic

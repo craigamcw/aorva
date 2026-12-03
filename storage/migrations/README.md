@@ -29,3 +29,13 @@ Rules for every future schema change:
 Note: `pg_get_functiondef` normalises SQL text; the checksum covers the FILE
 bytes only. Function definitions are reconciled against migration files, not
 against catalog normalisation.
+
+## Populated-database upgrades and migration 023 (review 10)
+
+Migration 023 adds a non-null `event_canonical` column without a default.
+On a populated version-20 database the upgrade fails by design until the
+documented compatibility procedure runs:
+`aorva_ledger::prepare_populated_v20_upgrade` (validated reconstruction of
+historical event bytes - see docs/TRANSPARENCY_LEDGER.md), then the
+installer, then `aorva_ledger::complete_populated_v20_upgrade`. Migration
+023's checksum is never altered.

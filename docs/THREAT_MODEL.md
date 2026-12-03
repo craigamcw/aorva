@@ -57,3 +57,13 @@ accounting caps. A prototype that lacks controlled storage must describe its rel
   by the target (checked narrowing, no truncation) and bounds proof lengths
   before allocating, so the verifier is not an amplifier for
   resource-exhaustion by an untrusted peer.
+- The designated-ledger binding (migration 024) closes the scope gap: an
+  obligation can only ever be discharged in the ledger it was designated
+  for, and only that ledger may append at all. The designation is trusted
+  configuration IN the database; a hostile database administrator can still
+  rewrite it - the same honesty boundary the rest of the ledger carries.
+- Historical commitments are policy-protected: pre-021 checkpoints are
+  retrieval-refused, never re-signed; populated v20 upgrades move through
+  an explicitly validating repair procedure that refuses divergent
+  reconstructions rather than regenerating them. Both are named residuals,
+  not silent operations.
