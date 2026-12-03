@@ -1032,7 +1032,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1042,7 +1042,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 16,
+        versions_after, 17,
         "re-running install_schema must be a no-op"
     );
 
@@ -1664,7 +1664,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 16, "each migration must be recorded exactly once");
+    assert_eq!(rows, 17, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2019,9 +2019,12 @@ async fn sql_boundary_rejects_stale_receipt() {
     let vk = "a".repeat(64);
     let sig = "b".repeat(128);
     let hash = "c".repeat(64);
+    // A marker canonical payload plus a supported protocol version: 017
+    // requires both for ingestion.
+    let canonical = format!("{{\"verdict\":\"revoked\",\"verified_at\":{}}}", now + 30);
     sqlx::query(
         "SELECT store_authenticated_receipt('ev', $1, $2, $3::numeric, $4::numeric, \
-         'opacus-rdp', 'sql-verifier', 'revoked', $5::bigint, $6, $7, $8, $9)",
+         'opacus-rdp', 'sql-verifier', 'revoked', $5::bigint, $6, $7, $8, $9, $10, $11::bigint)",
     )
     .bind(&auth_id)
     .bind(&digest)
@@ -2032,6 +2035,8 @@ async fn sql_boundary_rejects_stale_receipt() {
     .bind(&vk)
     .bind(&sig)
     .bind(&hash)
+    .bind(&canonical)
+    .bind(1i64)
     .fetch_one(s.pool_ref())
     .await
     .unwrap();
@@ -2039,7 +2044,7 @@ async fn sql_boundary_rejects_stale_receipt() {
     // the SQL boundary; only the Rust path previously rejected it.
     let err = sqlx::query(
         "SELECT store_authenticated_receipt('ev', $1, $2, $3::numeric, $4::numeric, \
-         'opacus-rdp', 'sql-verifier', 'pass', $5::bigint, $6, $7, $8, $9)",
+         'opacus-rdp', 'sql-verifier', 'pass', $5::bigint, $6, $7, $8, $9, $10, $11::bigint)",
     )
     .bind(&auth_id)
     .bind(&digest)
@@ -2050,6 +2055,8 @@ async fn sql_boundary_rejects_stale_receipt() {
     .bind(&vk)
     .bind(&sig)
     .bind(&hash)
+    .bind(&canonical)
+    .bind(1i64)
     .fetch_one(s.pool_ref())
     .await
     .expect_err("the SQL boundary must refuse receipts older than the newest decision");
@@ -2215,9 +2222,11 @@ async fn concurrent_receipts_cannot_supersede_decisions() {
         // the revocation in the ledger order). Both outcomes are safe; the
         // end-state assertions below pin the invariant either way.
         if let Err(e) = r {
+            let msg = e.to_string();
             assert!(
-                e.to_string().contains("stale receipt"),
-                "a refused concurrent submission must cite the stale-receipt rule, got {e:?}"
+                msg.contains("stale receipt")
+                    || msg.contains("verification_receipt_hash_unique"),
+                "a refused concurrent submission must cite the stale-receipt or duplicate-receipt rule, got {msg:?}"
             );
         }
     }
@@ -2351,5 +2360,279 @@ async fn migration_checksums_detect_publish_divergence() {
     assert!(
         msg.contains("checksum") || msg.contains("diverges"),
         "expected a checksum divergence error, got {msg:?}"
+    );
+}
+
+#[tokio::test]
+async fn obsolete_receipt_overload_removed() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    // RED: migration 015's CREATE OR REPLACE with a NEW argument list left
+    // the 13-argument ingestion overload alive and granted, so the
+    // verification role can still insert receipts without the canonical
+    // payload or protocol version. Exactly one signature must survive.
+    let (overloads,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.proname = 'store_authenticated_receipt' AND n.nspname = 'public'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        overloads, 1,
+        "store_authenticated_receipt must exist in exactly one signature"
+    );
+}
+
+#[tokio::test]
+async fn release_requires_canonical_receipt_metadata() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 80_000_000_000, 60_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (_auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // RED: a receipt row carrying the authenticated fields but WITHOUT the
+    // canonical signed bytes and protocol version must NOT be release-eligible.
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    sqlx::query(
+        "INSERT INTO verification_receipt(job_id, evidence_digest, epsilon_fixed, \
+         delta_fixed, accountant, verifier, verdict, verified_at, verifier_vk, \
+         receipt_sig, token_digest, receipt_hash, seq, receipt_canonical, protocol_version) \
+         VALUES ('ev', $1, $2::numeric, $3::numeric, 'opacus-rdp', 'probe', 'pass', \
+         to_timestamp($4), $5, $6, $7, $8, 1, NULL, NULL)",
+    )
+    .bind(&digest)
+    .bind(i64::try_from(RES_E).unwrap())
+    .bind(i64::try_from(RES_D).unwrap())
+    .bind(now)
+    .bind("a".repeat(64))
+    .bind("b".repeat(128))
+    .bind(&token_digest)
+    .bind("c".repeat(64))
+    .execute(s.pool_ref())
+    .await
+    .unwrap();
+    let elig = s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap();
+    assert!(
+        !elig,
+        "release must require the canonical signed bytes and a supported protocol version"
+    );
+}
+
+#[tokio::test]
+async fn equal_timestamp_revocation_dominates() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 80_000_000_000, 60_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // A revocation at second T, then a freshly-signed pass at the SAME
+    // second: fail-closed semantics must keep the artifact blocked; a
+    // reinstatement requires a strictly NEWER verification time.
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let mk = |ts: u64, verdict: &str| {
+        let payload = aorva_store::signing::ReceiptPayload {
+            accountant: "opacus-rdp".into(),
+            auth_id: auth_id.clone(),
+            delta_fixed: RES_D,
+            evidence_digest: digest.clone(),
+            epsilon_fixed: RES_E,
+            job: "ev".into(),
+            token_digest: token_digest.clone(),
+            verifier_id: "test-verifier".into(),
+            verified_at: ts,
+            verdict: verdict.into(),
+            version: 1,
+        };
+        aorva_store::signing::receipt_envelope_for_test(&verifier, &payload).1
+    };
+    s.record_signed_receipt(&mk(now, "revoked")).await.unwrap();
+    let same_pass = mk(now, "pass");
+    s.record_signed_receipt(&same_pass).await.unwrap();
+    let elig = s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap();
+    assert!(
+        !elig,
+        "an equal-timestamp pass must not supersede an equal-timestamp revocation"
+    );
+}
+
+/// Reconstruct an ACTUAL historical database state: the published migration
+/// definitions for versions 1..=upto applied in order against a database
+/// whose bookkeeping matches the era (no checksum column before 016, no
+/// checksums recorded). Returns the database URL.
+async fn legacy_snapshot(admin: &str, upto: i64) -> String {
+    let migrations = aorva_store::Store::published_migrations();
+    let name = fresh_name();
+    let mut conn = sqlx::PgConnection::connect_with(
+        &admin
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("postgres url"),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
+    // CREATE DATABASE does not switch the administrative session's database:
+    // the snapshot statements must run on a fresh connection TO the new
+    // database.
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut tx = sqlx::Acquire::begin(&mut conn).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE schema_migrations (version bigint PRIMARY KEY, \
+         applied_at timestamptz NOT NULL DEFAULT now())",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (version, sql) in migrations.iter().filter(|(v, _)| *v <= upto) {
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO schema_migrations(version) VALUES ($1)")
+            .bind(version)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    url
+}
+
+#[tokio::test]
+async fn upgrades_from_historical_schemas_v10_v13_v15() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    // A v13 database predates the checksum column AND the canonical receipt
+    // metadata: applying migration 14 recorded a checksum into bookkeeping
+    // that had no such column, which failed the entire installer. The
+    // bookkeeping must be upgraded BEFORE any pending migration applies.
+    for upto in [10, 13, 15] {
+        let url = legacy_snapshot(&admin, upto).await;
+        let store = Store::connect_with_config(
+            &url,
+            4,
+            &aorva_store::StoreConfig {
+                operator_vk_hex: aorva_store::signing::vk_hex(
+                    &SigningKey::from_bytes(&[0x11; 32]).verifying_key(),
+                ),
+                verifier_vk_hex: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+        store
+            .install_schema()
+            .await
+            .unwrap_or_else(|e| panic!("upgrade from v{upto} failed: {e:?}"));
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            n, 17,
+            "upgrade from v{upto} must leave every published migration recorded"
+        );
+        let (checksums,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM schema_migrations WHERE checksum IS NOT NULL")
+                .fetch_one(store.pool_ref())
+                .await
+                .unwrap();
+        assert_eq!(
+            checksums, 17,
+            "upgrade from v{upto} must record every checksum, including backfilled history"
+        );
+        // The ingestion surface must be single-signature after the upgrade.
+        let (overloads,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.proname = 'store_authenticated_receipt' AND n.nspname = 'public'",
+        )
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+        assert_eq!(
+            overloads, 1,
+            "v{upto} upgrade must end at one ingestion signature"
+        );
+    }
+}
+
+#[tokio::test]
+async fn migration_history_must_be_contiguous() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    // RED: a recorded version set with a HOLE is not a trustworthy upgrade
+    // base; the installer must refuse before applying anything new.
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 7")
+        .execute(s.pool_ref())
+        .await
+        .unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, db);
+    let auditor = Store::connect_with_config(
+        &url,
+        2,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(
+                &SigningKey::from_bytes(&[0x11; 32]).verifying_key(),
+            ),
+            verifier_vk_hex: None,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    let err = auditor
+        .install_schema()
+        .await
+        .expect_err("a hole in the recorded version history must fail the install");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("contiguous"),
+        "expected the contiguous-history refusal, got {msg:?}"
     );
 }

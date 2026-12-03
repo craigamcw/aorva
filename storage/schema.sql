@@ -186,10 +186,11 @@ BEGIN
   RETURN true;
 END $$;
 
--- Release eligibility: the LATEST receipt row per (job, evidence digest)
--- decides; it must be a pass with authenticated metadata whose bounds agree
--- with the reservation and the reconciled values; a failure or revocation
--- newer than the latest pass dominates.
+-- Release eligibility (consolidated through migration 017): the LATEST
+-- receipt row decides; it must be a pass carrying the exact canonical signed
+-- bytes and a supported protocol version; ANY failure or revocation whose
+-- verification time is equal to or newer than the latest pass dominates, so
+-- reinstatement requires a strictly newer verification time.
 CREATE FUNCTION release_check(job text, artifact text, cfg text, policy_version text)
 RETURNS boolean LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp AS $$

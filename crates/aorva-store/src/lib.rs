@@ -214,6 +214,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         16,
         include_str!("../../../storage/migrations/016_migration_checksums.sql"),
     ),
+    (
+        17,
+        include_str!("../../../storage/migrations/017_receipt_integrity.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -277,6 +281,15 @@ impl Store {
         // Retry with backoff until the version table is complete or the
         // attempt budget is exhausted; a retry after a competing runner has
         // advanced finds the pending set smaller and converges.
+        // Bookkeeping precedes everything: a database installed by an
+        // earlier store version has a schema_migrations WITHOUT the checksum
+        // column, and recording a pending migration's checksum must not fail
+        // before migration 016 (which formalises the column) is reached.
+        self.upgrade_bookkeeping().await?;
+        // Fail-closed ordering: the RECORDED history is verified BEFORE any
+        // new migration is applied, so a divergent published migration or a
+        // broken version history aborts the install before new changes land.
+        self.verify_publications().await?;
         for attempt in 0..6u32 {
             match self.install_schema_once().await {
                 Ok(()) => return self.verify_publications().await,
@@ -296,6 +309,27 @@ impl Store {
             }
         }
         self.verify_publications().await
+    }
+
+    /// Bring the schema_migrations table up to the current bookkeeping shape:
+    /// the checksum column exists on every database this version can record
+    /// into. Installer-owned bookkeeping DDL, idempotent, not a published
+    /// migration.
+    async fn upgrade_bookkeeping(&self) -> sqlx::Result<()> {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('public.schema_migrations') IS NOT NULL AS ok",
+        )
+        .fetch_one(&self.pool)
+        .await?
+        {
+            // Fresh database: the installer creates the bookkeeping table in
+            // its current shape before applying the first migration.
+            return Ok(());
+        }
+        sqlx::query("ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum text")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Highest recorded migration version (0 when unset).
@@ -371,7 +405,37 @@ impl Store {
     /// already complete, so a divergent published migration can never be
     /// masked by the fast path.
     async fn verify_publications(&self) -> sqlx::Result<()> {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('public.schema_migrations') IS NOT NULL AS ok",
+        )
+        .fetch_one(&self.pool)
+        .await?
+        {
+            // Fresh database: nothing recorded yet; the table appears when
+            // migrations start landing.
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
+        let recorded_versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|r| r.get::<i64, _>("version"))
+                .collect();
+        // Contiguous version history: the recorded set must be exactly
+        // 1..=max; holes mean an install that skipped or lost a migration.
+        if !recorded_versions
+            .iter()
+            .enumerate()
+            .all(|(i, v)| *v == i as i64 + 1)
+        {
+            return Err(sqlx::Error::Configuration(Box::<dyn std::error::Error + Send + Sync>::from(
+                format!(
+                    "schema_migrations versions must form a contiguous prefix (1..=max); got {recorded_versions:?}"
+                ),
+            )));
+        }
         let recorded: Vec<(i64, Option<String>)> =
             sqlx::query_as("SELECT version, checksum FROM schema_migrations ORDER BY version")
                 .fetch_all(&mut *tx)
@@ -404,6 +468,12 @@ impl Store {
             }
         }
         tx.commit().await
+    }
+
+    /// The published migration table, exposed verbatim for compatibility
+    /// fixtures that must reconstruct historical database states.
+    pub fn published_migrations() -> &'static [(i64, &'static str)] {
+        MIGRATIONS
     }
 
     /// Bootstrap the single population (operator-controlled, immutable policy).
