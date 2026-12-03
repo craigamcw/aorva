@@ -12,3 +12,5 @@ design is incomplete; it is not more important than the boundary. Test-only
 mechanisms (fixtures, harness identities, test logins, debug switches) never
 belong in authoritative schema migrations, library APIs or CI workflows: they
 are provisioned exclusively by the test harness and removed afterwards.
+
+Every schema change must be validated against both a fresh installation and an existing installation of the previous published version. Replaced functions must have their obsolete signatures explicitly removed.
