@@ -23,7 +23,7 @@ committed job cannot reconcile again, and a bound authorisation cannot be
 consumed twice, so repeated execution requires a fresh reservation inside the
 accounting caps. A prototype that lacks controlled storage must describe its release gate as advisory only. No sensitive real data until independent review and deployment validation.
 
-## Ledger threat surface (review 8)
+## Ledger threat surface (reviews 8 and 9)
 
 - A malicious ledger service remains the primary threat: it holds append
   authority. Consistency proofs bind a trusted old checkpoint to a claimed
@@ -40,3 +40,20 @@ accounting caps. A prototype that lacks controlled storage must describe its rel
   same (ledger, size) is a hard error, so a rewriting ledger must also
   rewrite checkpoint history in its own tables - detectable by an auditor
   holding any externally witnessed checkpoint.
+- Receipt-to-ledger atomicity is RELATIONAL, not cryptographic: the outbox
+  obligation plus recoverable delivery (migration 022) guarantees every
+  accepted receipt is durably represented, but the guarantee belongs to the
+  PostgreSQL instance - a hostile or lossy database defeats it exactly as it
+  defeats the append-only property itself. Migration windows: between 022
+  and 023 on a pre-existing deployment, receipt ingestion fails closed until
+  the definer lands (no silent gap, a bounded ingestion outage).
+- The checkpoint write path (INSERT on ledger_checkpoints held by the
+  verification identity per migration 019) is an operator-signed runtime
+  write anchored in trusted configuration, not a receipt-derived append; it
+  remains direct by design, and its persisted canonical bytes make any
+  later tampering with stored checkpoints detectable against the operator
+  key.
+- Proof verification rejects untrusted tree sizes that cannot be addressed
+  by the target (checked narrowing, no truncation) and bounds proof lengths
+  before allocating, so the verifier is not an amplifier for
+  resource-exhaustion by an untrusted peer.

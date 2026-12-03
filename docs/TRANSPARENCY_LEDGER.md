@@ -39,24 +39,43 @@ guarantee and its own trust assumptions:
    *Assumption*: the auditor has witnessed the old checkpoint outside the
    ledger service; the operator's signing key was not misused at witness
    time.
-4. **Accounting completeness** — have all relevant privacy-consuming
-   executions been accounted for?
+4. **Receipt-to-ledger completeness (property B)** — has every accepted
+   receipt left a durable commitment, exactly once?
+   *Guarantee* (mechanised by migrations 022 and 023): receipt ingestion
+   writes a durable OBLIGATION row in the same transaction as the receipt;
+   the authoritative append consumes the obligation in the same transaction
+   that inserts the event. Invariant: at every instant, every accepted
+   receipt durably has EXACTLY ONE of {a ledger event, a pending outbox
+   obligation}. The ledger's `deliver_pending()` drain closes the gap after
+   a crash; delivery and consumption are idempotent and serialised. This is
+   a RELATIONAL guarantee about one PostgreSQL database - it holds as long
+   as that database is durable and the ingestion path is the definer
+   function, not a claim against a hostile database.
+   *Assumption*: the store's honest-service assumption (receipt ingestion
+   is the definer path); PostgreSQL durability; the crash window between
+   this migration and later schema versions fails ingestion closed (a
+   deployment is either pre-outbox without the guarantee or fully upgraded
+   with it - see migration 022's comment).
+5. **Accounting completeness (property D)** — have all relevant
+   privacy-consuming executions been accounted for?
    *Status*: NOT established. The reserve -> execution -> receipt chain
    covers only reserved runs (specifications/ACCOUNTING_COMPLETENESS.md,
-   A3.1). A ledger of receipts proves receipts that EXIST, not receipts
-   that SHOULD exist: the gap between "every receipt in the ledger" and
-   "every privacy-consuming execution has a receipt" is the central open
-   research problem, not a property this tree confers.
-5. **Execution provenance** — did the actual computation obey the authorised
+   A3.1). IMPORTANT DISTINCTION: receipt-to-ledger completeness (property 4)
+   is about receipts the system ACCEPTED; accounting completeness is about
+   executions that SHOULD have produced receipts. Property B is mechanised;
+   property D is the open research problem and is NOT implied by B.
+6. **Execution provenance** — did the actual computation obey the authorised
    privacy mechanism?
    *Status*: NOT established. The ledger commits receipt existence only. It
    cannot establish that an authorised execution actually happened, nor
    that physical training runs are bounded by what the accounting recorded.
+   Neither property B nor property D claims provenance.
 
-A Merkle tree is conventional engineering. A formally justified connection
-between privacy-accounting completeness, authenticated execution evidence
-and externally witnessed transparency would be the distinctive research
-contribution; it is not implemented here.
+A Merkle tree is conventional engineering. Property B is now mechanised
+relationally; the distinctive research contribution would be a formally
+justified connection between authenticated execution evidence (toward
+property D) and externally witnessed transparency; that connection is not
+implemented here.
 
 ## What the ledger proves
 
@@ -158,27 +177,46 @@ post-construction mutation cannot produce events; the authoritative append
 re-derives events from the persisted receipt row. Unsupported event
 versions fail closed, as with receipt protocol versions.
 
-## Appends are authoritative (review 8, P1)
+## Appends are authoritative (reviews 8 and 9)
 
-`Ledger::commit_receipt(receipt_hash)` is the ONLY ledger append:
+Review 9's correction stands first: an atomic LEDGER APPEND is not atomic
+RECEIPT-TO-LEDGER persistence. A receipt was persisted in one transaction
+and its commitment previously appended in a second; a crash between them
+left an accepted receipt with no event and no record of the gap. That gap
+is closed by the durable outbox (review 9 items 1-2), not by the append
+transaction:
 
-1. a transaction-scoped advisory lock keyed on the ledger id serialises
-   concurrent appends (same pattern as receipt ingestion in migration 014);
-2. inside the same transaction the persisted receipt row is re-read, so the
-   event provably derives from a committed receipt — receipt persistence
-   and ledger commitment are atomic while both live in one database, and
-   the durable-outbox alternative is documented as unnecessary for this
-   deployment shape (single PostgreSQL, receipts and ledger co-located):
-   completeness holds because the commitment commits when the transaction
-   commits;
-3. the leaf index is allocated under the lock;
-4. the event is inserted bound to the receipt hash with a
-   UNIQUE (ledger_id, receipt_hash) index: idempotent re-commit returns the
-   existing leaf;
-5. receipts with an unsupported protocol version fail closed at this
-   boundary (version 1 only, matching receipt ingestion and release).
+1. `store_authenticated_receipt` (migration 022) inserts the receipt AND a
+   durable obligation row (`ledger_outbox`) in one transaction: after
+   acceptance, the obligation exists even if the committing process dies
+   before any ledger call.
+2. `Ledger::commit_receipt(receipt_hash)` is the only ledger append and is
+   DB-boundary enforced (migration 023): direct INSERT on ledger_events is
+   revoked from runtime roles; the definer
+   `append_receipt_ledger_event` re-verifies every SQL-checkable binding
+   (the leaf hash is the SHA-256 of the submitted canonical bytes, the bytes
+   carry the version-1 domain prefix and embed the referenced receipt hash,
+   and the referenced receipt exists with protocol version 1); an advisory
+   lock keyed on the ledger id serialises appends before the leaf index is
+   allocated; the UNIQUE (ledger_id, receipt_hash) index makes re-commit
+   idempotent; and the outbox obligation is consumed in the same
+   transaction as the event.
+3. `Ledger::deliver_pending()` drains outstanding obligations recoverably:
+   each delivery is the same idempotent append, so a crash during delivery
+   leaves the obligation and the retry completes it. Racing drains
+   therefore cannot duplicate events - the events table holds exactly one
+   row per receipt per ledger.
+4. Receipts with an unsupported protocol version fail closed at both
+   boundaries (version 1 only, matching receipt ingestion and release).
+5. Canonical event bytes are persisted (`ledger_events.event_canonical`,
+   migration 023): an auditor retrieves and re-hashes the ORIGINAL bytes
+   without reconstructing anything from potentially evolving schemas.
 
-A receipt that was never persisted has no ledger event, by construction.
+Invariant (property B): at every instant, an accepted receipt has exactly
+one of {an event in the designated ledger, a pending obligation}, durably.
+A receipt that was never accepted has no event, by construction; a receipt
+that was accepted but whose event failed to persist STILL has its pending
+obligation.
 
 ## Checkpoints (tree heads)
 
