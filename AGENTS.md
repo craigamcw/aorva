@@ -18,3 +18,13 @@ Every schema change must be validated against both a fresh installation and an e
 ## Authoritative-boundary rule
 
 Never duplicate authoritative database mutations in application-layer fast paths. Every optimisation must preserve the same privilege checks, transaction boundaries and invariants as the normal path: if a SQL definer already performs an operation securely under the installer's role, the application layer may read (for classification or snapshotting) but must route every mutation through that definer, even at the cost of a redundant round trip.
+
+## Race-safe cluster-level role provisioning rule
+
+PostgreSQL roles are cluster-level objects, while migration locks are
+database-local: two concurrent installers can both observe a role absent and
+both attempt CREATE ROLE. The `IF NOT EXISTS (...) THEN CREATE ROLE ...`
+probe is therefore a known race, never acceptable. Every CREATE ROLE in a
+migration uses the established pattern: BEGIN ... CREATE ROLE ... EXCEPTION
+WHEN duplicate_object THEN NULL ... END, followed by an explicit attribute
+verification (e.g. NOLOGIN) that fails closed.

@@ -168,13 +168,25 @@ def main() -> int:
     pool_base = base_url.rsplit("/", 1)[0]
     rt_app = f"aorva_rt_app_{secrets.token_hex(4)}"
     rt_verify = f"aorva_rt_verify_{secrets.token_hex(4)}"
+    rt_auth = f"aorva_rt_auth_{secrets.token_hex(4)}"
+    rt_egress = f"aorva_rt_egress_{secrets.token_hex(4)}"
     pw_app = secrets.token_hex(16)
     pw_verify = secrets.token_hex(16)
+    pw_auth = secrets.token_hex(16)
+    pw_egress = secrets.token_hex(16)
+    # DISTINCT restricted credentials for each SERVICE identity (review 18):
+    # receipt verification, checkpoint authentication and the trusted egress
+    # service hold exactly one authority each (033 stripped the inherited
+    # memberships).
     admin_psql(f"CREATE ROLE {rt_app} LOGIN PASSWORD '{pw_app}' IN ROLE aorva_app")
     admin_psql(f"CREATE ROLE {rt_verify} LOGIN PASSWORD '{pw_verify}' IN ROLE aorva_verify")
-    admin_psql(f"GRANT CONNECT ON DATABASE {db_name} TO {rt_app}, {rt_verify}")
+    admin_psql(f"CREATE ROLE {rt_auth} LOGIN PASSWORD '{pw_auth}' IN ROLE aorva_authenticator")
+    admin_psql(f"CREATE ROLE {rt_egress} LOGIN PASSWORD '{pw_egress}' IN ROLE aorva_egress")
+    admin_psql(f"GRANT CONNECT ON DATABASE {db_name} TO {rt_app}, {rt_verify}, {rt_auth}, {rt_egress}")
     app_url = f"{pool_base}/{db_name}?user={rt_app}&password={pw_app}"
     verify_url = f"{pool_base}/{db_name}?user={rt_verify}&password={pw_verify}"
+    auth_url = f"{pool_base}/{db_name}?user={rt_auth}&password={pw_auth}"
+    egress_url = f"{pool_base}/{db_name}?user={rt_egress}&password={pw_egress}"
 
     # 3. config digest over the canonical training config
     cfg = training_config(noise, epochs, seed)
@@ -363,7 +375,7 @@ def main() -> int:
     run_ledger_cli("ledger-commit", verify_url, "prod-run")
     run_ledger_cli("ledger-checkpoint", verify_url, str(int(time.time()) + 120))
     pub_url = f"{pool_base}/{db_name}?user={rt_app}&password={pw_app}"
-    pub = _publish_stage(pub_url, verify_url, db_url, model_path, artifact)
+    pub = _publish_stage(pub_url, auth_url, egress_url, db_url, model_path, artifact)
     if pub != "delivered":
         raise RuntimeError(f"controlled publication did not deliver: {pub}")
     # Authorisation, disclosure and confirmed delivery are three separate
@@ -385,7 +397,7 @@ def main() -> int:
     # fresh workload runs the chain to an authorised permit, the accounting
     # evidence is revoked by the verifier, and the disclosure must refuse
     # with the artifact still sealed.
-    revoked_verdict = _revocation_stage(pool_base, db_name, out_dir)
+    revoked_verdict = _revocation_stage(pool_base, db_name, auth_url, egress_url, out_dir)
     if revoked_verdict != "refused":
         raise RuntimeError(f"revoked artifact disclosure not refused: {revoked_verdict}")
 
@@ -395,7 +407,7 @@ def main() -> int:
         run_cli("drop", main_url, db_url)
     except RuntimeError as e:
         print(f"cleanup note: {e}")
-    for role in (rt_app, rt_verify):
+    for role in (rt_app, rt_verify, rt_auth, rt_egress):
         try:
             admin_psql(f"DROP ROLE IF EXISTS {role}")
         except RuntimeError as e:
@@ -405,7 +417,7 @@ def main() -> int:
 
 
 
-def _publish_stage(pub_url: str, verify_url: str, db: str, model_path: str, digest: str) -> str:
+def _publish_stage(pub_url: str, auth_url: str, egress_url: str, db: str, model_path: str, digest: str) -> str:
     """Register the model bytes (publish role), authorise/egress/confirm through
     the authenticated verification-boundary interface (the Rust authority)."""
     def psql(sql: str, url: str = pub_url) -> str:
@@ -426,7 +438,7 @@ def _publish_stage(pub_url: str, verify_url: str, db: str, model_path: str, dige
     # single-use permit bound to the receipt hash + checkpoint identity +
     # artifact digest. The pipeline's env carries the operator key as
     # trusted configuration (set in main()).
-    permit = run_ledger_cli("model-authorise", db, "prod-run", digest)
+    permit = run_ledger_cli("model-authorise", auth_url, "prod-run", digest)
     permit = permit.rsplit("permit=", 1)[-1].strip()
     if len(permit) != 64:
         raise RuntimeError(f"unexpected permit encoding: {permit!r}")
@@ -434,12 +446,12 @@ def _publish_stage(pub_url: str, verify_url: str, db: str, model_path: str, dige
     # (disclosure row, consumed permit, transfer_started record) in its own
     # statement BEFORE the bytes cross the boundary; the result carries the
     # exact registered bytes.
-    egress_line = run_ledger_cli("model-egress", db, "prod-run", permit)
+    egress_line = run_ledger_cli("model-egress", egress_url, "prod-run", permit)
     disclosed = egress_line.rsplit("bytes_hex=", 1)[-1].strip()
     if disclosed != weights_hex:
         raise RuntimeError("the controlled interface did not release the exact authorized bytes")
     # The externally acknowledged outcome is a separate audited record.
-    run_ledger_cli("model-confirm", db, "prod-run", permit)
+    run_ledger_cli("model-confirm", egress_url, "prod-run", permit)
     # The DURABLE record proves the commit-before-transfer property: the
     # bytes were only handed out after the authorisation committed.
     transfer = psql(
@@ -450,7 +462,7 @@ def _publish_stage(pub_url: str, verify_url: str, db: str, model_path: str, dige
     return "delivered"
 
 
-def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
+def _revocation_stage(pool_base: str, db_name: str, auth_url: str, egress_url: str, out_dir: str) -> str:
     """A revoked receipt must stop the egress of the actual model."""
     def psql(sql: str, url: str) -> str:
         r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
@@ -573,7 +585,7 @@ def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
     # acceptance record under the trusted operator key).
     weights_hex = weights.hex()
     psql(f"SELECT register_model_checkpoint('revoke-run', '{weights_hex}')", db)
-    permit = run_ledger_cli("model-authorise", db, "revoke-run", digest)
+    permit = run_ledger_cli("model-authorise", auth_url, "revoke-run", digest)
     permit = permit.rsplit("permit=", 1)[-1].strip()
     if len(permit) != 64:
         raise RuntimeError(f"revocation permit not issued: {permit!r}")
@@ -607,7 +619,7 @@ def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
     # path); the definer refuses on the audit-evidence policy and the
     # release policy.
     try:
-        run_ledger_cli("model-egress", db, "revoke-run", permit)
+        run_ledger_cli("model-egress", egress_url, "revoke-run", permit)
     except RuntimeError as e:
         msg = str(e)
         if ("no longer release-eligible" not in msg) and ("CHANGED" not in msg):
