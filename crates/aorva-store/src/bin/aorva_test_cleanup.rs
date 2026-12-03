@@ -73,9 +73,10 @@ async fn main() {
         }
         return;
     }
-    let outcomes = test_resources::sweep_abandoned_test_databases_ex(&pool, include_active, include_active)
-        .await
-        .unwrap_or_default();
+    let outcomes =
+        test_resources::sweep_abandoned_test_databases_ex(&pool, include_active, include_active)
+            .await
+            .unwrap_or_default();
     let removed = outcomes.iter().filter(|o| o.dropped).count();
     for o in &outcomes {
         println!(

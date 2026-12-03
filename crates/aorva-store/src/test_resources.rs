@@ -14,8 +14,7 @@ pub const TEST_DB_PREFIXES: [&str; 3] = ["aorva_l_", "aorva_t_", "aorva_p_"];
 /// Emergency scope: the sweep adds the harness-managed prefixes only when
 /// the caller explicitly accepts active-state destruction (the caller
 /// vouches that nothing owns those resources).
-pub const HARNESS_DB_PREFIXES: [&str; 3] =
-    ["aorva_r_", "aorva_bench_", "aorva_e2e_"];
+pub const HARNESS_DB_PREFIXES: [&str; 3] = ["aorva_r_", "aorva_bench_", "aorva_e2e_"];
 
 pub const TEST_ROLE_PREFIXES: [&str; 3] = ["aorva_it_", "aorva_rt_", "aorva_bench_"];
 
