@@ -3,7 +3,7 @@
 //! checkpoints are persisted with enforced identity; an independent auditor
 //! verifies inclusion and detects appended history.
 
-use aorva_ledger::{leaf_node, verify_inclusion, Ledger, LedgerIdentity, MerkleTree};
+use aorva_ledger::{leaf_node, verify_inclusion, Ledger, LedgerError, LedgerIdentity, MerkleTree};
 use aorva_store::Store;
 use sqlx::Connection;
 
@@ -1367,4 +1367,356 @@ async fn upgrades_with_commitments_in_multiple_ledgers() {
         "E_L(r) + O_L(r) = 1 across multi-ledger history"
     );
     let _ = &store;
+}
+
+/// Review 12 HIGH: runtime ledger operations are refused while the durable
+/// maintenance state marks an incomplete historical recovery. The marker
+/// survives the prepare/commit boundary, so the refusal covers the WHOLE
+/// upgrade window; designation (an admin step of the recovery itself) is
+/// still permitted, and recovery completion restores runtime health.
+#[tokio::test]
+async fn runtime_operations_refused_during_recovery() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    // Simulate the recovery window exactly as prepare leaves it.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ledger_recovery_state ( \
+             id smallint PRIMARY KEY CHECK (id = 1), \
+             state text NOT NULL CHECK (state IN ('healthy', 'preparing')), \
+             updated_at timestamptz NOT NULL DEFAULT now())",
+    )
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_recovery_state(id, state) VALUES (1, 'preparing') \
+         ON CONFLICT (id) DO UPDATE SET state = 'preparing'",
+    )
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // Runtime append refused.
+    let err = ledger.commit_receipt(&seq).await.unwrap_err();
+    match err {
+        LedgerError::MaintenanceWindow(m) => {
+            assert!(m.contains("ledger recovery in progress"), "unexpected: {m}")
+        }
+        other => panic!("expected the maintenance-window refusal, got {other:?}"),
+    }
+    // Checkpoint creation refused the same way.
+    let err = ledger.checkpoint(1_700_000_100).await.unwrap_err();
+    assert!(
+        matches!(err, LedgerError::MaintenanceWindow(_)),
+        "checkpoint must be refused during recovery, got {err:?}"
+    );
+    // Designation (an admin step of the recovery itself) still works.
+    store.designate_ledger("aorva-main").await.unwrap();
+    // Recovery completes: runtime appends are admitted again.
+    sqlx::query("UPDATE ledger_recovery_state SET state = 'healthy' WHERE id = 1")
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+    let idx = ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx, 0, "the append succeeds once the recovery is complete");
+}
+
+/// Review 12 MEDIUM: the idempotent fast path must not leave both a valid
+/// commitment and an outstanding obligation. Placing a redundant obligation
+/// for an already-committed receipt (the unset-designation backfill artifact
+/// of the pre-026 behaviour) and re-committing must consume it in the same
+/// transaction that returns the existing leaf.
+#[tokio::test]
+async fn idempotent_delivery_consumes_surviving_obligation() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let idx = ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx, 0);
+    // The redundant obligation (E = 1 AND O = 1) - the pre-026 state that
+    // the unset-designation backfill could produce.
+    sqlx::query(
+        "INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING",
+    )
+    .bind(&seq)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // The idempotent re-commit must consume it (red-first against the
+    // pre-026 fast path that returned the leaf without consuming).
+    let idx_again = ledger.commit_receipt(&seq).await.unwrap();
+    assert_eq!(idx_again, 0, "the fast path keeps the original leaf");
+    let (obligations,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1")
+            .bind(&seq)
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(obligations, 0, "E = 1 AND O = 1 must be impossible");
+}
+
+/// Review 12 LOW: cross-language canonicalisation vectors. The SQL definer
+/// reconstructs the expected canonical bytes with to_json escaping; Rust
+/// generates them with serde_json. Parity must hold byte-for-byte (hex
+/// strings, no text-collation semantics) for Unicode, control characters,
+/// backslashes, tabs, newlines, quotes and non-ASCII workload identifiers.
+#[tokio::test]
+async fn canonicalisation_vectors_across_languages() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let _ = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator.clone(),
+        },
+    )
+    .unwrap();
+    let vectors: Vec<(&str, &str)> = vec![
+        // (label, job id)
+        ("control character", "job\u{0001}ctl"),
+        ("backslash", "job\\slash"),
+        ("tab", "job\ttab"),
+        ("newline", "job\nnewline"),
+        ("quote", "job\"quoted"),
+        ("non-ascii", "ümläut-😀-идентификатор"),
+        ("combining marks", "e\u{0301}clair-actif"),
+    ];
+    for (idx, (label, job_id)) in vectors.into_iter().enumerate() {
+        // Auth ids are globally unique: one per vector.
+        let auth = format!("vec-auth-{idx}");
+        let token = hex32(0x40 + idx as u8);
+        sqlx::query(
+            "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
+             VALUES ($1, 'population-v1', $2, 'policy-a', 8000000000, 6000000000000, 'committed', $3, $4, $5)",
+        )
+        .bind(job_id)
+        .bind(CFG)
+        .bind(ART)
+        .bind(&auth)
+        .bind(&token)
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+             VALUES ($1, 'committed', $2, 8000000000, 6000000000000)",
+        )
+        .bind(job_id)
+        .bind(ART)
+        .execute(store.pool_ref())
+        .await
+        .unwrap();
+        let seq = record_receipt(
+            &store,
+            &verifier_key,
+            job_id,
+            ART,
+            &auth,
+            &token,
+            1_700_000_000u64 + idx as u64,
+        )
+        .await;
+        let got = ledger.commit_receipt(&seq).await;
+        let leaf_index = match got {
+            Ok(i) => i,
+            Err(e) => {
+                panic!("vector {label} ({job_id}) was accepted by Rust but refused by SQL: {e:?}")
+            }
+        };
+        // Vectors commit in loop order, so the leaf index IS the position.
+        assert_eq!(
+            leaf_index, idx as u64,
+            "vector {label}: sequential leaf allocation"
+        );
+
+        // Byte-for-byte parity: the stored canonical bytes (hex, compared
+        // without collation) equal the Rust recomputation of the same event.
+        let (stored_canonical, stored_leaf): (String, String) = sqlx::query_as(
+            "SELECT event_canonical, leaf_payload FROM ledger_events \
+             WHERE ledger_id = 'aorva-main' AND leaf_index = $1",
+        )
+        .bind(leaf_index as i64)
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+        let event = aorva_ledger::LedgerEvent::new(
+            job_id,
+            ART,
+            &seq,
+            1,
+            1_700_000_000u64 + idx as u64,
+            "receipt-recorded",
+        )
+        .unwrap();
+        assert_eq!(
+            stored_leaf,
+            event
+                .leaf_payload()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "vector {label}: leaf payload parity"
+        );
+        assert_eq!(
+            stored_canonical,
+            event
+                .canonical_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "vector {label}: canonical bytes parity"
+        );
+    }
+    // The designated invariant holds for every vector receipt.
+    let (violations,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verification_receipt r \
+         WHERE r.protocol_version = 1 AND r.receipt_hash IS NOT NULL \
+           AND COALESCE((SELECT COUNT(*) FROM ledger_events e \
+              WHERE e.receipt_hash = r.receipt_hash \
+                AND e.ledger_id = 'aorva-main'), 0) \
+           + COALESCE((SELECT COUNT(*) FROM ledger_outbox o \
+              WHERE o.receipt_hash = r.receipt_hash), 0) <> 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(violations, 0, "canonicalisation vectors keep the invariant");
+}
+
+/// Review 12 MEDIUM: designation reconciles obligations transactionally at
+/// first configuration. A receipt already committed to the LATER-designated
+/// ledger gets its redundant obligation removed; receipts lacking a
+/// commitment there gain one - E_L(r) + O_L(r) = 1 from the first
+/// configuration onward.
+#[tokio::test]
+async fn designation_reconciliation_settles_historical_obligations() {
+    let (store,) = connect_fresh().await;
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    // Receipt A: committed to the to-be-designated ledger; receipt B: no
+    // commitment anywhere.
+    let seq_committed = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let seq_open = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_100,
+    )
+    .await;
+    // Receipt A's commitment exists in the to-be-designated ledger as a
+    // v20-era historical row (planted through the definer-free shape the
+    // pre-023 implementation wrote); receipt B has none.
+    let event_a = aorva_ledger::LedgerEvent::new(
+        "job1",
+        ART,
+        &seq_committed,
+        1,
+        1_700_000_000,
+        "receipt-recorded",
+    )
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_events(ledger_id, leaf_index, leaf_payload, receipt_hash, event_canonical) \
+         VALUES ('aorva-main', 0, $1, $2, $3)",
+    )
+    .bind(event_a.leaf_payload().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    .bind(&seq_committed)
+    .bind(event_a.canonical_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // Both carry the pre-026 artifact obligations (unset-designation backfill).
+    sqlx::query(
+        "INSERT INTO ledger_outbox(receipt_hash) SELECT $1 UNION ALL SELECT $2 \
+         ON CONFLICT (receipt_hash) DO NOTHING",
+    )
+    .bind(&seq_committed)
+    .bind(&seq_open)
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    // First designation reconciles: the redundant obligation is removed, the
+    // missing one stays.
+    store.designate_ledger("aorva-main").await.unwrap();
+    let (obligation_committed, obligation_open): (i64, i64) = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1), \
+           (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $2)",
+    )
+    .bind(&seq_committed)
+    .bind(&seq_open)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        obligation_committed, 0,
+        "the redundant obligation is removed at designation"
+    );
+    assert_eq!(
+        obligation_open, 1,
+        "the open receipt keeps exactly one obligation"
+    );
+    // Idempotent designation: no second reconciliation.
+    store.designate_ledger("aorva-main").await.unwrap();
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
 }

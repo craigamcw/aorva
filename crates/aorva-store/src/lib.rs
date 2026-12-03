@@ -257,6 +257,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
             "../../../storage/migrations/025_structural_validation_and_scoped_backfill.sql"
         ),
     ),
+    (
+        26,
+        include_str!(
+            "../../../storage/migrations/026_durable_maintenance_and_designation_reconciliation.sql"
+        ),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -560,32 +566,19 @@ impl Store {
         if ledger_id.is_empty() || ledger_id.len() > 128 {
             return Err(Error::Invalid);
         }
-        let inserted: Result<(i16,), sqlx::Error> = sqlx::query_as(
-            "INSERT INTO ledger_designation(id, ledger_id) VALUES (1, $1) \
-             ON CONFLICT (id) DO NOTHING \
-             RETURNING id",
-        )
-        .bind(ledger_id)
-        .fetch_one(&self.pool)
-        .await;
-        match inserted {
-            Ok(_) => Ok(()),
-            Err(sqlx::Error::RowNotFound) => {
-                // A designation already exists: identical is fine, divergent
-                // is refused.
-                let current: (String,) =
-                    sqlx::query_as("SELECT ledger_id FROM ledger_designation WHERE id = 1")
-                        .fetch_one(&self.pool)
-                        .await
-                        .map_err(|e| Error::Db(e.to_string()))?;
-                if current.0 == ledger_id {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid)
-                }
-            }
-            Err(e) => Err(Error::Db(e.to_string())),
-        }
+        // Migration 026 supersedes the bare designation INSERT with a
+        // reconciling definer: the obligation set is settled transactionally
+        // at first configuration (redundant obligations removed, missing
+        // ones created), and designation is refused while an incomplete
+        // historical recovery is in progress. Identical re-designation is
+        // the idempotent no-op (false return); divergence is refused.
+        let fresh: (bool,) = sqlx::query_as("SELECT designate_ledger($1)")
+            .bind(ledger_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Db(e.to_string()))?;
+        let _ = fresh;
+        Ok(())
     }
 
     /// Reserve a workload budget. Idempotent on identical (job, config, budget).

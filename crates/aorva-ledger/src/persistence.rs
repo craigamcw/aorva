@@ -43,6 +43,10 @@ pub enum LedgerError {
     NotAppended(String),
     UnknownReceipt,
     UnsupportedReceiptVersion,
+    /// Refused while the durable historical-recovery state is not healthy
+    /// (migration 026): runtime appends and checkpoints must not touch the
+    /// ledger tree during an incomplete historical upgrade.
+    MaintenanceWindow(String),
 }
 
 impl std::fmt::Display for LedgerError {
@@ -54,7 +58,33 @@ impl std::fmt::Display for LedgerError {
             LedgerError::UnsupportedReceiptVersion => {
                 write!(f, "ledger ingestion: unsupported receipt protocol version")
             }
+            LedgerError::MaintenanceWindow(m) => write!(f, "ledger maintenance: {m}"),
         }
+    }
+}
+
+/// Durable maintenance-state guard (review 12 HIGH, migration 026): runtime
+/// ledger operations refuse while an incomplete historical recovery is in
+/// progress. The marker persists ACROSS the prepare/complete transaction
+/// boundary, so the guard covers the whole upgrade window, not just the
+/// individual transactions. Older (pre-026) runtimes do not read this
+/// marker; the documented procedure requires quiescing them before the
+/// upgrade begins.
+async fn ensure_recovery_healthy(executor: impl sqlx::PgExecutor<'_>) -> Result<(), LedgerError> {
+    match sqlx::query_as::<_, (String,)>("SELECT state FROM ledger_recovery_state WHERE id = 1")
+        .fetch_optional(executor)
+        .await
+    {
+        Ok(Some((s,))) if s == "healthy" => Ok(()),
+        Ok(Some((s,))) => Err(LedgerError::MaintenanceWindow(format!(
+            "ledger recovery in progress (maintenance state {s}); \
+             append and checkpoint operations are refused until restoration completes"
+        ))),
+        Ok(None) => Ok(()),
+        // A pre-026 database has no recovery marker at all: the relation
+        // itself is missing, which is healthy by absence (SQLSTATE 42P01).
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => Ok(()),
+        Err(e) => Err(LedgerError::Sql(e.to_string())),
     }
 }
 
@@ -118,6 +148,9 @@ impl Ledger {
             .begin()
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        // Durable maintenance state (review 12 HIGH): refuse while an
+        // incomplete historical recovery is in progress.
+        ensure_recovery_healthy(&mut *tx).await?;
         // Idempotency: an already-committed receipt keeps its leaf.
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT leaf_index FROM ledger_events \
@@ -129,6 +162,18 @@ impl Ledger {
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
         if let Some((leaf,)) = existing {
+            // Review 12 MEDIUM: the idempotent fast path must not leave both
+            // a valid commitment and an outstanding obligation - consume the
+            // redundant obligation in the same transaction that proves the
+            // commitment.
+            sqlx::query("DELETE FROM ledger_outbox WHERE receipt_hash = $1")
+                .bind(receipt_hash)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| LedgerError::Sql(e.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|e| LedgerError::Sql(e.to_string()))?;
             return Ok(leaf as u64);
         }
         // The authoritative source: the persisted receipt row itself,
@@ -246,6 +291,9 @@ impl Ledger {
     /// policy: they are never rewritten or re-signed, and the NULL columns
     /// keep them distinguishable (review 10, P0).
     pub async fn checkpoint(&self, signed_at: u64) -> Result<LedgerCheckpoint, LedgerError> {
+        // Durable maintenance state (review 12 HIGH): checkpoint creation is
+        // refused during an incomplete historical recovery.
+        ensure_recovery_healthy(&self.pool).await?;
         let events = self
             .events()
             .await
@@ -443,6 +491,26 @@ pub async fn prepare_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize,
     if populated == 0 {
         return Ok(0);
     }
+    // Durable maintenance state (review 12 HIGH): the marker is set INSIDE
+    // this transaction and survives its commit, so runtime appends and
+    // checkpoints stay refused across the whole upgrade - migrations install
+    // between prepare and complete.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ledger_recovery_state ( \
+             id smallint PRIMARY KEY CHECK (id = 1), \
+             state text NOT NULL CHECK (state IN ('healthy', 'preparing')), \
+             updated_at timestamptz NOT NULL DEFAULT now())",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO ledger_recovery_state(id, state) VALUES (1, 'preparing') \
+         ON CONFLICT (id) DO UPDATE SET state = 'preparing', updated_at = now()",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
     let rows: Vec<hist::SourceRow> = sqlx::query_as(
         "SELECT e.receipt_hash, r.job_id, r.evidence_digest, r.seq, e.leaf_payload, \
                 e.leaf_index, EXTRACT(EPOCH FROM r.verified_at)::bigint AS epoch, e.ledger_id \
@@ -576,6 +644,25 @@ pub async fn complete_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize
             .await
             .map_err(|e| LedgerError::Sql(e.to_string()))?;
     if !has_scratch {
+        // Defensive: a stale 'preparing' marker with no scratch table means
+        // the procedure finished (or never had rows); restore runtime health
+        // so the ledger is not wedged (review 12 HIGH).
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ledger_recovery_state ( \
+                 id smallint PRIMARY KEY CHECK (id = 1), \
+                 state text NOT NULL CHECK (state IN ('healthy', 'preparing')), \
+                 updated_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO ledger_recovery_state(id, state) VALUES (1, 'healthy') \
+             ON CONFLICT (id) DO UPDATE SET state = 'healthy', updated_at = now()",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LedgerError::Sql(e.to_string()))?;
         return Ok(0);
     }
     // Designation-scoped restoration: the obligation of a restored event is
@@ -630,6 +717,24 @@ pub async fn complete_populated_v20_upgrade(pool: &sqlx::PgPool) -> Result<usize
         .execute(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    // The historical upgrade is complete: restore runtime health atomically
+    // with the restoration (review 12 HIGH).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ledger_recovery_state ( \
+             id smallint PRIMARY KEY CHECK (id = 1), \
+             state text NOT NULL CHECK (state IN ('healthy', 'preparing')), \
+             updated_at timestamptz NOT NULL DEFAULT now())",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO ledger_recovery_state(id, state) VALUES (1, 'healthy') \
+         ON CONFLICT (id) DO UPDATE SET state = 'healthy', updated_at = now()",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Sql(e.to_string()))?;
     tx.commit()
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
