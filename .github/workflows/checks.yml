@@ -29,11 +29,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      # Required integration tests must actually run: the store suite and
-      # every workspace suite report as ok, none skipped by a missing URL.
+      # Required integration tests must actually run: the store suite reports
+      # ok, every test in the file ran, and none were skipped by a missing URL.
+      # The expected count is read from the test binary so this guard cannot
+      # drift with the suite.
       - run: |
-          output=$(DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1)
-          echo "$output" | grep -F "test result: ok. 17 passed"
+          expected=$(cargo test -p aorva-store --test store -- --list 2>/dev/null | grep -c ': test$' || true)
+          output=$(DATABASE_URL=postgres://postgres:***@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1)
+          echo "$output"
+          echo "$output" | grep -F "test result: ok. ${expected} passed; 0 failed"
           if echo "$output" | grep -q "skipping live-store test"; then
             echo "database integration tests silently skipped"; exit 1
           fi

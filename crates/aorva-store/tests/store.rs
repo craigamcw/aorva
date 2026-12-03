@@ -1925,11 +1925,12 @@ async fn replay_cannot_undo_revocation() {
         .unwrap();
     assert!(!elig().await, "revocation blocks release");
 
-    // REPLAY the pass byte-for-byte: refused by the unique receipt hash, and
-    // release stays blocked.
+    // REPLAY the pass byte-for-byte: refused (by the unique receipt hash when
+    // its timestamp ties the ledger, by monotonicity when a later revocation
+    // has already advanced the clock), and release stays blocked.
     let err = s.record_signed_receipt(&pass_envelope).await.unwrap_err();
     assert!(
-        matches!(err, aorva_store::Error::Db(_)),
+        matches!(err, aorva_store::Error::Db(_) | aorva_store::Error::Invalid),
         "replayed receipt must be refused, got {err:?}"
     );
     assert!(!elig().await, "replay cannot undo revocation");
