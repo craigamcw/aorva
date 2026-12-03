@@ -33,14 +33,16 @@ Five independent state dimensions, as of review 15 (the publication dimension re
      attempt records its allowed/denied outcome INDEPENDENTLY of the
      historical decision (review 14 P0): a refused repeat and a
      wrongly-authorised repeat can no longer leave the same state.
-  5. Artifact EGRESS (review 15 P1): per workload, none / authorised /
-     egress / delivered - an explicit AUTHORISATION POINT (prior decision
-     AND current eligibility issue a single-use permit), an interruptible
-     delivery whose EGRESS re-checks CURRENT eligibility (a revocation
-     landing between authorisation and delivery blocks the bytes), external
-     delivery confirmation as a separate record, and a crash that aborts to
-     none with the bytes still sealed. Only egress and delivered mean the
-     artifact is outside controlled storage; both are irreversible.
+  5. Artifact EGRESS (review 15 P1, review 16 correction): per workload,
+     none / authorised / egress / potentially_disclosed / delivered - an
+     explicit AUTHORISATION POINT (prior decision AND current eligibility
+     issue a single-use permit), an interruptible delivery whose EGRESS
+     re-checks CURRENT eligibility (a revocation landing between
+     authorisation and delivery blocks the bytes), external delivery
+     confirmation as a separate record, and an interruption that resolves
+     CONSERVATIVELY to potentially_disclosed (absence of an acknowledgement
+     NEVER implies absence of disclosure). egress, potentially_disclosed
+     and delivered all mean the artifact may be outside; all irreversible.
 
 The FUSED atomic transition is RECEIPT ACCEPTANCE + OBLIGATION CREATION
 (migration 022: one transaction), NOT accounting settlement plus receipt
@@ -117,9 +119,14 @@ E_O = {
 #   authorised  the authorisation point CURRENTLY ELIGIBLE -> permit issued
 #   egress      the artifact bytes actually left controlled storage
 #   delivered   the egress was externally confirmed
-# Only egress and delivered mean the artifact is outside; a crash between
-# authorisation and egress aborts to none, and the bytes stayed sealed.
-EGRESS = ("none", "authorised", "egress", "delivered")
+#   potentially_disclosed  the transfer was interrupted: the bytes MAY have
+#               been exposed (review 16 - the CONSERVATIVE resolution: the
+#               absence of an acknowledgement NEVER implies the absence of
+#               disclosure; the disclosure obligation survives)
+# egress, potentially_disclosed and delivered all mean the artifact may be
+# outside (irreversible); a crash AFTER the durable transfer_started record
+# is potentially_disclosed, never "nothing happened".
+EGRESS = ("none", "authorised", "egress", "potentially_disclosed", "delivered")
 
 # Abstract release-request bindings (review 13 P1): the five concrete
 # bindings (artifact, configuration, policy, authorisation, evidence) are
@@ -232,9 +239,10 @@ def labels(state):
             # P7's abort-to-obligation).
             yield ("publish_egress", i)
             yield ("publish_abort", i)
-        elif eg == "egress":
-            # Confirmed external delivery is a separate record (030), NOT the
-            # moment at which the artifact becomes disclosed.
+        elif eg in ("egress", "potentially_disclosed"):
+            # Confirmed external delivery is a separate record: the outcome
+            # of an interrupted transfer can also be established later
+            # (potentially_disclosed -> delivered when acknowledged).
             yield ("confirm_delivery", i)
     for i, r in enumerate(receipts):
         if r[3] == "pending":
@@ -290,7 +298,7 @@ def check_pre(label, state):
     if kind == "publish_abort":
         return published[label[1]] == "authorised"
     if kind == "confirm_delivery":
-        return published[label[1]] == "egress"
+        return published[label[1]] in ("egress", "potentially_disclosed")
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -500,17 +508,18 @@ def apply(label, state):
         )
     if kind == "publish_abort":
         i = label[1]
-        # Interrupted delivery: the process died between the authorisation
-        # point and the artifact transfer. NOTHING left controlled storage;
-        # the interruption aborts the whole attempt to none (the persistent
-        # analogue of P7's abort-to-obligation); the attempt-outcome record
-        # is untouched (a crash neither allows nor denies).
+        # Review 16 CONSERVATIVE interrupted-transfer semantics: a crash
+        # after the durable transfer_started record means the bytes MAY have
+        # crossed - the outcome is potentially_disclosed and the disclosure
+        # obligation survives. (The 030-era "abort to none" was precisely
+        # the defect: it treated absence of an acknowledgement as absence
+        # of disclosure.) The attempt-outcome record is untouched.
         return (
             states,
             frozen,
             receipts,
             released,
-            published[:i] + ("none",) + published[i + 1 :],
+            published[:i] + ("potentially_disclosed",) + published[i + 1 :],
             attempts,
         )
     if kind == "confirm_delivery":
@@ -760,17 +769,21 @@ def check_post(label, before, after):
         # Interrupted delivery: the artifact STAYED sealed (this is the
         # interrupted-delivery analogue of P7) and the attempt outcome is
         # untouched (a crash neither allows nor denies).
-        assert apublished[i] == "none" and bpublished[i] == "authorised", (
-            "an interrupted publication must abort to sealed: no egress "
-            "without the byte transfer"
+        assert apublished[i] == "potentially_disclosed" and bpublished[i] == "authorised", (
+            "an interrupted transfer must resolve to potentially_disclosed: "
+            "the disclosure obligation survives interruption"
         )
         assert aattempts == battempts, (
             "an interrupted publication must not record an attempt outcome"
         )
     if kind == "confirm_delivery":
         i = label[1]
-        assert apublished[i] == "delivered" and bpublished[i] == "egress", (
-            "confirmed delivery records only after the actual egress"
+        assert apublished[i] == "delivered", (
+            "confirmed delivery resolves to the delivered record only"
+        )
+        assert bpublished[i] in ("egress", "potentially_disclosed"), (
+            "the external acknowledgement records only after the durable "
+            "transfer_started fact"
         )
     if kind == "timeout":
         i = label[1]
@@ -823,11 +836,11 @@ def invariants(state, indep):
     # publish gate and postcondition).
     for j, pub in enumerate(published):
         assert pub in EGRESS, f"unknown egress state {pub!r}"
-        # Only egress and delivered mean the artifact is OUTSIDE controlled
-        # storage; both must be downstream of a prior authorised DECISION
-        # (the release flag is terminal) and of a settled workload. An
+        # egress, potentially_disclosed and delivered all mean the artifact
+        # MAY be outside controlled storage (irreversible, downstream of a
+        # prior authorised DECISION - the release flag is terminal). An
         # 'authorised' permit alone does NOT move the artifact.
-        if pub in ("egress", "delivered"):
+        if pub in ("egress", "potentially_disclosed", "delivered"):
             assert released[j], (
                 "an artifact outside controlled storage must have a prior "
                 "authorised release decision"
