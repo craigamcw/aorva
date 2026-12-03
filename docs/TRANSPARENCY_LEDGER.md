@@ -372,42 +372,78 @@ timestamp.
   and the receipt re-read share one transaction, so no append can interleave
   a stale index (the pre-020 unchecked COALESCE(MAX)+1 could collide).
 
-## Controlled artifact publication (review 14 prototype)
+## Controlled artifact publication (reviews 14-15)
 
 The release decision now enforces against ACTUAL bytes instead of staying
 advisory. Controlled storage, the publication authority and the disclosure
-event are three new enforcement objects (migration 029); the publication
+event are three new enforcement objects (migration 029; migration 030
+corrects the artifact boundary per the fifteenth review); the publication
 authority group `aorva_publish` gains NO table privileges - it may only
-execute the three definers (`register_artifact`, `request_publication`,
-`record_disclosure`).
+execute the definers.
 
-The flow, with the semantics the reviewer specified:
+**Review 15 correction - two checkpoint pathways.** The fifteenth review
+identified that migration 029 had confused two fundamentally different
+objects. A MODEL CHECKPOINT is the actual trained machine-learning model
+weights, tensors or parameters serialised into a file (`.safetensors` and
+`.pt` shapes; the Opacus pipeline `torch.save`s the trained
+`state_dict`); a MERKLE LEDGER CHECKPOINT is tree root, size, ledger
+identity, timestamp and signed commitment. The ledger checkpoint is
+supporting audit evidence; the trained model checkpoint is the protected
+artifact. Migration 029 required submitted bytes to match a ledger
+checkpoint payload - a useful demonstration of database-mediated
+authorisation, but publication of the WRONG object. Migration 030 corrects
+this without touching the published 029 (published migrations are
+immutable): `register_model_checkpoint` registers the actual model bytes
+by digest, `request_model_publication` binds requested == authoritative ==
+registered and requires explicit receipt INCLUSION, and
+`record_model_disclosure` TRANSFERS the bytes.
 
-1. `register_artifact(bytes)`: the bytes are accepted ONLY when they are
-   exactly the canonical payload of a persisted, signed protocol-1
-   checkpoint - unverified artifacts cannot enter controlled storage, and
-   the recorded digest is the SHA-256 of the exact bytes.
-2. `request_publication(job, artifact_hash)`: the release policy is
-   evaluated AT THE AUTHORISATION POINT against current state; the artifact
-   is then bound to authenticated execution evidence by requiring a
-   designated-ledger checkpoint (protocol 1) whose canonical payload hashes
-   to the artifact digest AND whose tree covers the job's committed
-   receipt-hash leaves. A single-use permit (unique token, consumed flag)
-   is issued; concurrent requests serialise per job and idempotently share
-   one permitted decision.
-3. `record_disclosure(job, permit, by)`: CONSUMES the permit (single-use,
-   concurrent-safe) and re-checks CURRENT eligibility at the disclosure
-   point - a REVOCATION stands: a not-yet-published artifact cannot leave
-   controlled storage after a revocation. Decision and disclosure are
-   recorded separately; publication means a disclosure row exists.
+The corrected flow (migration 030):
 
-Property (publication safety, review 14 P0): Published(j) holds only if, at
-the disclosure moment, the workload satisfied the full release predicate
-(current eligibility, bindings, an effective passing receipt, an unfrozen
-domain) on the exact artifact bytes whose digest was recorded, bound to the
-workload's committed ledger evidence. The model states the same property
-over the abstract state machine (P8e/P8f mutants; the publication gate is
-the release policy re-evaluated, not a historical decision).
+1. `register_model_checkpoint(job, bytes)`: the digest binds to the
+   workload's authoritative settled artifact digest - registered bytes MUST
+   equal the bytes the accounting evidence settles; unverified artifacts
+   cannot enter and substituted bytes cannot bind elsewhere.
+2. `request_model_publication(job, artifact_hash)`: the AUTHORISATION
+   POINT requires requested == authoritative == registered, re-hashes the
+   stored bytes, evaluates the release policy AT the authorisation point,
+   and requires the effective passing receipt to be committed to the
+   designated ledger under a covering protocol-1 checkpoint (existence and
+   coverage - no vacuous aggregate that permits any tree size over an
+   empty history). A single-use, independently identified permit with a
+   15-minute expiry is issued from the core PG16 CSPRNG (two UUIDv4s).
+3. `record_model_disclosure(job, permit, by)`: CONSUMES the permit
+   (single-use, concurrent-safe, EXPIRY enforced at use) and re-checks
+   CURRENT eligibility at the disclosure point; it RETURNS the registered
+   model bytes - the controlled interface is an actual ARTIFACT TRANSFER,
+   not a claimed-disclosure row. `confirm_model_delivery` records the
+   separate external-acknowledgement receipt. Authorisation, committed
+   disclosure and confirmed delivery remain three distinct records.
+
+Revocation, freeze and publication share ONE authorisation boundary (030
+supersedes receipt ingestion and workload transitions to take the same
+per-job publication lock), so consumed-before-revocation and
+revocation-before-disclosure are both well-defined; the ledger integration
+tests prove the interleaving deterministically with a lock timeout.
+
+Checkpoint signatures are verified against the trusted ledger operator key
+in the Rust publication authority (`authorise_model_publication`) - the
+persistence of a checkpoint row is NOT proof of its authenticity. The 029
+`register_artifact`/`request_publication`/`record_disclosure` definers
+remain for historical compatibility: they are superseded by the 030
+model-byte path and their artifact-registration rule (bytes == ledger
+checkpoint payload) is its documented HISTORICAL LIMITATION - the 029
+interface publishes only the transparency payload and never trained model
+weights (see also the boundary note below).
+
+Property (publication safety, review 14 P0, remapped review 15 P1): the
+artifact BYTES leave controlled storage only at an egress moment when the
+workload is CURRENTLY release-eligible (the delivery re-check) after a
+prior authorised decision; an interrupted delivery aborts with the bytes
+still sealed; a revocation blocks any not-yet-egressed artifact and cannot
+undo an egress that already happened. The model's P9 now tracks
+none/authorised/egress/delivered per workload; the mutation battery stays
+at ten.
 
 Bypasses OUTSIDE the trusted storage boundary (named, per the review):
 
@@ -423,10 +459,11 @@ Bypasses OUTSIDE the trusted storage boundary (named, per the review):
 3. Receiving the artifact beyond the database (the party the publication
    authority hands the bytes to) is outside this boundary; the disclosure
    row records the authority's act, not the receiver's handling.
-4. Nothing here is an end-to-end differential-privacy claim: the published
-   artifact in this prototype is a transparency checkpoint, not trained
-   model weights. Whether the training mechanism behind those events
-   actually delivered the promised privacy remains out of scope.
+4. Nothing here is an end-to-end differential-privacy claim: the CORRECTED
+   030 boundary publishes the actual serialised model weights, but whether
+   the training mechanism behind the accounting events actually delivered
+   the promised privacy remains out of scope. The 029 interface (kept for
+   historical compatibility) publishes only ledger-checkpoint payloads.
 5. Checkpoint WRITES remain available to the verification database role
    under the documented trusted-service assumption (review 14): splitting
    checkpoint signing from receipt verification into its own identity is

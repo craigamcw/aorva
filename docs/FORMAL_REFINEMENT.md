@@ -40,6 +40,10 @@ each mapping row; the two layers are complementary.
 | `retry(i)` -> no-op, consuming any redundant obligation | the idempotent (ledger_id, receipt_hash) fast path returns the existing leaf and consumes a surviving obligation in the same transaction | ledger integration `idempotent_delivery_consumes_surviving_obligation` |
 | `wrong_ledger(i)` -> refused, no-op | the definer compares `p_ledger` with `ledger_designation` before anything else | ledger integration `wrong_ledger_cannot_consume_the_obligation`; store suite privilege assertions |
 | `release(job)` attempt -> released only when eligible | `release_check(job, artifact, cfg, policy_version)` (migration 004): committed, matching digests, a passing receipt, unfrozen domain; refused otherwise | store suite release tests; the model's P8 checks eligibility AT the attempt moment |
+| `publish_authorise(job)` attempt -> the AUTHORISATION POINT | `request_model_publication(job, artifact_hash)` (migration 030): three-way digest binding (requested == authoritative == registered), stored-bytes re-hash, release_check AT the point, explicit receipt inclusion under a covering protocol-1 checkpoint, single-use expiring permit | ledger integration `controlled_model_publication_egress_and_binding`, `requested_digest_must_equal_authoritative_artifact_digest`, `permits_expire_and_rotate`, `forged_checkpoint_signature_refused_at_authorisation` |
+| `publish_egress(job)` -> the ACTUAL EGRESS (bytes leave) | `record_model_disclosure(job, permit, by)` (migration 030): permits consumed single-use + expiry enforced, CURRENT eligibility re-checked under the shared publication lock, RETURNS the registered model bytes; a parallel Rust `authorise_model_publication` verifies covering checkpoint signatures against the trusted operator key | ledger integration `controlled_model_publication_egress_and_binding` (byte equality), `revoked_artifact_blocked_at_disclosure`, `revocation_and_disclosure_share_one_concurrency_boundary`; example pipeline negative control (revoked artifact refused) |
+| `publish_abort(job)` -> interrupted delivery, bytes stay sealed | a crash between the authorisation point and the byte transfer aborts the transaction; the permit is abandoned and the artifact never left | model `publish_abort` postcondition (no egress without the transfer); implementation analogues covered by the permit expiry/rotation tests |
+| `confirm_delivery(job)` -> external acknowledgement record | `confirm_model_delivery(job, digest, by, reference)` (migration 030): separate confirmed-external-delivery record, refusal without an actual disclosure | example pipeline confirmed-delivery assertion (restricted session) |
 | designation (trusted admin only) | `designate_ledger(ledger)` definer (026, superseding 024's bare INSERT): reconciles the obligation set transactionally at first configuration; migration 027 revokes aorva_app/aorva_verify and restricts EXECUTE to the dedicated NOLOGIN group aorva_admin (trust root from trusted configuration, never from the reconciliation request) | ledger integration `designation_reconciliation_settles_historical_obligations`, `unauthorised_designation_refused_for_application_roles` |
 | migration backfill (024, corrected by 025) | obligations for eligible accepted receipts at upgrade time | ledger `historical_receipts_gain_backfilled_obligations` incl. invariant sweep |
 | historical recovery (prepare / install / complete) | the documented populated-database procedure with a DURABLE maintenance-state marker (026): runtime appends and checkpoints refused across the ENTIRE window; restoration with original indices | store suite `populated_v20_upgrades_via_documented_repair` incl. the multi-ledger variant; ledger integration `runtime_operations_refused_during_recovery` |
@@ -85,27 +89,55 @@ property:
 | P8b | stale-pass reinstatement (arrival-order gate) | stale-pass moment-check or the review-14 denial check ("a denial must not hide an authorisation") |
 | P8c | missing binding check (A ignored) | binding moment-check ("mismatched release request") or the outcome check ("recorded allowed without current eligibility") |
 | P8d | incorrect repeated release decision after a revocation (arrival-order gate ignoring revocations, publishing the artifact) | release postcondition: "a release decision cannot publish the artifact" |
-| P8e | publication after revocation (publish gate drops current eligibility) | publish postcondition: "publication requires current eligibility" |
+| P8e | egress after revocation (the delivery gate drops the current-eligibility re-check; review 15 P1 object correction) | publish_egress postcondition: "publication requires current eligibility" |
 | P8f | incorrectly authorised repeated release request (outcome recorded allowed while ineligible) | release moment-postcondition: "a release attempt is recorded allowed without current eligibility" |
 
 A clean run reports the state space and `10/10` detected; any escape fails
 the model gate in CI.
 
-## The publication-safety property (P9, review 14)
+## The publication-safety property (P9, review 14, remapped review 15)
 
-Published(j) holds only if, at the moment the artifact left controlled
-storage, the workload satisfied the FULL release predicate CURRENTLY - C,
-the abstract binding match, an effective passing receipt, an unfrozen
-domain - on the exact recorded artifact. Two consequences, both modelled
-and implemented: historical authorisation alone is NOT an indefinitely
-reusable publication capability (a revocation blocks any not-yet-published
-artifact), and a revocation cannot undo a disclosure that already happened
-(publication is irreversible). Every release and publication attempt's
-allowed/denied outcome is recorded and checked independently of the
-historical decision, so a refused repeat and a wrongly-authorised repeat
-can no longer leave the same state.
+The fifteenth review corrected the P9 SUBJECT: publication safety applies
+to the ACTUAL ARTIFACT EGRESS - the trained ML model weights leaving
+controlled storage - not to the existence of a disclosure database row.
+Review 14 had correctly established the POLICY (a revocation prevents a
+future disclosure without pretending to undo one that already happened);
+review 15 added the object correction (a model checkpoint is the serialised
+trained weights; the Merkle ledger checkpoint is supporting audit
+evidence), the authorisation point, the interrupted delivery and the
+confirmed delivery.
 
-The implementation enforces the same semantics in the migration-029
-definers: the permit is single-use, eligibility is re-checked at the
-disclosure point, and concurrent publication requests serialise per job
-with one shared permitted decision.
+The model's publication dimension is now `none / authorised / egress /
+delivered` per workload:
+
+- `publish_authorise` is the AUTHORISATION POINT: an allowed attempt
+  requires a prior authorised release decision AND current eligibility and
+  issues a single-use permit; the permit itself does NOT move the artifact
+  (the authorisation record, the committed disclosure record and the
+  confirmed external delivery are three distinct things).
+- `publish_egress` is the ACTUAL EGRESS: the bytes leave controlled storage
+  only with a CURRENT-eligibility re-check at the egress moment (a
+  revocation landing between authorisation and delivery blocks the bytes);
+  egress is irreversible.
+- `publish_abort` is interrupted delivery: a crash between authorisation
+  and transfer aborts to `none` with the bytes still sealed, records NO
+  attempt outcome, and never constructs egress without the transfer (the
+  delivery analogue of P7).
+- `confirm_delivery` records the external acknowledgement only after a real
+  egress.
+
+P9 (as stated in check_post): the bytes may leave only at an egress moment
+when the workload is CURRENTLY release-eligible after a prior authorised
+decision. The mutation battery remains at ten; P8e now diverts the EGRESS
+gate (skipping the delivery re-check) and is caught by the publication
+postcondition.
+
+The implementation enforces the same semantics in the migration-030
+definers (the corrected boundary; 029 is superseded with its documented
+historical limitation): the digest three-way binding (requested ==
+authoritative == registered), explicit receipt inclusion, a single-use
+expiring permit from the core CSPRNG, eligibility re-checked at the
+disclosure point under the shared publication lock, and an actual byte
+transfer as the controlled disclosure return value. The Rust publication
+authority verifies covering checkpoint signatures against the trusted
+ledger operator key where checkpoint authenticity is required.
