@@ -538,6 +538,83 @@ pub fn leaf_nodes_from_payloads(payloads: &[[u8; 32]]) -> Vec<[u8; 32]> {
     payloads.iter().map(leaf_node).collect()
 }
 
+/// The controlled artifact publication authority (review 14 P2): the
+/// enforcement point for the release policy against ACTUAL bytes. The Rust
+/// side performs no release-policy logic and no mutations of its own - it
+/// calls the authoritative definers (`register_artifact`,
+/// `request_publication`, `record_disclosure`, migration 029), which verify
+/// the byte/hash binding, the release policy at the authorisation point, the
+/// ledger-checkpoint coverage that binds the artifact to authenticated
+/// execution evidence, the single-use permit, and re-checked eligibility at
+/// the disclosure point. Decisions and disclosures are recorded separately.
+pub struct PublicationAuthority {
+    pool: sqlx::PgPool,
+}
+
+impl PublicationAuthority {
+    pub fn connect(store: &Store) -> Self {
+        Self {
+            pool: store.pool_ref().clone(),
+        }
+    }
+
+    /// Connect with an explicit URL (the publication authority's restricted
+    /// session: the tables carry no direct privileges for the role).
+    pub async fn connect_restricted(url: &str) -> Result<Self, LedgerError> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await
+            .map_err(|e| LedgerError::Sql(e.to_string()))?;
+        Ok(Self { pool })
+    }
+
+    /// Register artifact bytes into controlled storage. Refused unless the
+    /// bytes are the canonical payload of a persisted protocol-1 checkpoint.
+    pub async fn register_artifact(&self, hex_bytes: &str) -> Result<String, LedgerError> {
+        let (hash,): (String,) = sqlx::query_as("SELECT register_artifact($1)")
+            .bind(hex_bytes)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(hash)
+    }
+
+    /// Request publication: evaluates the release policy at the authorisation
+    /// point and returns the single-use permit.
+    pub async fn request_publication(
+        &self,
+        job: &str,
+        artifact_hash: &str,
+    ) -> Result<String, LedgerError> {
+        let (token,): (String,) = sqlx::query_as("SELECT request_publication($1, $2)")
+            .bind(job)
+            .bind(artifact_hash)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(token)
+    }
+
+    /// Record the disclosure: consumes the single-use permit, re-checks
+    /// current eligibility, and records the disclosure event separately.
+    pub async fn record_disclosure(
+        &self,
+        job: &str,
+        permit_token: &str,
+        disclosed_by: &str,
+    ) -> Result<String, LedgerError> {
+        let (hash,): (String,) = sqlx::query_as("SELECT record_disclosure($1, $2, $3)")
+            .bind(job)
+            .bind(permit_token)
+            .bind(disclosed_by)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_definer_error)?;
+        Ok(hash)
+    }
+}
+
 /// Populated-database upgrade procedure for version-20 databases (review
 /// 10, P0). Migration 023's literal `ADD COLUMN event_canonical text NOT
 /// NULL` cannot apply to a populated table (no default, no backfill in the

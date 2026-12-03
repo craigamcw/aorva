@@ -3,7 +3,10 @@
 //! checkpoints are persisted with enforced identity; an independent auditor
 //! verifies inclusion and detects appended history.
 
-use aorva_ledger::{leaf_node, verify_inclusion, Ledger, LedgerError, LedgerIdentity, MerkleTree};
+use aorva_ledger::{
+    leaf_node, verify_inclusion, Ledger, LedgerError, LedgerIdentity, MerkleTree,
+    PublicationAuthority,
+};
 use aorva_store::Store;
 use sqlx::Connection;
 
@@ -35,6 +38,10 @@ fn fresh_name() -> String {
             .unwrap()
             .as_nanos()
     )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn hex32(seed: u8) -> String {
@@ -85,6 +92,45 @@ async fn seed_jobs_2_3(s: &Store) -> (String, String) {
 
 /// Record one signed receipt through the store's verified ingestion and
 /// return its authoritative identity (the globally unique receipt hash).
+#[allow(clippy::too_many_arguments)]
+async fn record_receipt_verdict(
+    store: &Store,
+    verifier_key: &ed25519_dalek::SigningKey,
+    job: &str,
+    digest: &str,
+    auth_id: &str,
+    token_digest: &str,
+    verified_at: u64,
+    verdict: &str,
+) -> String {
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: auth_id.into(),
+        delta_fixed: 6_000_000_000_000,
+        evidence_digest: digest.into(),
+        epsilon_fixed: 8_000_000_000,
+        job: job.into(),
+        token_digest: token_digest.into(),
+        verifier_id: "ledger-verifier".into(),
+        verified_at,
+        verdict: verdict.into(),
+        version: 1,
+    };
+    let (_canonical, envelope) =
+        aorva_store::signing::receipt_envelope_for_test(verifier_key, &payload);
+    store.record_signed_receipt(&envelope).await.unwrap();
+    sqlx::query_as::<_, (String,)>(
+        "SELECT receipt_hash FROM verification_receipt WHERE job_id = $1 AND evidence_digest = $2 \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(job)
+    .bind(digest)
+    .fetch_one(store.pool_ref())
+    .await
+    .expect("receipt recorded")
+    .0
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_receipt(
     store: &Store,
@@ -2016,4 +2062,346 @@ async fn unauthorised_designation_refused_for_application_roles() {
     drop_restricted_session(&admin_base(&admin), &db_name, &app_role).await;
     drop_restricted_session(&admin_base(&admin), &db_name, &verify_role).await;
     drop_restricted_session(&admin_base(&admin), &db_name, &admin_role).await;
+}
+
+/// Review 14 P2: the controlled artifact publication prototype. The artifact
+/// is the REAL checkpoint bytes (the signed canonical payload persisted by
+/// the checkpoint subsystem), hashed, registered into controlled storage,
+/// bound to the workload's execution evidence through the release policy and
+/// the designated ledger's checkpoint coverage, and published through the
+/// single-use permit flow with separately recorded decisions and disclosures.
+///
+/// The authority exercises the prototype through a RESTRICTED session role
+/// holding aorva_publish membership: the tables gain no direct privileges.
+#[tokio::test]
+async fn controlled_publication_prototype_end_to_end() {
+    let (store,) = connect_fresh().await;
+    let admin = required_admin().unwrap();
+    let (db_name,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    let pub_role = format!("aorva_it_pub_{}", std::process::id());
+    let pub_url =
+        create_restricted_session(&admin_base(&admin), &db_name, &pub_role, "aorva_publish").await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    let leaf = ledger.commit_receipt(&seq).await.unwrap();
+    // The REAL artifact: the checkpoint bytes as the publication authority
+    // produces and hashes them (the canonical payload the checkpoint
+    // subsystem persisted).
+    let checkpoint = ledger.checkpoint(1_700_005_000).await.unwrap();
+    let checkpoint_bytes = aorva_ledger::checkpoint_bytes(
+        "aorva-main",
+        &checkpoint.root,
+        checkpoint.tree_size,
+        checkpoint.signed_at,
+    );
+    assert!(
+        checkpoint.tree_size > leaf,
+        "the checkpoint covers the published receipt's leaf"
+    );
+    // The authority's handle over its RESTRICTED session (aorva_publish
+    // member: the tables carry no direct privileges for the role).
+    let authority = PublicationAuthority::connect_restricted(&pub_url)
+        .await
+        .unwrap();
+    // Produce + hash the artifact: the checkpoint bytes the signing service
+    // produced (canonical payload of the persisted signed checkpoint).
+    let artifact_bytes = hex(&checkpoint_bytes);
+    let artifact_hash = authority
+        .register_artifact(&artifact_bytes)
+        .await
+        .unwrap_or_else(|e| panic!("register the checkpoint bytes: {e:?}"));
+    assert_eq!(artifact_hash.len(), 64, "the registered digest is 64 hex");
+    // The permit: the release policy is evaluated at the AUTHORISATION point.
+    let permit = authority
+        .request_publication("job1", &artifact_hash)
+        .await
+        .unwrap_or_else(|e| panic!("request publication: {e:?}"));
+    assert_eq!(permit.len(), 64, "the permit is a 64-hex token");
+    // The disclosure consumes the permit; a repeat is refused (single-use).
+    authority
+        .record_disclosure("job1", &permit, "opacus-run")
+        .await
+        .unwrap_or_else(|e| panic!("record disclosure: {e:?}"));
+    let second = authority
+        .record_disclosure("job1", &permit, "opacus-run")
+        .await;
+    assert!(second.is_err(), "the permit is single-use");
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM publication_disclosure WHERE job = 'job1'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "exactly one recorded disclosure");
+    // Decision and disclosure are recorded SEPARATELY.
+    let (decisions,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM publication_decision WHERE job = 'job1'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(decisions, 1);
+    let (consumed,): (bool,) =
+        sqlx::query_as("SELECT consumed FROM publication_decision WHERE job = 'job1'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert!(consumed, "the consumed permit marks the decision");
+    // The authority's restricted role has NO direct table privileges: the
+    // only path to the publication tables is the definer.
+    let mut restricted_conn = sqlx::PgConnection::connect(&pub_url).await.unwrap();
+    let denied = sqlx::raw_sql("DELETE FROM publication_disclosure")
+        .execute(&mut restricted_conn)
+        .await;
+    assert!(
+        denied.is_err(),
+        "the publication authority must not mutate the publication tables directly"
+    );
+}
+
+/// Registration refuses an UNVERIFIED artifact: bytes that are not the
+/// canonical payload of a persisted protocol-1 checkpoint cannot enter
+/// controlled storage.
+#[tokio::test]
+async fn unverified_artifact_cannot_enter_controlled_storage() {
+    let (store,) = connect_fresh().await;
+    let authority = PublicationAuthority::connect(&store);
+    // Substitute: well-formed hex that binds to nothing.
+    let junk = hex(&[0xab; 48]);
+    let err = authority.register_artifact(&junk).await.unwrap_err();
+    let message = match err {
+        LedgerError::NotAppended(m) | LedgerError::Sql(m) => m,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(
+        message.contains("not the canonical payload"),
+        "registration must refuse unverified bytes: {message}"
+    );
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM artifact_store")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "nothing entered controlled storage");
+}
+
+/// A SUBSTITUTED artifact - valid checkpoint bytes for a job bound to a
+/// DIFFERENT artifact digest - is refused by the release policy at the
+/// publication authorisation point.
+#[tokio::test]
+async fn substituted_artifact_refused_at_authorisation() {
+    let (store,) = connect_fresh().await;
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+    let checkpoint = ledger.checkpoint(1_700_005_000).await.unwrap();
+    let checkpoint_bytes = aorva_ledger::checkpoint_bytes(
+        "aorva-main",
+        &checkpoint.root,
+        checkpoint.tree_size,
+        checkpoint.signed_at,
+    );
+    let authority = PublicationAuthority::connect(&store);
+    let artifact_hash = authority
+        .register_artifact(&hex(&checkpoint_bytes))
+        .await
+        .unwrap();
+    // job2 (created below) binds to a DIFFERENT artifact digest: publishing
+    // job1's checkpoint bytes as job2's artifact is a substitution.
+    const ART2: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd44";
+    sqlx::raw_sql(&format!(
+        "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
+         VALUES ('job2', 'population-v1', '{CFG}', 'policy-a', 8000000000, 6000000000000, 'committed', '{ART2}', 'ledger-auth-2', '{ZERO_DIGEST}');
+         INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+         VALUES ('job2', 'committed', '{ART2}', 8000000000, 6000000000000);"
+    ))
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let err = authority
+        .request_publication("job2", &artifact_hash)
+        .await
+        .unwrap_err();
+    let message = match err {
+        LedgerError::NotAppended(m) | LedgerError::Sql(m) => m,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(
+        message.contains("release policy does not authorise"),
+        "the substituted artifact must be refused at the authorisation point: {message}"
+    );
+}
+
+/// A permit issued and then a REVOCATION accepted: the disclosure re-checks
+/// CURRENT eligibility and is refused - a not-yet-published artifact cannot
+/// leave controlled storage after a revocation (review 14 P0, P2).
+#[tokio::test]
+async fn revoked_artifact_blocked_at_disclosure() {
+    let (store,) = connect_fresh().await;
+    let authority = PublicationAuthority::connect(&store);
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+    let checkpoint = ledger.checkpoint(1_700_005_000).await.unwrap();
+    let checkpoint_bytes = aorva_ledger::checkpoint_bytes(
+        "aorva-main",
+        &checkpoint.root,
+        checkpoint.tree_size,
+        checkpoint.signed_at,
+    );
+    let artifact_hash = authority
+        .register_artifact(&hex(&checkpoint_bytes))
+        .await
+        .unwrap();
+    let permit = authority
+        .request_publication("job1", &artifact_hash)
+        .await
+        .unwrap();
+    // The verifier REVOKES its receipt after the permit was issued.
+    let _ = record_receipt_verdict(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_006_000,
+        "revoked",
+    )
+    .await;
+    let blocked = authority
+        .record_disclosure("job1", &permit, "opacus-run")
+        .await;
+    assert!(
+        blocked.is_err(),
+        "the disclosure must be refused after a revocation"
+    );
+    // NO disclosure row exists: the artifact has not been published.
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM publication_disclosure WHERE job = 'job1'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    // A retry after the revocation acquires no eligible permit either.
+    let refused = authority.request_publication("job1", &artifact_hash).await;
+    assert!(
+        refused.is_err(),
+        "the authorisation point must refuse the released workload post-revocation"
+    );
+}
+
+/// Concurrent publication requests are serialised per job and idempotent:
+/// racing requests for the same (job, artifact) share one permitted decision.
+#[tokio::test]
+async fn concurrent_publication_shares_one_permit() {
+    let (store,) = connect_fresh().await;
+    let authority = PublicationAuthority::connect(&store);
+    let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let (auth_id, token_digest) = seed_committed_fixture(&store).await;
+    store.designate_ledger("aorva-main").await.unwrap();
+    let seq = record_receipt(
+        &store,
+        &verifier_key,
+        "job1",
+        ART,
+        &auth_id,
+        &token_digest,
+        1_700_000_000,
+    )
+    .await;
+    let ledger = Ledger::connect(
+        &store,
+        LedgerIdentity {
+            ledger_id: "aorva-main".into(),
+            operator: ledger_operator,
+        },
+    )
+    .unwrap();
+    ledger.commit_receipt(&seq).await.unwrap();
+    let checkpoint = ledger.checkpoint(1_700_005_000).await.unwrap();
+    let checkpoint_bytes = aorva_ledger::checkpoint_bytes(
+        "aorva-main",
+        &checkpoint.root,
+        checkpoint.tree_size,
+        checkpoint.signed_at,
+    );
+    let artifact_hash = authority
+        .register_artifact(&hex(&checkpoint_bytes))
+        .await
+        .unwrap();
+    let (p1, p2) = tokio::join!(
+        authority.request_publication("job1", &artifact_hash),
+        authority.request_publication("job1", &artifact_hash),
+    );
+    let t1 = p1.expect("first racing permit");
+    let t2 = p2.expect("second racing permit");
+    assert_eq!(t1, t2, "racing requests share the same permitted decision");
+    let (decisions,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM publication_decision WHERE job = 'job1'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(decisions, 1, "exactly one publication decision");
 }

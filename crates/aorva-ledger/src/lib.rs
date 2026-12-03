@@ -16,7 +16,7 @@ pub mod tree;
 pub use event::{LedgerEvent, LedgerEventError, LEDGER_EVENT_DOMAIN};
 pub use persistence::{
     complete_populated_v20_upgrade, prepare_populated_v20_upgrade, Ledger, LedgerError,
-    LedgerIdentity,
+    LedgerIdentity, PublicationAuthority,
 };
 pub use proofs::{
     checkpoint_bytes, verify_consistency, verify_inclusion, CheckpointError, LedgerCheckpoint,
