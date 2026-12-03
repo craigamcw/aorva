@@ -1,0 +1,193 @@
+{
+  "config": {
+    "accounting_iterations": 8,
+    "warmup_iterations": 2,
+    "publication_per_artifact": 3,
+    "artifact_mb": [
+      1
+    ],
+    "concurrent_clients": [
+      1
+    ],
+    "profile_name": "smoke"
+  },
+  "environment": {
+    "hardware": {
+      "os": "Linux",
+      "os_release": "Omarchy",
+      "machine": "x86_64",
+      "cpu_model": "13th Gen Intel(R) Core(TM) i7-1360P"
+    },
+    "python": "3.14.9",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "postgresql": "psql (PostgreSQL) 18.6",
+    "git_commit_sha": "cc810fd1c833ea89edbabacceeb11057eccf7f81",
+    "postgresql_server_version": "16.4",
+    "postgresql_settings": {
+      "shared_buffers": "128MB",
+      "work_mem": "4MB",
+      "fsync": "on"
+    }
+  },
+  "negative_controls": [
+    {
+      "case": "substituted artifact registration",
+      "refused": true,
+      "seconds": 0.022699,
+      "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE",
+      "asserted": true
+    },
+    {
+      "case": "revoked receipt blocks egress",
+      "refused": true,
+      "seconds": 0.007095,
+      "reason_tail": "aorva_ledger_cli model-egress: aorva_ledger_cli error: AORVA_LEDGER_OPERATOR_SK_HEX not set: ledger operator key missing"
+    }
+  ],
+  "concurrency": {
+    "1": {
+      "clients": 1,
+      "wall_seconds": 0.195,
+      "settle_throughput_per_second": 5.1355
+    }
+  },
+  "database_storage": {
+    "ledger_events": 81920,
+    "ledger_checkpoints": 65536,
+    "ledger_outbox": 32768,
+    "committed_receipts": 14,
+    "ledger_events_row_bytes_total": 8008,
+    "bytes_per_receipt": 572.0
+  },
+  "timings": {
+    "cli_startup_baseline": {
+      "n": 12,
+      "median": 0.004876,
+      "p95": 0.006239,
+      "p99": 0.006342,
+      "min": 0.00343,
+      "max": 0.006342,
+      "mean": 0.004932
+    },
+    "reserve": {
+      "n": 16,
+      "median": 0.023367,
+      "p95": 0.02831,
+      "p99": 0.030996,
+      "min": 0.018498,
+      "max": 0.030996,
+      "mean": 0.023364,
+      "median_net_of_startup": 0.018491
+    },
+    "bind": {
+      "n": 16,
+      "median": 0.023218,
+      "p95": 0.027764,
+      "p99": 0.030593,
+      "min": 0.019439,
+      "max": 0.030593,
+      "mean": 0.023405,
+      "median_net_of_startup": 0.018342
+    },
+    "reconcile": {
+      "n": 16,
+      "median": 0.035381,
+      "p95": 0.042523,
+      "p99": 0.045614,
+      "min": 0.031013,
+      "max": 0.045614,
+      "mean": 0.035788,
+      "median_net_of_startup": 0.030505
+    },
+    "receipt": {
+      "n": 16,
+      "median": 0.026007,
+      "p95": 0.030024,
+      "p99": 0.030931,
+      "min": 0.022497,
+      "max": 0.030931,
+      "mean": 0.026412,
+      "median_net_of_startup": 0.021131
+    },
+    "ledger_commit": {
+      "n": 16,
+      "median": 0.040088,
+      "p95": 0.052831,
+      "p99": 0.053072,
+      "min": 0.033474,
+      "max": 0.053072,
+      "mean": 0.042222,
+      "median_net_of_startup": 0.035212
+    },
+    "ledger_checkpoint": {
+      "n": 16,
+      "median": 0.027732,
+      "p95": 0.032897,
+      "p99": 0.03541,
+      "min": 0.020802,
+      "max": 0.03541,
+      "mean": 0.027648,
+      "median_net_of_startup": 0.022856
+    },
+    "register": {
+      "n": 5,
+      "median": 0.267577,
+      "p95": 0.460696,
+      "p99": 0.460696,
+      "min": 0.023147,
+      "max": 0.460696,
+      "mean": 0.215047,
+      "median_net_of_startup": 0.262701
+    },
+    "authorise": {
+      "n": 5,
+      "median": 0.050115,
+      "p95": 0.059388,
+      "p99": 0.059388,
+      "min": 0.045038,
+      "max": 0.059388,
+      "mean": 0.052119,
+      "median_net_of_startup": 0.045239
+    },
+    "egress": {
+      "n": 5,
+      "median": 0.054754,
+      "p95": 0.076559,
+      "p99": 0.076559,
+      "min": 0.026965,
+      "max": 0.076559,
+      "mean": 0.05204,
+      "median_net_of_startup": 0.049878
+    },
+    "confirm": {
+      "n": 5,
+      "median": 0.021168,
+      "p95": 0.025216,
+      "p99": 0.025216,
+      "min": 0.016871,
+      "max": 0.025216,
+      "mean": 0.020876,
+      "median_net_of_startup": 0.016292
+    },
+    "accounting_chain_e2e": {
+      "n": 8,
+      "median": 0.207314,
+      "p95": 0.231288,
+      "p99": 0.231288,
+      "min": 0.180964,
+      "max": 0.231288,
+      "mean": 0.206483,
+      "median_net_of_startup": 0.202438
+    }
+  },
+  "cli_startup_baseline": {
+    "n": 12,
+    "median": 0.004876,
+    "p95": 0.006239,
+    "p99": 0.006342,
+    "min": 0.00343,
+    "max": 0.006342,
+    "mean": 0.004932
+  }
+}

@@ -1,24 +1,24 @@
 # Aorva evaluation (research)
 
-- commit `cc810fd1c833`; rustc 1.100.1 (20ddd0171 2026-11-25); PostgreSQL 16.4
-- startup baseline: {"n": 12, "median": 0.005144, "p95": 0.006011, "p99": 0.006033, "min": 0.003686, "max": 0.006033, "mean": 0.004924}
-- **cli_startup_baseline**: {"n": 12, "median": 0.005144, "p95": 0.006011, "p99": 0.006033, "mean": 0.004924}
-- **reserve**: {"n": 107, "median": 0.021837, "p95": 0.060622, "p99": 0.095729, "mean": 0.026652}
-- **bind**: {"n": 107, "median": 0.022215, "p95": 0.095337, "p99": 0.103108, "mean": 0.03026}
-- **reconcile**: {"n": 107, "median": 0.033266, "p95": 0.11846, "p99": 0.136903, "mean": 0.046029}
-- **receipt**: {"n": 107, "median": 0.024803, "p95": 0.032807, "p99": 0.036113, "mean": 0.025621}
-- **ledger_commit**: {"n": 107, "median": 0.040067, "p95": 0.201029, "p99": 0.218349, "mean": 0.060869}
-- **ledger_checkpoint**: {"n": 107, "median": 0.026052, "p95": 0.211915, "p99": 0.220428, "mean": 0.051516}
-- **register**: {"n": 24, "median": 0.134601, "p95": 28.035309, "p99": 30.697477, "mean": 5.139221}
-- **authorise**: {"n": 24, "median": 0.049689, "p95": 1.021159, "p99": 1.275107, "mean": 0.230698}
-- **egress**: {"n": 24, "median": 0.054165, "p95": 4.08315, "p99": 4.340432, "mean": 0.776771}
-- **confirm**: {"n": 24, "median": 0.019696, "p95": 0.026496, "p99": 0.026526, "mean": 0.019798}
-- **accounting_chain_e2e**: {"n": 60, "median": 0.185129, "p95": 0.221695, "p99": 0.234707, "mean": 0.187837}
-- control: {"case": "substituted artifact registration", "refused": true, "seconds": 0.025569, "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE", "asserted": true}
-- control: {"case": "revoked receipt blocks egress", "refused": true, "seconds": 0.005939, "reason_tail": "aorva_ledger_cli model-egress: aorva_ledger_cli error: AORVA_LEDGER_OPERATOR_SK_HEX not set: ledger operator key missing"}
-- storage: {"ledger_events": 180224, "ledger_checkpoints": 114688, "ledger_outbox": 49152, "committed_receipts": 105, "ledger_events_row_bytes_total": 60244, "bytes_per_receipt": 573.8}
-- concurrency 1: {"clients": 1, "wall_seconds": 0.169, "settle_throughput_per_second": 5.9333}
-- concurrency 4: {"clients": 4, "wall_seconds": 0.249, "settle_throughput_per_second": 16.0452}
-- concurrency 16: {"clients": 16, "wall_seconds": 0.801, "settle_throughput_per_second": 19.9874}
+- commit `2452ab2942e8`; rustc 1.100.1 (20ddd0171 2026-11-25); PostgreSQL 16.4
+- startup baseline: {"n": 12, "median": 0.003048, "p95": 0.003304, "p99": 0.003352, "min": 0.002605, "max": 0.003352, "mean": 0.003006}
+- **cli_startup_baseline**: {"n": 12, "median": 0.003048, "p95": 0.003304, "p99": 0.003352, "mean": 0.003006}
+- **reserve**: {"n": 571, "median": 0.017948, "p95": 0.030966, "p99": 0.061756, "mean": 0.019991}
+- **bind**: {"n": 571, "median": 0.01809, "p95": 0.035225, "p99": 0.079913, "mean": 0.020988}
+- **reconcile**: {"n": 571, "median": 0.030839, "p95": 0.179627, "p99": 0.649536, "mean": 0.080273}
+- **receipt**: {"n": 571, "median": 0.02027, "p95": 0.031855, "p99": 0.056802, "mean": 0.0219}
+- **ledger_commit**: {"n": 571, "median": 0.032151, "p95": 0.179082, "p99": 0.535554, "mean": 0.081557}
+- **ledger_checkpoint**: {"n": 571, "median": 0.023839, "p95": 0.178876, "p99": 0.649551, "mean": 0.075851}
+- **accounting_chain_e2e**: {"n": 60, "median": 0.118344, "p95": 0.127634, "p99": 0.132311, "mean": 0.118735}
+- **register**: {"n": 47, "median": 0.185597, "p95": 16.957529, "p99": 17.272846, "mean": 3.367941}
+- **authorise**: {"n": 47, "median": 0.036654, "p95": 0.630155, "p99": 0.63791, "mean": 0.143279}
+- **egress**: {"n": 47, "median": 0.042866, "p95": 2.602005, "p99": 2.622459, "mean": 0.505702}
+- **confirm**: {"n": 47, "median": 0.01253, "p95": 0.014485, "p99": 0.015282, "mean": 0.012588}
+- control: {"case": "substituted artifact registration", "refused": true, "seconds": 0.015313, "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE", "asserted": true}
+- control: {"case": "revoked receipt blocks egress", "refused": true, "asserted": true, "asserted_reason": "receipt CHANGED since the permit was issued", "seconds": 0.014109, "reason_tail": "aorva_ledger_cli error: Sql(\"error returned from database: disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued\")", "disclosure_records": 0, "permit_state": "consumed=false"}
+- storage: {"ledger_events": 647168, "ledger_checkpoints": 385024, "ledger_outbox": 172032, "committed_receipts": 586, "ledger_events_row_bytes_total": 344966, "bytes_per_receipt": 588.7}
+- concurrency 1: {"clients": 1, "sustained_seconds": 8.014, "settle_throughput_per_second": 8.3606, "completed": 67, "errors": 0}
+- concurrency 4: {"clients": 4, "sustained_seconds": 8.107, "settle_throughput_per_second": 24.4223, "completed": 198, "errors": 0}
+- concurrency 16: {"clients": 16, "sustained_seconds": 8.306, "settle_throughput_per_second": 23.9598, "completed": 199, "errors": 0}
 
 All samples are measured wall-clock seconds of the real authenticated interfaces. No settled workload digest or protected artifact was touched with administrative SQL.
