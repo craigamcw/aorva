@@ -192,7 +192,7 @@ END $$;
 -- verification time is equal to or newer than the latest pass dominates, so
 -- reinstatement requires a strictly newer verification time.
 CREATE FUNCTION release_check(job text, artifact text, cfg text, policy_version text)
-RETURNS boolean LANGUAGE sql SECURITY DEFINER
+RETURNS boolean LANGUAGE sql SECURITY DEFINER OWNER aorva_owner
 SET search_path = pg_catalog, public, pg_temp AS $$
  WITH committed AS (
    SELECT a.evidence_digest, a.reported_e, a.reported_d

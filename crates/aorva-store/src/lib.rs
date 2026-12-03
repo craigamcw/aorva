@@ -40,6 +40,10 @@ pub enum Error {
     NotConfigured,
     /// Start token has expired.
     Expired,
+    /// A receipt declares a receipt protocol version without defined
+    /// parsing and validation rules; never interpreted under version-1
+    /// semantics.
+    UnsupportedProtocol,
     Db(String),
 }
 
@@ -53,6 +57,7 @@ impl std::fmt::Display for Error {
             Error::Transition => write!(f, "transition denied"),
             Error::NotConfigured => write!(f, "operator verification key not configured"),
             Error::Expired => write!(f, "start token expired"),
+            Error::UnsupportedProtocol => write!(f, "unsupported receipt protocol version"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -217,6 +222,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         17,
         include_str!("../../../storage/migrations/017_receipt_integrity.sql"),
+    ),
+    (
+        18,
+        include_str!("../../../storage/migrations/018_release_check_privileges.sql"),
     ),
 ];
 
@@ -750,6 +759,12 @@ impl Store {
         let (r, canonical) = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
         if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
             return Err(Error::Invalid);
+        }
+        // Receipt protocol versions fail closed: only version 1 has defined
+        // parsing and validation rules; a future version must never be
+        // interpreted with version-1 semantics.
+        if r.version != 1 {
+            return Err(Error::UnsupportedProtocol);
         }
         valid_digest(&r.evidence_digest)?;
         valid_digest(&r.token_digest)?;

@@ -17,6 +17,7 @@ use ed25519_dalek::SigningKey;
 use sqlx::Acquire;
 use sqlx::Connection as _;
 use sqlx::Row as _;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CFG_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1032,7 +1033,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1042,7 +1043,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 17,
+        versions_after, 18,
         "re-running install_schema must be a no-op"
     );
 
@@ -1664,7 +1665,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 17, "each migration must be recorded exactly once");
+    assert_eq!(rows, 18, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2305,7 +2306,7 @@ async fn receipt_persistence_includes_canonical_bytes() {
             .unwrap()
             .as_secs(),
         verdict: "pass".into(),
-        version: 2,
+        version: 1,
     };
     let (canonical, envelope) =
         aorva_store::signing::receipt_envelope_for_test(&verifier, &payload);
@@ -2322,7 +2323,7 @@ async fn receipt_persistence_includes_canonical_bytes() {
         stored_canonical, canonical,
         "the receipt's exact canonical bytes must be persisted verbatim"
     );
-    assert_eq!(stored_version, 2, "the protocol version must be persisted");
+    assert_eq!(stored_version, 1, "the protocol version must be persisted");
 }
 
 #[tokio::test]
@@ -2573,7 +2574,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 17,
+            n, 18,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2582,7 +2583,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 17,
+            checksums, 18,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2634,5 +2635,206 @@ async fn migration_history_must_be_contiguous() {
     assert!(
         msg.contains("contiguous"),
         "expected the contiguous-history refusal, got {msg:?}"
+    );
+}
+
+#[tokio::test]
+async fn privileged_functions_keep_catalog_security_invariants() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    // Catalog-based invariants for EVERY privileged function: dedicated
+    // ownership (aorva_owner), SECURITY DEFINER with pg_temp explicitly last
+    // in its search path, NO PUBLIC execution, and explicit EXECUTE grants
+    // only to the runtime roles that need each function. When a migration
+    // DROPs and re-creates a function, these invariants fail until the new
+    // migration restores them.
+    // Identity arguments exactly as pg_get_function_identity_arguments
+    // renders them (named parameters included).
+    let expectations: &[(&str, &str, &[&str])] = &[
+        (
+            "reserve_job",
+            "job text, cfg text, e0 numeric, d0 numeric",
+            &["aorva_app"],
+        ),
+        (
+            "bind_execution",
+            "job text, p_auth_id text, p_token_digest text, p_config text, p_policy text, p_cap_e numeric, p_cap_d numeric",
+            &["aorva_app"],
+        ),
+        (
+            "transition_job",
+            "job text, action text, reported_e numeric, reported_d numeric, artifact text, evidence_digest text, p_auth_id text, p_token_digest text",
+            &["aorva_app", "aorva_verify"],
+        ),
+        (
+            "release_check",
+            "job text, artifact text, cfg text, policy_version text",
+            &["aorva_app", "aorva_verify"],
+        ),
+        (
+            "store_authenticated_receipt",
+            "job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric, p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint, p_token_digest text, p_verifier_vk text, p_receipt_sig text, p_receipt_hash text, p_receipt_canonical text, p_protocol_version bigint",
+            &["aorva_verify"],
+        ),
+    ];
+    for (name, args, executors) in expectations {
+        let (owner, secdef, config): (String, bool, Option<Vec<String>>) = sqlx::query_as(
+            "SELECT pg_get_userbyid(proowner) AS owner, prosecdef, proconfig \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.proname = $1 AND n.nspname = 'public' \
+               AND pg_get_function_identity_arguments(p.oid) = $2",
+        )
+        .bind(name)
+        .bind(args)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap_or_else(|e| panic!("catalog lookup for {name}: {e:?}"));
+        assert_eq!(owner, "aorva_owner", "{name} must be owned by aorva_owner");
+        assert!(secdef, "{name} must be SECURITY DEFINER");
+        let path = config
+            .unwrap_or_default()
+            .into_iter()
+            .find(|entry| entry.starts_with("search_path="))
+            .unwrap_or_default()
+            .trim_start_matches("search_path=")
+            .replace("'", "");
+        let entries: Vec<&str> = path.split(',').map(str::trim).collect();
+        assert_eq!(
+            entries.last(),
+            Some(&"pg_temp"),
+            "{name} search_path must place pg_temp explicitly last: {path:?}"
+        );
+        // Effective EXECUTE grants (a NULL proacl expands to the default ACL,
+        // which for functions grants PUBLIC execute).
+        let grants: Vec<String> = sqlx::query_scalar(
+            "SELECT COALESCE(gr.rolname, pg_get_userbyid(p.proowner)) \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             CROSS JOIN LATERAL \
+               aclexplode(COALESCE(p.proacl, acldefault('f'::\"char\", p.proowner))) a \
+             LEFT JOIN pg_roles gr ON gr.oid = a.grantee \
+             WHERE p.proname = $1 AND n.nspname = 'public' \
+               AND pg_get_function_identity_arguments(p.oid) = $2 \
+               AND a.privilege_type = 'EXECUTE'",
+        )
+        .bind(name)
+        .bind(args)
+        .fetch_all(s.pool_ref())
+        .await
+        .map_err(|e| format!("{name}: {e:?}"))
+        .unwrap();
+        let mut grantees: Vec<String> = grants.into_iter().collect();
+        grantees.sort();
+        grantees.dedup();
+        let mut want: Vec<String> = executors.iter().map(|s| s.to_string()).collect();
+        want.push("aorva_owner".to_string());
+        want.sort();
+        assert!(
+            !grantees.iter().any(|g| g == "public"),
+            "{name} must not grant EXECUTE to PUBLIC: {grantees:?}"
+        );
+        assert_eq!(
+            grantees, want,
+            "{name} EXECUTE grantees must match the least-privilege expectation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsupported_receipt_protocol_versions_refused() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 80_000_000_000, 60_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let digest = std::sync::Arc::new(digest);
+    let mk = |verifier: &SigningKey, version: u64, digest: &Arc<String>| {
+        let payload = aorva_store::signing::ReceiptPayload {
+            accountant: "opacus-rdp".into(),
+            auth_id: auth_id.clone(),
+            delta_fixed: RES_D,
+            evidence_digest: (**digest).clone(),
+            epsilon_fixed: RES_E,
+            job: "ev".into(),
+            token_digest: token_digest.clone(),
+            verifier_id: "test-verifier".into(),
+            verified_at: std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            verdict: "pass".into(),
+            version,
+        };
+        aorva_store::signing::receipt_envelope_for_test(verifier, &payload)
+    };
+    // Version 1 is the ONLY supported receipt protocol; a future version (no
+    // defined parser or validation rules yet) must fail closed at ingestion.
+    let (_c1, env1) = mk(&verifier, 1, &digest);
+    s.record_signed_receipt(&env1).await.unwrap();
+    let (_c999, env999) = mk(&verifier, 999, &digest);
+    let err = s.record_signed_receipt(&env999).await.unwrap_err();
+    assert!(
+        err.to_string().contains("protocol"),
+        "unsupported protocol versions must be refused with a distinguishing error, got {err:?}"
+    );
+    // Release semantics fail closed identically: the only receipt row now in
+    // the scope declares protocol version 999, so the release gate must
+    // refuse to treat it as eligible.
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    sqlx::query(
+        "INSERT INTO verification_receipt(job_id, evidence_digest, epsilon_fixed, \
+         delta_fixed, accountant, verifier, verdict, verified_at, verifier_vk, \
+         receipt_sig, token_digest, receipt_hash, seq, receipt_canonical, protocol_version) \
+         VALUES ('ev', $1, $2::numeric, $3::numeric, 'opacus-rdp', 'probe-future', 'pass', \
+         to_timestamp($4), $5, $6, $7, $8, 2, 'canonical', 999)",
+    )
+    .bind(&*digest)
+    .bind(i64::try_from(RES_E).unwrap())
+    .bind(i64::try_from(RES_D).unwrap())
+    .bind(now)
+    .bind("a".repeat(64))
+    .bind("b".repeat(128))
+    .bind(&token_digest)
+    .bind("d".repeat(64))
+    .execute(s.pool_ref())
+    .await
+    .unwrap();
+    let (latest,): (i64,) = sqlx::query_as(
+        "SELECT protocol_version FROM verification_receipt \
+         WHERE job_id='ev' AND evidence_digest = $1 AND verifier='probe-future'",
+    )
+    .bind(&*digest)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(latest, 999);
+    assert_eq!(latest, 999);
+    let elig = s
+        .release_check("ev", &"a".repeat(64), CFG_A, POLICY)
+        .await
+        .unwrap();
+    assert!(
+        !elig,
+        "release must fail closed on an unsupported receipt protocol version"
     );
 }
