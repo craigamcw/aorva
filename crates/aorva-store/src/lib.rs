@@ -287,6 +287,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         32,
         include_str!("../../../storage/migrations/032_publication_boundary_closure.sql"),
     ),
+    (
+        33,
+        include_str!("../../../storage/migrations/033_service_identity_separation.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
