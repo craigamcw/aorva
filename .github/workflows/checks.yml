@@ -34,7 +34,7 @@ jobs:
       # The expected count is taken from the suite's own 'running N tests' so
       # this guard cannot drift with the suite.
       - run: |
-          output=$(DATABASE_URL=postgres://postgres:***@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1)
+          output=$(DATABASE_URL=postgres://postgres:***@127.0.0.1:5432/postgres cargo test -p aorva-store --test store 2>&1) || true
           echo "$output"
           n=$(echo "$output" | grep -oE 'running [0-9]+ tests' | tail -1 | grep -oE '[0-9]+')
           echo "$output" | grep -F "test result: ok. ${n} passed; 0 failed"
