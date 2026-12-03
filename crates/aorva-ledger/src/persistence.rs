@@ -660,9 +660,14 @@ impl PublicationAuthority {
     /// authoritative definer called to re-check eligibility, the three-way
     /// digest binding and receipt inclusion, and to issue the expiring
     /// single-use permit.
+    /// Review 17: the authenticator needs only the operator's trusted PUBLIC
+    /// verification key - the checkpoint signer keeps its private key, and
+    /// this authentication identity verifies with the key configured from
+    /// trusted configuration.
     pub async fn authorise_model_publication(
         &self,
-        identity: &LedgerIdentity,
+        operator_verifying_key: &ed25519_dalek::VerifyingKey,
+        ledger_id: &str,
         job: &str,
         artifact_hash: &str,
     ) -> Result<String, LedgerError> {
@@ -747,7 +752,7 @@ impl PublicationAuthority {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        if designated != identity.ledger_id {
+        if designated != ledger_id {
             return Err(LedgerError::NotAppended(
                 "publication refused: the operator identity does not designate this ledger"
                     .to_string(),
@@ -765,7 +770,7 @@ impl PublicationAuthority {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| LedgerError::Sql(e.to_string()))?;
-        let verifying_key = identity.operator.verifying_key();
+        let verifying_key = operator_verifying_key;
         let mut accepted: Option<(i64, String)> = None;
         for (root_hex, sig_hex, size_raw, epoch) in &rows {
             let Some(root_bytes) = unhex(root_hex) else {
@@ -783,7 +788,7 @@ impl PublicationAuthority {
             let Ok(size) = u64::try_from(*size_raw) else {
                 continue;
             };
-            let bytes = checkpoint_bytes(&identity.ledger_id, &root_bytes, size, *epoch as u64);
+            let bytes = checkpoint_bytes(ledger_id, &root_bytes, size, *epoch as u64);
             if verifying_key.verify(&bytes, &sig).is_err() {
                 continue;
             }

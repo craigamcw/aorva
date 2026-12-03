@@ -156,9 +156,18 @@ fn hex_view(bytes: &[u8]) -> String {
 async fn run_model_authorise(url: &str, job: &str, artifact: &str) -> Result<(), String> {
     let (store, _) = ledger_for(url).await?;
     let authority = aorva_ledger::PublicationAuthority::connect(&store);
-    let ident = identity()?;
+    // Review 17: the authenticator holds only the operator's PUBLIC
+    // verification key from trusted configuration; the private signing key
+    // lives with the checkpoint signer alone.
+    let vk_hex = std::env::var("AORVA_CHECKPOINT_VK_HEX").map_err(|_| {
+        "AORVA_CHECKPOINT_VK_HEX not set: checkpoint verification key missing".to_string()
+    })?;
+    let vk_bytes = hex_to_32(&vk_hex)?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&vk_bytes).map_err(|_| {
+        "the checkpoint verification key is not a valid Ed25519 public key".to_string()
+    })?;
     let permit = authority
-        .authorise_model_publication(&ident, job, artifact)
+        .authorise_model_publication(&vk, "aorva-main", job, artifact)
         .await
         .map_err(|e| format!("{e:?}"))?;
     println!("aorva-model-authorise job={job} permit={permit}");
@@ -202,15 +211,4 @@ async fn run_model_reconcile_egress(url: &str) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     println!("aorva-model-reconcile-egress resolved={moved}");
     Ok(())
-}
-
-fn identity() -> Result<LedgerIdentity, String> {
-    let sk_hex = std::env::var("AORVA_LEDGER_OPERATOR_SK_HEX").map_err(|_| {
-        "AORVA_LEDGER_OPERATOR_SK_HEX not set: ledger operator key missing".to_string()
-    })?;
-    let sk_bytes = hex_to_32(&sk_hex)?;
-    Ok(LedgerIdentity {
-        ledger_id: "aorva-main".into(),
-        operator: ed25519_dalek::SigningKey::from_bytes(&sk_bytes),
-    })
 }
