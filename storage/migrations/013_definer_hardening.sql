@@ -107,7 +107,7 @@ CREATE OR REPLACE FUNCTION public.store_authenticated_receipt(job text, p_auth_i
  RETURNS boolean
  LANGUAGE plpgsql
  SECURITY DEFINER
- SET search_path = pg_catalog, public, pg_temp, 'pg_temp'
+ SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE dom public.privacy_domain%ROWTYPE; w public.workload%ROWTYPE;
 BEGIN
@@ -141,7 +141,7 @@ CREATE OR REPLACE FUNCTION public.release_check(job text, artifact text, cfg tex
  RETURNS boolean
  LANGUAGE sql
  SECURITY DEFINER
- SET search_path = pg_catalog, public, pg_temp, 'pg_temp'
+ SET search_path = pg_catalog, public, pg_temp
 AS $$
  WITH committed AS (
    SELECT a.evidence_digest, a.reported_e, a.reported_d
