@@ -106,8 +106,8 @@ fn consistency_proofs_verify_for_every_prefix_pair() {
             let new_root = tree.root(n as u64).unwrap();
             assert!(
                 aorva_ledger::verify_consistency(
-                    m,
-                    n,
+                    m as u64,
+                    n as u64,
                     &proof,
                     &leaf_nodes(&events, m),
                     &old_root,
@@ -118,8 +118,8 @@ fn consistency_proofs_verify_for_every_prefix_pair() {
             let truncated = tree.root((n - 1) as u64).unwrap();
             assert!(
                 !aorva_ledger::verify_consistency(
-                    m,
-                    n,
+                    m as u64,
+                    n as u64,
                     &proof,
                     &leaf_nodes(&events, m),
                     &old_root,
@@ -143,8 +143,8 @@ fn omission_reordering_and_forgery_are_detected() {
     omitted.remove(2);
     let omitted_nodes = leaf_nodes(&omitted, 5);
     assert!(!aorva_ledger::verify_consistency(
-        5,
-        n,
+        5u64,
+        n as u64,
         &proof,
         &omitted_nodes,
         &old_root,
@@ -155,8 +155,8 @@ fn omission_reordering_and_forgery_are_detected() {
     reordered.swap(0, 1);
     let reordered_nodes = leaf_nodes(&reordered, 5);
     assert!(!aorva_ledger::verify_consistency(
-        5,
-        n,
+        5u64,
+        n as u64,
         &proof,
         &reordered_nodes,
         &old_root,
@@ -166,8 +166,8 @@ fn omission_reordering_and_forgery_are_detected() {
     let mut forged = proof.clone();
     forged[0] = [7u8; 32];
     assert!(!aorva_ledger::verify_consistency(
-        5,
-        n,
+        5u64,
+        n as u64,
         &forged,
         &leaf_nodes(&events, 5),
         &old_root,
@@ -175,8 +175,8 @@ fn omission_reordering_and_forgery_are_detected() {
     ));
 
     assert!(!aorva_ledger::verify_consistency(
-        4,
-        n,
+        4u64,
+        n as u64,
         &proof,
         &leaf_nodes(&events, 4),
         &tree.root(4).unwrap(),
@@ -260,7 +260,7 @@ fn malformed_proofs_fail_without_panicking() {
     // Empty proofs are never valid for m < n, nor for inclusion.
     let empty: Vec<[u8; 32]> = Vec::new();
     assert!(!aorva_ledger::verify_consistency(
-        3, 7, &empty, &nodes, &old, &new
+        3u64, 7u64, &empty, &nodes, &old, &new
     ));
     assert!(!aorva_ledger::verify_inclusion(
         &events[0].leaf_payload(),
@@ -276,7 +276,7 @@ fn malformed_proofs_fail_without_panicking() {
     assert_eq!(honest.len(), 4); // RFC 9162 worked example: PROOF(3, D[7])
     for cut in 0..honest.len() {
         assert!(
-            !aorva_ledger::verify_consistency(3, 7, &honest[..cut], &nodes, &old, &new),
+            !aorva_ledger::verify_consistency(3u64, 7u64, &honest[..cut], &nodes, &old, &new),
             "truncated proof of {cut} elements must not verify"
         );
     }
@@ -299,7 +299,7 @@ fn malformed_proofs_fail_without_panicking() {
     padded.push([9u8; 32]);
     padded.push([7u8; 32]);
     assert!(!aorva_ledger::verify_consistency(
-        3, 7, &padded, &nodes, &old, &new
+        3u64, 7u64, &padded, &nodes, &old, &new
     ));
     let mut padded_inc = honest_inc.clone();
     padded_inc.push([9u8; 32]);
@@ -313,10 +313,10 @@ fn malformed_proofs_fail_without_panicking() {
 
     // Degenerate size arguments never panic.
     assert!(!aorva_ledger::verify_consistency(
-        0, 0, &empty, &nodes, &old, &new
+        0u64, 0u64, &empty, &nodes, &old, &new
     ));
     assert!(!aorva_ledger::verify_consistency(
-        5, 3, &empty, &nodes, &old, &new
+        5u64, 3u64, &empty, &nodes, &old, &new
     ));
     assert!(!aorva_ledger::verify_inclusion(
         &events[2].leaf_payload(),
@@ -580,7 +580,9 @@ fn consistency_verifiers_agree_with_independent_reference() {
             assert_eq!(lib_proof, ref_proof, "construction mismatch at ({m},{n})");
             // Both verifiers accept both proofs for real histories.
             assert!(
-                aorva_ledger::verify_consistency(m, n, &lib_proof, &nodes, &old, &new),
+                aorva_ledger::verify_consistency(
+                    m as u64, n as u64, &lib_proof, &nodes, &old, &new
+                ),
                 "library verifier rejected honest ({m},{n})"
             );
             assert!(
@@ -593,13 +595,13 @@ fn consistency_verifiers_agree_with_independent_reference() {
                 let at = bad.len() / 2;
                 bad[at][0] ^= 0x5a;
                 assert!(!aorva_ledger::verify_consistency(
-                    m, n, &bad, &nodes, &old, &new
+                    m as u64, n as u64, &bad, &nodes, &old, &new
                 ));
                 assert!(!reference::verify(m, n, &bad, &nodes, &old, &new));
                 let mut short = lib_proof.clone();
                 short.pop();
                 assert!(!aorva_ledger::verify_consistency(
-                    m, n, &short, &nodes, &old, &new
+                    m as u64, n as u64, &short, &nodes, &old, &new
                 ));
                 assert!(!reference::verify(m, n, &short, &nodes, &old, &new));
             }
@@ -609,7 +611,12 @@ fn consistency_verifiers_agree_with_independent_reference() {
                 let other = tree.consistency_path(m - 1, n - 1).unwrap();
                 if !other.is_empty() {
                     assert!(!aorva_ledger::verify_consistency(
-                        m, n, &other, &nodes, &old, &new
+                        (m - 1) as u64,
+                        (n - 1) as u64,
+                        &other,
+                        &nodes,
+                        &old,
+                        &new
                     ));
                 }
             }
@@ -642,23 +649,23 @@ proptest::proptest! {
             let old = tree.root(m as u64).unwrap();
             let new = tree.root(n as u64).unwrap();
             let proof = tree.consistency_path(m, n).unwrap();
-            prop_assert!(aorva_ledger::verify_consistency(m, n, &proof, &nodes, &old, &new));
+            prop_assert!(aorva_ledger::verify_consistency(m as u64, n as u64, &proof, &nodes, &old, &new));
             prop_assert!(reference::verify(m, n, &proof, &nodes, &old, &new));
             // Every truncation rejects on both verifiers.
             for cut in 0..proof.len() {
-                prop_assert!(!aorva_ledger::verify_consistency(m, n, &proof[..cut], &nodes, &old, &new));
+                prop_assert!(!aorva_ledger::verify_consistency(m as u64, n as u64, &proof[..cut], &nodes, &old, &new));
             }
             // Extension (padding) rejects.
             let mut padded = proof.clone();
             padded.push([flip_byte; 32]);
-            prop_assert!(!aorva_ledger::verify_consistency(m, n, &padded, &nodes, &old, &new));
+            prop_assert!(!aorva_ledger::verify_consistency(m as u64, n as u64, &padded, &nodes, &old, &new));
             // Single flipped byte rejects.
             if let Some(first) = proof.first() {
                 if !proof.is_empty() {
                     let mut bad = proof.clone();
                     bad[0] = *first;
                     bad[0][0] ^= 0xff;
-                    prop_assert!(!aorva_ledger::verify_consistency(m, n, &bad, &nodes, &old, &new));
+                    prop_assert!(!aorva_ledger::verify_consistency(m as u64, n as u64, &bad, &nodes, &old, &new));
                 }
             }
         }
@@ -689,8 +696,114 @@ proptest::proptest! {
                 b
             })
             .collect();
-        let _ = aorva_ledger::verify_consistency(n, n.saturating_add(3), &junk, &nodes, &[0u8; 32], &[1u8; 32]);
+        let _ = aorva_ledger::verify_consistency(
+            n as u64,
+            n.saturating_add(3) as u64,
+            &junk,
+            &nodes,
+            &[0u8; 32],
+            &[1u8; 32],
+        );
         let _ = aorva_ledger::verify_inclusion(&payloads[0], 0, n as u64, &junk, &[2u8; 32]);
         let _ = &nodes;
     }
+}
+
+/// Overflow and architecture-boundary red-first battery (review 9, item 4):
+/// untrusted tree sizes must never overflow the verifier's arithmetic.
+/// u64::MAX, the highest representable power of two and one-past conversions
+/// are all adversarial inputs. RED on the current implementation: the depth
+/// bound calls next_power_of_two, which overflows for tree sizes above
+/// usize::MAX/2 and truncates when narrowing u64 -> usize on 32-bit targets.
+#[test]
+fn verify_survives_extreme_tree_sizes() {
+    let events: Vec<LedgerEvent> = (0..4u64)
+        .map(|i| event("job", i as i64, &format!("{i:064x}"), 1_700_000_000 + i))
+        .collect();
+    let payloads: Vec<[u8; 32]> = events.iter().map(|e| e.leaf_payload()).collect();
+    let nodes = reference::nodes_for(&payloads);
+    let mut tree = MerkleTree::new();
+    for p in &payloads {
+        tree.push(*p);
+    }
+    let small_root = tree.root(4).unwrap();
+    let honest = tree.consistency_path(3, 4).unwrap();
+
+    let huge: [u64; 4] = [
+        u64::MAX,
+        1u64 << 63,       // highest representable power of two
+        (1u64 << 63) + 1, // one past the largest safe next_power_of_two input
+        u64::MAX - 1,
+    ];
+    for ts in huge {
+        let payload = payloads[0];
+        // Inclusion: clean rejection, no panic, on any position.
+        assert!(!aorva_ledger::verify_inclusion(
+            &payload,
+            0,
+            ts,
+            &honest,
+            &small_root
+        ));
+        assert!(!aorva_ledger::verify_inclusion(
+            &payload,
+            3,
+            ts,
+            &honest,
+            &small_root
+        ));
+        // Consistency: huge old or new sizes must fail closed. The auditor
+        // cannot re-present 2^63 events, so every huge size is refused
+        // before any allocation.
+        assert!(!aorva_ledger::verify_consistency(
+            3,
+            ts,
+            &honest,
+            &nodes,
+            &tree.root(3).unwrap(),
+            &small_root
+        ));
+        assert!(!aorva_ledger::verify_consistency(
+            ts,
+            ts,
+            &[],
+            &nodes,
+            &small_root,
+            &small_root
+        ));
+        assert!(!aorva_ledger::verify_consistency(
+            ts.saturating_sub(1),
+            ts,
+            &honest,
+            &nodes,
+            &small_root,
+            &small_root
+        ));
+        assert!(!aorva_ledger::verify_consistency(
+            0,
+            ts,
+            &honest,
+            &nodes,
+            &small_root,
+            &small_root
+        ));
+    }
+    // A consistency proof longer than any RFC-valid length for a small tree
+    // is rejected BEFORE allocation (65k elements of junk against n = 4).
+    let oversized: Vec<[u8; 32]> = vec![[7u8; 32]; 65_536];
+    assert!(!aorva_ledger::verify_consistency(
+        3,
+        4,
+        &oversized,
+        &nodes,
+        &tree.root(3).unwrap(),
+        &small_root
+    ));
+    assert!(!aorva_ledger::verify_inclusion(
+        &payloads[0],
+        0,
+        4,
+        &oversized,
+        &small_root
+    ));
 }

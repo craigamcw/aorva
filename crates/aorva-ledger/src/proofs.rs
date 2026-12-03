@@ -112,12 +112,20 @@ pub fn verify_inclusion(
     proof: &[[u8; 32]],
     root: &[u8; 32],
 ) -> bool {
-    if tree_size == 0 || index >= tree_size {
+    // Architecture-independent narrowing: a size that cannot address a real
+    // span on this target is refused, never truncated.
+    let ts = match usize::try_from(tree_size) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if ts == 0 || index >= tree_size {
         return false;
     }
     // The walk consumes at most one sibling per tree level, so a proof
-    // longer than the depth is oversized; reject by bound before walking.
-    let depth = 64 - (tree_size as usize).next_power_of_two().leading_zeros() as usize;
+    // longer than ceil(log2(tree_size)) is oversized; reject by bound
+    // before walking. Computed without next_power_of_two, which overflows
+    // past usize::MAX/2.
+    let depth = ceil_log2(ts) as usize;
     if proof.len() > depth {
         return false;
     }
@@ -131,7 +139,7 @@ pub fn verify_inclusion(
         if count == 1 {
             return Some((leaf_node(leaf_payload), consumed));
         }
-        let split = count.next_power_of_two() / 2;
+        let split = split_pow2(count);
         if index < split {
             let (left, next) = mirror(proof, consumed, leaf_payload, split, index)?;
             // Leaf-order proof: the child consumed the front; this level's
@@ -145,10 +153,30 @@ pub fn verify_inclusion(
             Some((node_hash(&left, &right), next + 1))
         }
     }
-    match mirror(proof, 0, leaf_payload, tree_size as usize, index as usize) {
+    match mirror(proof, 0, leaf_payload, ts, index as usize) {
         Some((candidate, consumed)) => consumed == proof.len() && candidate == *root,
         None => false,
     }
+}
+
+/// ceil(log2(count)) for count >= 1, without next_power_of_two overflow:
+/// e.g. count = usize::MAX yields BITS, every count yields an exponent that
+/// directly addresses its own subtree split.
+fn ceil_log2(count: usize) -> u32 {
+    if count <= 1 {
+        0
+    } else {
+        usize::BITS - (count - 1).leading_zeros()
+    }
+}
+
+/// The RFC subtree split for count >= 2: the largest power of two strictly
+/// below count, and count/2 when count itself is a power of two. Identical
+/// to count.next_power_of_two()/2 for every count, but overflow-safe up to
+/// usize::MAX.
+fn split_pow2(count: usize) -> usize {
+    debug_assert!(count >= 2);
+    1 << (ceil_log2(count) - 1)
 }
 
 /// Verify a consistency proof between the trusted old tree of `m` leaves
@@ -170,8 +198,8 @@ pub fn verify_inclusion(
 /// the trusted old root, so a ledger substituting old event bytes is caught
 /// without any proof at all.
 pub fn verify_consistency(
-    m: usize,
-    n: usize,
+    m: u64,
+    n: u64,
     proof: &[[u8; 32]],
     presented_leaf_nodes: &[[u8; 32]],
     old_root: &[u8; 32],
@@ -179,13 +207,18 @@ pub fn verify_consistency(
 ) -> bool {
     // Range guards (also the documented m == 0 answer: RFC 9162 defines the
     // proof for 0 < first < second, and an Aorva audit always witnesses a
-    // non-empty checkpoint first).
-    if n == 0 || m == 0 || m > n || presented_leaf_nodes.len() < m {
+    // non-empty checkpoint first). Narrowing is checked: sizes the target
+    // cannot address fail closed, never truncate.
+    let (mu, nu) = match (usize::try_from(m), usize::try_from(n)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false,
+    };
+    if nu == 0 || mu == 0 || mu > nu || presented_leaf_nodes.len() < mu {
         return false;
     }
     // Aorva strengthener: the presented history must hash to the trusted
     // old checkpoint root.
-    if mth(&presented_leaf_nodes[..m]) != *old_root {
+    if mth(&presented_leaf_nodes[..mu]) != *old_root {
         return false;
     }
     if m == n {
@@ -193,6 +226,14 @@ pub fn verify_consistency(
     }
     // Step 1: an empty proof never verifies for m < n.
     if proof.is_empty() {
+        return false;
+    }
+    // Resource bound BEFORE allocation: an RFC-valid consistency proof
+    // never exceeds ceil(log2(n)) elements beyond the possible power-of-two
+    // prepend (verified across the exhaustive differential sweep). Anything
+    // longer is a padded or foreign proof; allocating proportional to it
+    // would let an untrusted peer drive memory exhaustion.
+    if proof.len() > ceil_log2(nu) as usize + 2 {
         return false;
     }
     // Step 2: when the old tree is an exact power of two, the walk begins
@@ -203,8 +244,8 @@ pub fn verify_consistency(
     }
     path.extend(proof.iter());
     // Step 3: fn and sn hold leaf-count positions below first and second.
-    let mut fn_pos = m as u64 - 1;
-    let mut sn_pos = n as u64 - 1;
+    let mut fn_pos = m - 1;
+    let mut sn_pos = n - 1;
     // Step 4: right-shift both equally until LSB(fn) is unset.
     while fn_pos & 1 == 1 {
         fn_pos >>= 1;
