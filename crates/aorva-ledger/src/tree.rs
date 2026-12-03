@@ -139,6 +139,14 @@ impl MerkleTree {
         Some(subproof(&self.leaf_nodes[..n], m, true))
     }
 
+    /// The Merkle tree hash (RFC 6962 section 2.1) over an explicit slice
+    /// of leaf nodes. Public because auditors compose node hashes
+    /// themselves (recomputing subtree roots from presented history, and
+    /// checking RFC 9162 worked-example shapes).
+    pub fn mth_nodes(nodes: &[[u8; 32]]) -> [u8; 32] {
+        mth(nodes)
+    }
+
     /// The first committed leaf node (required by the consistency verifier,
     /// which reconstructs the old root from it plus the proof).
     pub fn first_leaf_node(&self) -> Option<[u8; 32]> {

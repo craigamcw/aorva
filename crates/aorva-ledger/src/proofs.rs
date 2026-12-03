@@ -1,4 +1,12 @@
 //! Proof verification, signed tree checkpoints and the auditor-facing API.
+//!
+//! Consistency verification follows RFC 9162 section 2.1.4.2 exactly: one
+//! walk of the proof accumulates BOTH the old root (`fr`) and the new root
+//! (`sr`) from the same consumed elements, so the same proof establishes
+//! that the trusted old checkpoint and the claimed new checkpoint describe
+//! one append-only history. Consumption is index-checked on both verifiers:
+//! malformed, truncated, oversized or padded proofs return a clean failure
+//! and can never panic an auditor process.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::json;
@@ -93,9 +101,10 @@ impl LedgerCheckpoint {
 
 /// Verify an RFC 6962 inclusion proof: the event's leaf payload, its
 /// position and the path must reconstruct exactly `root`. The proof is
-/// consumed in LIFO order, mirroring exactly how `tree::path` pushes the
-/// sibling nodes. The root must come from a signed checkpoint the auditor
-/// already trusts.
+/// consumed in leaf order exactly as `tree::path` emits it; the element for
+/// each level is read by checked index, so proofs shorter than the tree
+/// structure demands fail instead of panicking, and proofs with unconsumed
+/// trailing siblings are rejected as padded or foreign.
 pub fn verify_inclusion(
     leaf_payload: &[u8; 32],
     index: u64,
@@ -103,104 +112,138 @@ pub fn verify_inclusion(
     proof: &[[u8; 32]],
     root: &[u8; 32],
 ) -> bool {
-    if index >= tree_size || tree_size == 0 {
+    if tree_size == 0 || index >= tree_size {
         return false;
     }
-    let mut proof: Vec<[u8; 32]> = proof.to_vec();
+    // The walk consumes at most one sibling per tree level, so a proof
+    // longer than the depth is oversized; reject by bound before walking.
+    let depth = 64 - (tree_size as usize).next_power_of_two().leading_zeros() as usize;
+    if proof.len() > depth {
+        return false;
+    }
     fn mirror(
-        proof: &mut Vec<[u8; 32]>,
+        proof: &[[u8; 32]],
+        consumed: usize,
         leaf_payload: &[u8; 32],
         count: usize,
         index: usize,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<([u8; 32], usize)> {
         if count == 1 {
-            return Some(leaf_node(leaf_payload));
+            return Some((leaf_node(leaf_payload), consumed));
         }
         let split = count.next_power_of_two() / 2;
         if index < split {
-            let left = mirror(proof, leaf_payload, split, index)?;
-            // Leaf-order proof: the child's siblings sit at the front; this
-            // level's sibling follows. Consume front-first for both.
-            let right = proof.remove(0);
-            Some(node_hash(&left, &right))
+            let (left, next) = mirror(proof, consumed, leaf_payload, split, index)?;
+            // Leaf-order proof: the child consumed the front; this level's
+            // right sibling is the next element, read by checked index.
+            let right = *proof.get(next)?;
+            Some((node_hash(&left, &right), next + 1))
         } else {
-            let right = mirror(proof, leaf_payload, count - split, index - split)?;
-            let left = proof.remove(0);
-            Some(node_hash(&left, &right))
+            let (right, next) =
+                mirror(proof, consumed, leaf_payload, count - split, index - split)?;
+            let left = *proof.get(next)?;
+            Some((node_hash(&left, &right), next + 1))
         }
     }
-    match mirror(&mut proof, leaf_payload, tree_size as usize, index as usize) {
-        Some(candidate) if proof.is_empty() => candidate == *root,
-        _ => false, // unconsumed siblings: a padded or foreign proof
+    match mirror(proof, 0, leaf_payload, tree_size as usize, index as usize) {
+        Some((candidate, consumed)) => consumed == proof.len() && candidate == *root,
+        None => false,
     }
 }
 
-/// Verify an RFC 6962 consistency proof between a trusted old tree of m
-/// leaves and a claimed current tree of n leaves.
+/// Verify a consistency proof between the trusted old tree of `m` leaves
+/// and the claimed current tree of `n` leaves, following RFC 9162 section
+/// 2.1.4.2.
 ///
-/// The auditor recomputes `leaf_nodes_m` by re-hashing the m historical
-/// ledger events the ledger presents for the old prefix; a mismatch against
-/// the trusted old checkpoint catches tampering, omission or substitution of
-/// OLD history before the proof is even applied. The proof then extends that
-/// verified prefix to the claimed new root, mirroring the RFC 6962 SUBPROOF
-/// recursion: the boolean `b` records whether a subtree IS the old tree
-/// (b=true: an m==n base recomputes the root locally and consumes nothing)
-/// or merely CONTAINS it (b=false: an m==n base consumes the subtree root
-/// that generation emitted as a plain sibling). Emissions are consumed
-/// front-first in the order the generator's recursion returns them.
+/// The iterative walk accumulates `fr` (the reconstructed old root) and
+/// `sr` (the reconstructed new root) from the SAME consumed elements: the
+/// old tree's structure is proven by the proof's own old-prefix elements,
+/// never by an independent calculation, so the same proof establishes both
+/// roots. Step numbers in comments refer to RFC 9162 section 2.1.4.2. Every
+/// proof element is read by checked index: under-length, over-length and
+/// mismatched proofs fail instead of panicking.
+///
+/// `presented_leaf_nodes` is the auditor's own re-hash of the history the
+/// ledger presents for the first `m` events (see
+/// `Ledger::leaf_nodes_from_payloads`). Aorva strengthens the RFC baseline:
+/// before applying the proof, the presented history must itself reproduce
+/// the trusted old root, so a ledger substituting old event bytes is caught
+/// without any proof at all.
 pub fn verify_consistency(
     m: usize,
     n: usize,
     proof: &[[u8; 32]],
-    leaf_nodes_m: &[[u8; 32]],
+    presented_leaf_nodes: &[[u8; 32]],
     old_root: &[u8; 32],
     new_root: &[u8; 32],
 ) -> bool {
-    if n == 0 || m == 0 || m > n || leaf_nodes_m.len() < m {
+    // Range guards (also the documented m == 0 answer: RFC 9162 defines the
+    // proof for 0 < first < second, and an Aorva audit always witnesses a
+    // non-empty checkpoint first).
+    if n == 0 || m == 0 || m > n || presented_leaf_nodes.len() < m {
         return false;
     }
-    if mth(leaf_nodes_m) != *old_root {
+    // Aorva strengthener: the presented history must hash to the trusted
+    // old checkpoint root.
+    if mth(&presented_leaf_nodes[..m]) != *old_root {
         return false;
     }
     if m == n {
         return proof.is_empty() && old_root == new_root;
     }
+    // Step 1: an empty proof never verifies for m < n.
     if proof.is_empty() {
         return false;
     }
-    let mut proof: Vec<[u8; 32]> = proof.to_vec();
-
-    fn verify_range(
-        proof: &mut Vec<[u8; 32]>,
-        leaf_nodes_m: &[[u8; 32]],
-        len: usize,
-        m_global: usize,
-        b: bool,
-    ) -> Option<[u8; 32]> {
-        let m_local = m_global.min(len);
-        if m_local == len {
-            // m == n base.
-            return if b {
-                Some(mth(&leaf_nodes_m[leaf_nodes_m.len() - len..]))
-            } else {
-                Some(proof.remove(0))
-            };
+    // Step 2: when the old tree is an exact power of two, the walk begins
+    // from the trusted old root itself.
+    let mut path: Vec<&[u8; 32]> = Vec::with_capacity(proof.len() + 1);
+    if m.is_power_of_two() {
+        path.push(old_root);
+    }
+    path.extend(proof.iter());
+    // Step 3: fn and sn hold leaf-count positions below first and second.
+    let mut fn_pos = m as u64 - 1;
+    let mut sn_pos = n as u64 - 1;
+    // Step 4: right-shift both equally until LSB(fn) is unset.
+    while fn_pos & 1 == 1 {
+        fn_pos >>= 1;
+        sn_pos >>= 1;
+    }
+    // Step 5: fr and sr start at the first path element (checked read).
+    let mut next = 0usize;
+    let first = *path[0];
+    let mut fr = first;
+    let mut sr = first;
+    let path_len = path.len();
+    // Step 6: fold the remaining elements.
+    while next + 1 < path_len {
+        next += 1;
+        let c = path[next];
+        // 6.1: an element consumed after the accumulation is complete is
+        // surplus: a padded or foreign proof.
+        if sn_pos == 0 {
+            return false;
         }
-        debug_assert!(m_local > 0, "consumer ranges always contain old leaves");
-        let k = len.next_power_of_two() / 2;
-        if m_local <= k {
-            let left = verify_range(proof, leaf_nodes_m, k, m_global, b)?;
-            let right = proof.remove(0);
-            Some(node_hash(&left, &right))
+        if fn_pos & 1 == 1 || fn_pos == sn_pos {
+            // 6.2: c is a LEFT sibling for both accumulators.
+            fr = node_hash(c, &fr);
+            sr = node_hash(c, &sr);
+            // 6.2.c: when fn == sn (LSB unset), shift until set or zero.
+            if fn_pos & 1 == 0 {
+                while fn_pos & 1 == 0 && fn_pos != 0 {
+                    fn_pos >>= 1;
+                    sn_pos >>= 1;
+                }
+            }
         } else {
-            let right = verify_range(proof, leaf_nodes_m, len - k, m_global - k, false)?;
-            let left = proof.remove(0);
-            Some(node_hash(&left, &right))
+            // 6.2 otherwise: c is only a RIGHT sibling for the new side.
+            sr = node_hash(&sr, c);
         }
+        // 6.3.
+        fn_pos >>= 1;
+        sn_pos >>= 1;
     }
-
-    match verify_range(&mut proof, leaf_nodes_m, n, m, true) {
-        Some(candidate) if proof.is_empty() => candidate == *new_root,
-        _ => false, // unconsumed elements: a padded or foreign proof
-    }
+    // Step 7: both roots reconstructed from the same walk, positions spent.
+    fr == *old_root && sr == *new_root && sn_pos == 0
 }
