@@ -1032,7 +1032,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         "legacy install must upgrade to both migrations"
     );
     s2.install_schema().await.unwrap();
@@ -1042,7 +1042,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 13,
+        versions_after, 16,
         "re-running install_schema must be a no-op"
     );
 
@@ -1664,7 +1664,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 13, "each migration must be recorded exactly once");
+    assert_eq!(rows, 16, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -1964,8 +1964,8 @@ async fn replay_cannot_undo_revocation() {
         aorva_store::signing::receipt_envelope_for_test(&verifier, &stale);
     let err = s.record_signed_receipt(&stale_envelope).await.unwrap_err();
     assert!(
-        matches!(err, aorva_store::Error::Invalid),
-        "a stale signed pass must be refused by monotonicity, got {err:?}"
+        err.to_string().contains("stale receipt"),
+        "a stale signed pass must be refused by monotonicity at the SQL boundary, got {err:?}"
     );
     assert!(!elig().await, "stale passes stay blocked");
 }
@@ -1985,4 +1985,371 @@ fn harness_urls_never_reuse_admin_credentials() {
     );
     let bare = "postgres://10.9.8.7:5432";
     assert_eq!(harness_hostport(bare), "10.9.8.7:5432");
+}
+
+#[tokio::test]
+async fn sql_boundary_rejects_stale_receipt() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // RED: monotonicity must be enforced at the SQL boundary itself (inside
+    // the locked ingestion transaction), not only by the Rust caller.
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let vk = "a".repeat(64);
+    let sig = "b".repeat(128);
+    let hash = "c".repeat(64);
+    sqlx::query(
+        "SELECT store_authenticated_receipt('ev', $1, $2, $3::numeric, $4::numeric, \
+         'opacus-rdp', 'sql-verifier', 'revoked', $5::bigint, $6, $7, $8, $9)",
+    )
+    .bind(&auth_id)
+    .bind(&digest)
+    .bind(i64::try_from(RES_E).unwrap())
+    .bind(i64::try_from(RES_D).unwrap())
+    .bind(now + 30)
+    .bind(&token_digest)
+    .bind(&vk)
+    .bind(&sig)
+    .bind(&hash)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // A submission OLDER than the recorded newest decision must be refused by
+    // the SQL boundary; only the Rust path previously rejected it.
+    let err = sqlx::query(
+        "SELECT store_authenticated_receipt('ev', $1, $2, $3::numeric, $4::numeric, \
+         'opacus-rdp', 'sql-verifier', 'pass', $5::bigint, $6, $7, $8, $9)",
+    )
+    .bind(&auth_id)
+    .bind(&digest)
+    .bind(i64::try_from(RES_E).unwrap())
+    .bind(i64::try_from(RES_D).unwrap())
+    .bind(now + 20)
+    .bind(&token_digest)
+    .bind(&vk)
+    .bind(&sig)
+    .bind(&hash)
+    .fetch_one(s.pool_ref())
+    .await
+    .expect_err("the SQL boundary must refuse receipts older than the newest decision");
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "expected the stale-receipt rejection, got {err:?}"
+    );
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM verification_receipt WHERE job_id = 'ev'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(n, 1, "the stale submission must not be persisted");
+}
+
+#[tokio::test]
+async fn receipt_scope_sequence_is_verifier_agnostic() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    // The per-scope receipt sequence must be unique across the ENTIRE
+    // (job, evidence digest) scope regardless of which verifier issued the
+    // receipt: the constraint must cover exactly (job_id, evidence_digest,
+    // seq) with no verifier component.
+    let cols: Vec<String> = sqlx::query(
+        "SELECT a.attname \
+         FROM pg_index i \
+         JOIN pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey::smallint[]) \
+         WHERE c.relname = 'verification_receipt_scope_seq' AND n.nspname = 'public' \
+         ORDER BY a.attname",
+    )
+    .fetch_all(s.pool_ref())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.get::<String, _>("attname"))
+    .collect();
+    assert_eq!(
+        cols,
+        vec![
+            "evidence_digest".to_string(),
+            "job_id".to_string(),
+            "seq".to_string()
+        ],
+        "the scope-sequence constraint must not include the verifier identity"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_receipts_cannot_supersede_decisions() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (db, s, operator, verifier) = fresh_db(&admin, 80_000_000_000, 60_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, db);
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // A second verifier identity through its own store configuration.
+    let verifier_b = SigningKey::from_bytes(&[0x78; 32]);
+    let config_b = aorva_store::StoreConfig {
+        operator_vk_hex: aorva_store::signing::vk_hex(&verifier.verifying_key()),
+        verifier_vk_hex: Some(aorva_store::signing::vk_hex(&verifier_b.verifying_key())),
+    };
+
+    let s = std::sync::Arc::new(s);
+    let store_b = std::sync::Arc::new(
+        Store::connect_with_config(&url, 2, &config_b)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap(),
+    );
+    let digest = std::sync::Arc::new(digest);
+
+    async fn mk_env(
+        s: &Store,
+        digest: &str,
+        verifier: &SigningKey,
+        ts: u64,
+        verdict: &str,
+    ) -> String {
+        {
+            let (auth_id, token_digest): (String, String) = sqlx::query_as(
+                "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') \
+                 FROM workload WHERE id = 'ev'",
+            )
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+            let payload = aorva_store::signing::ReceiptPayload {
+                accountant: "opacus-rdp".into(),
+                auth_id,
+                delta_fixed: RES_D,
+                evidence_digest: digest.to_string(),
+                epsilon_fixed: RES_E,
+                job: "ev".into(),
+                token_digest,
+                verifier_id: "concurrent-verifier".into(),
+                verified_at: ts,
+                verdict: verdict.into(),
+                version: 1,
+            };
+            aorva_store::signing::receipt_envelope_for_test(verifier, &payload).1
+        }
+    }
+
+    // Baseline pass, then a CONCURRENT storm: a revocation ABOVE the recorded
+    // decision and several stale passes (re-signed with OLDER timestamps,
+    // from two different verifier identities through separate stores). Under
+    // the previous split check-then-insert design the stale passes could race
+    // past the timestamp validation before the revocation committed.
+    let pass_env = mk_env(&s, &digest, &verifier, now, "pass").await;
+    s.record_signed_receipt(&pass_env).await.unwrap();
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(5));
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let barrier = barrier.clone();
+        let (target, env) = if i % 2 == 0 {
+            let env = mk_env(&s, &digest, &verifier, now + 3, "pass").await;
+            (s.clone(), env)
+        } else {
+            let env = mk_env(&store_b, &digest, &verifier_b, now + 3, "pass").await;
+            (store_b.clone(), env)
+        };
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            target.record_signed_receipt(&env).await
+        }));
+    }
+    let rev_env = mk_env(&s, &digest, &verifier, now + 5, "revoked").await;
+    let rev_handle = {
+        let barrier = barrier.clone();
+        let s2 = s.clone();
+        let env = rev_env;
+        tokio::spawn(async move {
+            barrier.wait().await;
+            s2.record_signed_receipt(&env).await
+        })
+    };
+
+    for h in handles {
+        let r = h.await.unwrap();
+        // Each stale submission is either refused at the SQL boundary (it
+        // raced BEHIND the revocation) or lands BEFORE the revocation commits
+        // (then it is genuinely newer than the baseline pass and sits below
+        // the revocation in the ledger order). Both outcomes are safe; the
+        // end-state assertions below pin the invariant either way.
+        if let Err(e) = r {
+            assert!(
+                e.to_string().contains("stale receipt"),
+                "a refused concurrent submission must cite the stale-receipt rule, got {e:?}"
+            );
+        }
+    }
+    rev_handle.await.unwrap().unwrap();
+
+    // Release stays blocked after the concurrent storm, and the recorded
+    // sequence order agrees with verification-time order (older lands first).
+    let elig = s.release_check("ev", ART_OK, CFG_A, POLICY).await.unwrap();
+    assert!(
+        !elig,
+        "revocation must dominate the concurrent stale passes"
+    );
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT seq, EXTRACT(EPOCH FROM verified_at)::bigint, verdict \
+         FROM verification_receipt WHERE job_id='ev' AND evidence_digest=$1 ORDER BY seq",
+    )
+    .bind(&*digest)
+    .fetch_all(s.pool_ref())
+    .await
+    .unwrap();
+    let seqs: Vec<i64> = rows.iter().map(|(sq, _, _)| *sq).collect();
+    assert_eq!(
+        seqs,
+        (1..=seqs.len() as i64).collect::<Vec<i64>>(),
+        "scope sequences must be dense and unique across verifiers"
+    );
+    for w in rows.windows(2) {
+        assert!(
+            w[0].1 <= w[1].1,
+            "sequence order must agree with verification-time order: {rows:?}"
+        );
+    }
+    // THE invariant: the newest decision in the scope is the revocation, no
+    // matter how the concurrent submissions interleaved.
+    assert_eq!(
+        rows.last().unwrap().2,
+        "revoked",
+        "the highest-sequence receipt must be the revocation: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn receipt_persistence_includes_canonical_bytes() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 80_000_000_000, 60_000_000_000_000).await;
+    s.reserve("ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event \
+         WHERE job_id = 'ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id,
+        delta_fixed: RES_D,
+        evidence_digest: digest.clone(),
+        epsilon_fixed: RES_E,
+        job: "ev".into(),
+        token_digest,
+        verifier_id: "test-verifier".into(),
+        verified_at: std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        verdict: "pass".into(),
+        version: 2,
+    };
+    let (canonical, envelope) =
+        aorva_store::signing::receipt_envelope_for_test(&verifier, &payload);
+    s.record_signed_receipt(&envelope).await.unwrap();
+    let (stored_canonical, stored_version): (String, i64) = sqlx::query_as(
+        "SELECT receipt_canonical, protocol_version FROM verification_receipt \
+         WHERE job_id = 'ev' AND evidence_digest = $1",
+    )
+    .bind(&digest)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_canonical, canonical,
+        "the receipt's exact canonical bytes must be persisted verbatim"
+    );
+    assert_eq!(stored_version, 2, "the protocol version must be persisted");
+}
+
+#[tokio::test]
+async fn migration_checksums_detect_publish_divergence() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (db, s, _operator, _verifier) = fresh_db(&admin, 1_000, 1_000).await;
+    // RED: tampering with a recorded checksum simulates a published
+    // migration file that diverges from the definition a database was built
+    // with; the reinstall must refuse instead of silently upgrading.
+    sqlx::query("UPDATE schema_migrations SET checksum = repeat('0', 64) WHERE version = 5")
+        .execute(s.pool_ref())
+        .await
+        .unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, db);
+    let auditor = Store::connect_with_config(
+        &url,
+        2,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(
+                &SigningKey::from_bytes(&[0x11; 32]).verifying_key(),
+            ),
+            verifier_vk_hex: None,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    let err = auditor
+        .install_schema()
+        .await
+        .expect_err("a divergent published migration must fail the install");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("checksum") || msg.contains("diverges"),
+        "expected a checksum divergence error, got {msg:?}"
+    );
 }

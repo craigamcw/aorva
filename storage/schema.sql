@@ -98,55 +98,137 @@ CREATE FUNCTION release_check(job text, artifact text, cfg text, policy_version 
  SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed' AND w.artifact_digest=artifact AND w.config_digest=cfg AND w.policy=policy_version AND d.policy=policy_version AND EXISTS (SELECT 1 FROM accounting_event a WHERE a.job_id=w.id AND a.event='committed' AND a.evidence_digest IS NOT NULL) FROM workload w JOIN privacy_domain d ON d.id=w.domain_id WHERE w.id=job),false)
 $$;
 
--- Migration 004 mirror (verification receipts)
--- Independent verification receipts: a receipt is produced OUTSIDE the
--- store by the independent verifier (which recomputes the accountant
--- estimate from the authenticated evidence); release eligibility requires a
--- pass receipt bound to the reconciled evidence digest.
+-- Verification receipts (consolidated through migration 016): an
+-- append-only, authenticated history of verification decisions. The receipt
+-- scope sequence is VERIFIER-AGNOSTIC and unique per (job, evidence digest);
+-- the store records the EXACT canonical signed payload and its protocol
+-- version so historical receipts verify byte-for-byte without
+-- reconstruction. PostgreSQL does NOT verify Ed25519 signatures: the Rust
+-- store boundary verifies the envelope against its configured verifier key
+-- before calling this definer, and the ingestion function trusts those
+-- assertions (documented residual trust assumption).
 CREATE TABLE verification_receipt (
-  seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   job_id text NOT NULL REFERENCES workload(id),
   evidence_digest text NOT NULL CHECK (evidence_digest ~ '^[0-9a-f]{64}$'),
   epsilon_fixed numeric(20,0) NOT NULL CHECK (epsilon_fixed >= 0),
   delta_fixed numeric(20,0) NOT NULL CHECK (delta_fixed >= 0),
   accountant text NOT NULL,
   verifier text NOT NULL,
-  verdict text NOT NULL CHECK (verdict IN ('pass','fail')),
-  verified_at timestamptz NOT NULL DEFAULT now()
+  verdict text NOT NULL CHECK (verdict IN ('pass','fail','revoked')),
+  verified_at timestamptz NOT NULL DEFAULT now(),
+  verifier_vk text,
+  receipt_sig text,
+  token_digest text,
+  receipt_hash text,
+  seq bigint,
+  receipt_canonical text,
+  protocol_version bigint,
+  CONSTRAINT verification_receipt_scope_seq UNIQUE (job_id, evidence_digest, seq),
+  CONSTRAINT verification_receipt_hash_unique UNIQUE (receipt_hash)
 );
 CREATE INDEX verification_receipt_job_digest
   ON verification_receipt(job_id, evidence_digest);
 
-CREATE FUNCTION record_receipt(
-  job text, p_digest text, p_eps numeric, p_delta numeric,
-  p_accountant text, p_verifier text, p_verdict text)
-RETURNS boolean LANGUAGE plpgsql AS $$
+-- The authoritative receipt ingestion path: SECURITY DEFINER, hardened
+-- search path (pg_temp explicitly last), locked per receipt scope so
+-- monotonicity validation and sequence allocation happen atomically with the
+-- INSERT. The unsigned record_receipt path is removed.
+CREATE FUNCTION store_authenticated_receipt(
+  job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric,
+  p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint,
+  p_token_digest text, p_verifier_vk text, p_receipt_sig text, p_receipt_hash text,
+  p_receipt_canonical text, p_protocol_version bigint)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE w workload%ROWTYPE; v_max timestamptz; next_seq bigint;
 BEGIN
-  IF p_verdict NOT IN ('pass','fail') OR p_digest IS NULL
-     OR p_digest !~ '^[0-9a-f]{64}$' OR p_accountant IS NULL OR p_verifier IS NULL
-     OR length(p_accountant)=0 OR length(p_verifier)=0 THEN
-    RAISE EXCEPTION 'invalid verification receipt';
+  IF p_verdict NOT IN ('pass','fail','revoked') THEN
+    RAISE EXCEPTION 'invalid verdict';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM workload w WHERE w.id=job) THEN
-    RAISE EXCEPTION 'unknown job';
+  IF p_digest IS NULL OR p_digest !~ '^[0-9a-f]{64}$'
+     OR p_token_digest IS NULL OR p_token_digest !~ '^[0-9a-f]{64}$'
+     OR p_verifier_vk IS NULL OR p_verifier_vk !~ '^[0-9a-f]{64}$'
+     OR p_receipt_sig IS NULL OR p_receipt_sig !~ '^[0-9a-f]{128}$'
+     OR p_receipt_hash IS NULL OR p_receipt_hash !~ '^[0-9a-f]{64}$'
+     OR p_auth_id IS NULL OR length(p_auth_id) = 0
+     OR p_accountant IS NULL OR length(p_accountant) = 0
+     OR p_verifier IS NULL OR length(p_verifier) = 0
+     OR p_eps IS NULL OR p_delta IS NULL OR p_eps < 0 OR p_delta < 0
+     OR p_verified_at IS NULL OR p_verified_at <= 0
+     OR p_receipt_canonical IS NULL OR length(p_receipt_canonical) = 0
+     OR p_protocol_version IS NULL OR p_protocol_version <= 0 THEN
+    RAISE EXCEPTION 'invalid authenticated receipt';
   END IF;
-  INSERT INTO verification_receipt(job_id, evidence_digest, epsilon_fixed, delta_fixed, accountant, verifier, verdict)
-  VALUES(job, p_digest, p_eps, p_delta, p_accountant, p_verifier, p_verdict);
+  SELECT * INTO STRICT w FROM public.workload WHERE id=job;
+  IF w.auth_id IS NULL OR w.auth_id <> p_auth_id
+     OR w.token_digest IS NULL OR w.token_digest <> p_token_digest THEN
+    RAISE EXCEPTION 'receipt does not match the authoritative workload';
+  END IF;
+  IF p_eps > w.e OR p_delta > w.d THEN
+    RAISE EXCEPTION 'receipt bound outside the reservation';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('aorva_receipt:' || job || ':' || p_digest, 0));
+  SELECT MAX(verified_at) INTO v_max FROM public.verification_receipt
+    WHERE job_id = job AND evidence_digest = p_digest;
+  IF v_max IS NOT NULL AND to_timestamp(p_verified_at) < v_max THEN
+    RAISE EXCEPTION 'stale receipt rejected: monotonic verification time required';
+  END IF;
+  SELECT COALESCE(MAX(seq), 0) + 1 INTO next_seq FROM public.verification_receipt
+    WHERE job_id = job AND evidence_digest = p_digest;
+  INSERT INTO public.verification_receipt(
+    job_id, evidence_digest, epsilon_fixed, delta_fixed, accountant, verifier,
+    verdict, verified_at, verifier_vk, receipt_sig, token_digest, receipt_hash,
+    seq, receipt_canonical, protocol_version)
+  VALUES (job, p_digest, p_eps, p_delta, p_accountant, p_verifier,
+          p_verdict, to_timestamp(p_verified_at), p_verifier_vk, p_receipt_sig,
+          p_token_digest, p_receipt_hash, next_seq,
+          p_receipt_canonical, p_protocol_version);
   RETURN true;
 END $$;
 
--- Release eligibility now REQUIRES a pass receipt whose evidence digest
--- matches the digest recorded on the committed reconciliation event.
-DROP FUNCTION IF EXISTS release_check(text,text,text,text);
+-- Release eligibility: the LATEST receipt row per (job, evidence digest)
+-- decides; it must be a pass with authenticated metadata whose bounds agree
+-- with the reservation and the reconciled values; a failure or revocation
+-- newer than the latest pass dominates.
 CREATE FUNCTION release_check(job text, artifact text, cfg text, policy_version text)
-RETURNS boolean LANGUAGE sql AS $$
- SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed' AND w.artifact_digest=artifact
-   AND w.config_digest=cfg AND w.policy=policy_version AND d.policy=policy_version
-   AND EXISTS (SELECT 1 FROM accounting_event a WHERE a.job_id=w.id AND a.event='committed' AND a.evidence_digest IS NOT NULL)
-   AND EXISTS (SELECT 1 FROM verification_receipt r
-        JOIN accounting_event a ON a.job_id=w.id AND a.event='committed'
-        WHERE r.job_id=w.id AND r.evidence_digest=a.evidence_digest AND r.verdict='pass')
-   FROM workload w JOIN privacy_domain d ON d.id=w.domain_id WHERE w.id=job),false)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+ WITH committed AS (
+   SELECT a.evidence_digest, a.reported_e, a.reported_d
+     FROM public.accounting_event a
+    WHERE a.job_id = release_check.job AND a.event='committed'
+      AND a.evidence_digest IS NOT NULL
+ ), latest AS (
+   SELECT r.verdict, r.receipt_sig, r.verifier_vk, r.token_digest,
+          r.epsilon_fixed, r.delta_fixed, r.verified_at, r.seq
+     FROM public.verification_receipt r
+    WHERE r.job_id = release_check.job
+      AND r.evidence_digest = (SELECT evidence_digest FROM committed)
+    ORDER BY r.seq DESC
+    LIMIT 1
+ )
+ SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed'
+    AND w.artifact_digest=artifact AND w.config_digest=cfg
+    AND w.policy=policy_version AND d.policy=policy_version
+    AND w.auth_id IS NOT NULL AND w.token_digest IS NOT NULL
+    AND (SELECT evidence_digest FROM committed) IS NOT NULL
+    AND l.verdict = 'pass'
+    AND l.receipt_sig IS NOT NULL AND l.verifier_vk IS NOT NULL
+    AND l.token_digest = w.token_digest
+    AND l.epsilon_fixed <= w.e AND l.delta_fixed <= w.d
+    AND l.epsilon_fixed = (SELECT reported_e FROM committed)
+    AND l.delta_fixed = (SELECT reported_d FROM committed)
+    AND NOT EXISTS (
+      SELECT 1 FROM public.verification_receipt r
+       WHERE r.job_id = release_check.job
+         AND r.evidence_digest = (SELECT evidence_digest FROM committed)
+         AND r.verdict IN ('fail','revoked')
+         AND (r.verified_at, r.seq) > (l.verified_at, l.seq)
+    )
+   FROM public.workload w
+   JOIN public.privacy_domain d ON d.id=w.domain_id
+   CROSS JOIN latest l
+   WHERE w.id=release_check.job), false)
 $$;
 
 -- The store's reconcile implementation reads authoritative state (read-only)

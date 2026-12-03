@@ -202,6 +202,18 @@ const MIGRATIONS: &[(i64, &str)] = &[
         13,
         include_str!("../../../storage/migrations/013_definer_hardening.sql"),
     ),
+    (
+        14,
+        include_str!("../../../storage/migrations/014_locked_receipt_ingestion.sql"),
+    ),
+    (
+        15,
+        include_str!("../../../storage/migrations/015_receipt_canonical_persistence.sql"),
+    ),
+    (
+        16,
+        include_str!("../../../storage/migrations/016_migration_checksums.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -267,11 +279,14 @@ impl Store {
         // advanced finds the pending set smaller and converges.
         for attempt in 0..6u32 {
             match self.install_schema_once().await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.verify_publications().await,
                 Err(e) => {
                     let current = self.max_applied_version().await.unwrap_or(0);
                     if current as usize >= MIGRATIONS.len() {
-                        return Ok(());
+                        // The version table looks complete: surface the real
+                        // reason (a verification refusal) rather than the
+                        // stale transient error.
+                        return self.verify_publications().await;
                     }
                     if attempt + 1 == 6 {
                         return Err(e);
@@ -280,7 +295,7 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        self.verify_publications().await
     }
 
     /// Highest recorded migration version (0 when unset).
@@ -304,7 +319,8 @@ impl Store {
                 .await?;
             raw_sql(
                 "CREATE TABLE IF NOT EXISTS schema_migrations \
-                 (version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+                 (version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), \
+                 checksum text)",
             )
             .execute(&mut *tx)
             .await?;
@@ -332,8 +348,9 @@ impl Store {
             match next {
                 Some((version, sql)) => {
                     raw_sql(sql).execute(&mut *tx).await?;
-                    sqlx::query("INSERT INTO schema_migrations(version) VALUES ($1)")
+                    sqlx::query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)")
                         .bind(version)
+                        .bind(signing::digest_hex(sql.as_bytes()))
                         .execute(&mut *tx)
                         .await?;
                     tx.commit().await?;
@@ -345,6 +362,48 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Checksum policy (migration 016): a recorded version must match its
+    /// published file bytes; a recorded version without a file is a
+    /// divergent schema; a legacy NULL checksum is backfilled once. ALWAYS
+    /// runs at the end of [`install_schema`], even when the version table is
+    /// already complete, so a divergent published migration can never be
+    /// masked by the fast path.
+    async fn verify_publications(&self) -> sqlx::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let recorded: Vec<(i64, Option<String>)> =
+            sqlx::query_as("SELECT version, checksum FROM schema_migrations ORDER BY version")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (version, checksum) in &recorded {
+            let Some((_, sql)) = MIGRATIONS.iter().find(|(v, _)| v == version) else {
+                return Err(sqlx::Error::Configuration(Box::<dyn std::error::Error + Send + Sync>::from(
+                    format!(
+                        "migration {version} recorded in schema_migrations but absent from the published set"
+                    ),
+                )));
+            };
+            let want = signing::digest_hex(sql.as_bytes());
+            match checksum {
+                None => {
+                    sqlx::query("UPDATE schema_migrations SET checksum = $1 WHERE version = $2")
+                        .bind(&want)
+                        .bind(version)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                Some(have) if *have == want => {}
+                Some(_) => {
+                    return Err(sqlx::Error::Configuration(Box::<dyn std::error::Error + Send + Sync>::from(
+                        format!(
+                            "migration {version} diverges from its published checksum: history is immutable, corrections land as new migrations"
+                        ),
+                    )));
+                }
+            }
+        }
+        tx.commit().await
     }
 
     /// Bootstrap the single population (operator-controlled, immutable policy).
@@ -627,26 +686,15 @@ impl Store {
         if r.job.is_empty() || r.auth_id.is_empty() {
             return Err(Error::Invalid);
         }
-        // Monotonic time across ALL verifiers for this evidence: an older
-        // submission cannot supersede a newer failure or revocation.
-        let (latest,): (Option<i64>,) = sqlx::query_as(
-            "SELECT COALESCE(EXTRACT(EPOCH FROM MAX(verified_at))::bigint, 0) \
-             FROM verification_receipt WHERE job_id = $1 AND evidence_digest = $2",
-        )
-        .bind(&r.job)
-        .bind(&r.evidence_digest)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_db)?;
-        if let Some(earlier) = latest {
-            if (i64::try_from(r.verified_at).unwrap_or(i64::MAX)) < earlier {
-                return Err(Error::Invalid);
-            }
-        }
+        // Authoritative ordering enforcement lives INSIDE the database:
+        // store_authenticated_receipt holds a per-scope transaction lock,
+        // validates verified_at monotonicity and allocates the sequence in
+        // the same transaction as the INSERT (migration 014). A Rust-side
+        // pre-check would race with concurrent submissions.
         let recorded: bool = sqlx::query_scalar(
             "SELECT store_authenticated_receipt(\
                  $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
-                 $9::bigint, $10, $11, $12, $13)",
+                 $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
         )
         .bind(&r.job)
         .bind(&r.auth_id)
@@ -661,6 +709,8 @@ impl Store {
         .bind(verifier_vk_hex)
         .bind(hex_envelope_sig(envelope_json)?)
         .bind(signing::digest_hex(canonical.as_bytes()))
+        .bind(canonical.clone())
+        .bind(pg_i64(r.version)?)
         .fetch_one(&self.pool)
         .await
         .map_err(map_db)?;
