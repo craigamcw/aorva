@@ -359,7 +359,7 @@ def main() -> int:
     run_ledger_cli("ledger-commit", verify_url, "prod-run")
     run_ledger_cli("ledger-checkpoint", verify_url, str(int(time.time()) + 120))
     pub_url = f"{pool_base}/{db_name}?user={rt_app}&password={pw_app}"
-    pub = _publish_stage(pub_url, model_path, artifact)
+    pub = _publish_stage(pub_url, verify_url, db_url, model_path, artifact)
     if pub != "delivered":
         raise RuntimeError(f"controlled publication did not deliver: {pub}")
     # Authorisation, disclosure and confirmed delivery are three separate
@@ -401,9 +401,9 @@ def main() -> int:
 
 
 
-def _publish_stage(pub_url: str, model_path: str, digest: str) -> str:
-    """Register the actual model bytes, authorise, disclose (egress), confirm."""
-    # The restricted session: publication flows through the SQL definers only.
+def _publish_stage(pub_url: str, verify_url: str, db: str, model_path: str, digest: str) -> str:
+    """Register the model bytes (publish role), authorise/egress/confirm through
+    the authenticated verification-boundary interface (the Rust authority)."""
     def psql(sql: str, url: str = pub_url) -> str:
         r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
         if r.returncode != 0:
@@ -413,22 +413,36 @@ def _publish_stage(pub_url: str, model_path: str, digest: str) -> str:
         weights_hex = f.read().hex()
     # Register: only the EXACT digest-bound bytes may enter controlled
     # storage (the restricted identity cannot read the table directly: the
-    # EGRESS path is the disclosure definer).
+    # EGRESS path is the verification boundary's).
     psql(f"SELECT register_model_checkpoint('prod-run', '{weights_hex}')")
-    # Authorise: the definer requires requested == authoritative == registered
-    # and the receipt-inclusion commitment (designate/commit/checkpoint ran in
-    # main() with the ledger operator key as trusted config).
-    permit = psql(f"SELECT request_model_publication('prod-run', '{digest}')").strip()
+    # Authorise through the COMPLETE authenticated interface (the Rust
+    # authority): checkpoint signature verification against the trusted
+    # operator key, Merkle verification of the committed prefix against the
+    # accepted root, the durable acceptance record, and the expiring
+    # single-use permit bound to the receipt hash + checkpoint identity +
+    # artifact digest. The pipeline's env carries the operator key as
+    # trusted configuration (set in main()).
+    permit = run_ledger_cli("model-authorise", db, "prod-run", digest)
+    permit = permit.rsplit("permit=", 1)[-1].strip()
     if len(permit) != 64:
         raise RuntimeError(f"unexpected permit encoding: {permit!r}")
-    # Committed disclosure: the interface RELEASES the exact registered bytes
-    # through its return value; there is no other path to obtain them.
-    disclosed = psql(
-        f"SELECT record_model_disclosure('prod-run', '{permit}', 'opacus-worker')").strip()
+    # Durable egress: the trusted service commits the disclosure authorisation
+    # (disclosure row, consumed permit, transfer_started record) in its own
+    # statement BEFORE the bytes cross the boundary; the result carries the
+    # exact registered bytes.
+    egress_line = run_ledger_cli("model-egress", db, "prod-run", permit)
+    disclosed = egress_line.rsplit("bytes_hex=", 1)[-1].strip()
     if disclosed != weights_hex:
         raise RuntimeError("the controlled interface did not release the exact authorized bytes")
-    # Confirmed external delivery is a separate record.
-    psql(f"SELECT confirm_model_delivery('prod-run', '{digest}', 'opacus-worker', 'artifact://prod-run')")
+    # The externally acknowledged outcome is a separate audited record.
+    run_ledger_cli("model-confirm", db, "prod-run", permit)
+    # The DURABLE record proves the commit-before-transfer property: the
+    # bytes were only handed out after the authorisation committed.
+    transfer = psql(
+        "SELECT state FROM artifact_egress WHERE job = 'prod-run'",
+        db).strip()
+    if transfer != "confirmed_delivery":
+        raise RuntimeError(f"durable egress lifecycle incomplete: {transfer}")
     return "delivered"
 
 
@@ -544,10 +558,13 @@ def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
     # evidence for the inclusion check).
     run_ledger_cli("ledger-commit", db, "revoke-run")
     run_ledger_cli("ledger-checkpoint", db, str(iat + 90))
-    # Register + authorise: permit issued while the evidence is authoritative.
+    # Register (restricted publish session) + authorise through the COMPLETE
+    # authenticated interface (Rust: signature + Merkle verification and the
+    # acceptance record under the trusted operator key).
     weights_hex = weights.hex()
     psql(f"SELECT register_model_checkpoint('revoke-run', '{weights_hex}')", db)
-    permit = psql(f"SELECT request_model_publication('revoke-run', '{digest}')", db).strip()
+    permit = run_ledger_cli("model-authorise", db, "revoke-run", digest)
+    permit = permit.rsplit("permit=", 1)[-1].strip()
     if len(permit) != 64:
         raise RuntimeError(f"revocation permit not issued: {permit!r}")
     # The verifier REVOKES the accounting evidence with the SAME key that
@@ -575,11 +592,15 @@ def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
     with open(receipt_path, "w") as f:
         f.write(receipt)
     run_cli("receipt", db, receipt_path)
-    # The controlled interface must REFUSE: revocation stands.
+    # The controlled interface must REFUSE: revocation stands. The egress
+    # runs through the verification boundary's CLI (the durable transfer
+    # path); the definer refuses on the audit-evidence policy and the
+    # release policy.
     try:
-        psql(f"SELECT record_model_disclosure('revoke-run', '{permit}', 'opacus-worker')", db)
+        run_ledger_cli("model-egress", db, "revoke-run", permit)
     except RuntimeError as e:
-        if "no longer release-eligible" not in str(e):
+        msg = str(e)
+        if ("no longer release-eligible" not in msg) and ("CHANGED" not in msg):
             raise
         print("CONTROLLED EGRESS REFUSED FOR REVOKED ARTIFACT")
         return "refused"
