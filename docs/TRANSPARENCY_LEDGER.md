@@ -246,37 +246,44 @@ and gates every step, the scratch rows preserve the stored leaf payloads
 byte-for-byte, and the reconstruction equality is the same one the live
 append boundary enforces.
 
-## Abstract model of the combined protocol (review 11 rewrite)
+## Abstract model of the combined protocol (review 12)
 
-`proofs/check_model.py` models THREE INDEPENDENT state dimensions and was
-rewritten after review 11 identified that the first version conflated
-accounting settlement with receipt acceptance:
+`proofs/check_model.py` models FOUR independent state dimensions and, after
+review 12, reflects the implementation's actual receipt boundary:
 
-1. Accounting lifecycle per workload (settlement states + freeze).
+1. Accounting lifecycle per workload: the settlement states plus the
+   freeze flag, with BOTH running -> uncertain transitions - the ordinary
+   non-freezing timeout (action 'uncertain') AND the over-cap incident
+   (reconcile exceeding the reservation, which freezes).
 2. Authenticated receipt history: zero or more receipts per workload, each
-   pass / fail / revoked - committed and charged-uncertain workloads WITHOUT
-   receipts are modelled, multiple receipts and revocations included.
-3. Ledger delivery per accepted receipt: pending / in_flight / committed.
+   pass / fail / revoked with a submission timestamp; committed and
+   charged-uncertain workloads WITHOUT receipts are modelled; receipts are
+   also accepted for RUNNING and UNCERTAIN workloads - the authoritative
+   SQL ingestion boundary (012/013) requires the workload to exist with
+   matching auth/token and in-reservation bounds, NOT settlement.
+3. Ledger delivery per accepted receipt: pending / in_flight / committed;
+   the idempotent fast path consumes any redundant obligation, so a state
+   with E + O = 2 cannot persist.
+4. Release: explicit release ATTEMPTS with independently checked
+   preconditions and postconditions; ReleaseEligible(j) = committed AND an
+   effective passing receipt AND an unfrozen domain (P8), with the
+   effective verdict the (timestamp, fail-dominance) maximum so a stale or
+   equal-time pass cannot override a revocation.
 
-The fused atomic transition is RECEIPT ACCEPTANCE + OBLIGATION CREATION
-(migration 022) - accounting settlement and receipt acceptance are separate
-labelled transitions. Every labelled transition carries asserted
-preconditions and postconditions; wrong-ledger attempts, interrupted
-deliveries (in_flight -> abort -> pending) and idempotent retries are
-EXPLICIT labelled transitions, not omissions from the relation. In every
-reachable state the model checks the invariant
-forall r in R_accepted: E_L(r) + O_L(r) = 1 (review 10) together with the
-accounting properties (exposure safety, freeze closure, composition, path
-independence).
+The fused atomic transition remains RECEIPT ACCEPTANCE + OBLIGATION
+CREATION (migration 022). The durable maintenance state of migration 026
+refuses runtime appends and checkpoints across the whole historical-
+upgrade window, and designation reconciles obligations transactionally at
+first configuration (repairing the unset-designation edge).
 
-Non-vacuity is mechanical: a mutation battery runs four broken transition
+Non-vacuity is mechanical: the mutation battery runs SIX broken transition
 implementations (acceptance without obligation, event-without-consume,
-wrong-ledger discharge, retry re-creating the obligation) and requires each
-to be caught by its named property (P5, P6, P7) - reported in the checker
-output as Mutation tests detected: 4/4. The refinement mapping from every
-abstract transition to the authoritative Rust and SQL operations, the
-explicitly unrepresented behaviours and the bounded-model-checking scope
-statement live in docs/FORMAL_REFINEMENT.md.
+wrong-ledger discharge, retry re-creating the obligation, unauthorised
+release, stale-pass reinstatement) and requires each to be caught by its
+named property - reported as Mutation tests detected: 6/6 over the
+300K-state space. The refinement mapping, the explicitly unrepresented
+behaviours and the bounded-model-checking scope statement live in
+docs/FORMAL_REFINEMENT.md.
 
 ## Appends are authoritative (reviews 8 and 9)
 
