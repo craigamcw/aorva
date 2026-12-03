@@ -30,10 +30,79 @@ fn admin_base(admin: &str) -> String {
     format!("{scheme}{authority}/postgres")
 }
 
+/// The test-run resource registry: every created database is tracked under
+/// the PROCESS's identity, and a destruction guard guarantees the database
+/// is dropped (terminating its sessions first) even when a test panics.
+/// Completed runs must leave no unexpected databases behind (review 19).
+extern "C" fn drop_all_tracked_at_exit() {
+    // The process is exiting: no async runtime, so the destruction path uses
+    // the same tooling the operators have (psql). Errors are swallowed: the
+    // recovery utility sweeps anything that escaped (review 19).
+    let tracked: Vec<String> = {
+        let guard = test_databases().lock();
+        match guard {
+            Ok(g) => g.iter().cloned().collect(),
+            Err(p) => {
+                eprintln!("aorva-test-lifecycle: poisoned registry, recovering");
+                p.into_inner().iter().cloned().collect()
+            }
+        }
+    };
+    let admin = std::env::var("DATABASE_URL").unwrap_or_default();
+    if admin.is_empty() {
+        eprintln!("aorva-test-lifecycle: no DATABASE_URL at exit");
+        return;
+    }
+    for name in tracked.iter() {
+        let _ = std::process::Command::new("psql")
+            .arg(&admin)
+            .args([
+                "-tAc",
+                &format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \\
+                     WHERE datname = '{name}' AND pid <> pg_backend_pid()"
+                ),
+            ])
+            .output();
+        let out = std::process::Command::new("psql")
+            .arg(&admin)
+            .args([
+                "-tAc",
+                &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+            ])
+            .output();
+        let _ = out;
+    }
+}
+
+fn test_databases() -> &'static std::sync::Mutex<Vec<String>> {
+    use std::sync::Mutex;
+    static RESOURCES: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    RESOURCES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The process's unique test-run identity: pid + wall nanos at startup.
+fn test_run_identity() -> &'static str {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        format!(
+            "aorva_r_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    })
+}
+
+/// Terminates the database's sessions and drops it. Errors are swallowed:
+/// destruction best-effort at unwind time; the recovery utility removes
+/// anything that escaped.
 fn fresh_name() -> String {
     format!(
         "aorva_l_{}_{}",
-        std::process::id(),
+        test_run_identity().trim_start_matches("aorva_r_"),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -142,6 +211,17 @@ async fn connect_fresh() -> (Store,) {
         .execute(&mut conn)
         .await
         .unwrap();
+    // Track the resource under THIS test-run's identity; the atexit hook
+    // guarantees destruction after successes, failures and panics (review 19).
+    unsafe {
+        // Idempotent: exit handlers run in reverse registration order and
+        // this one is registered exactly once for the process.
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            libc::atexit(drop_all_tracked_at_exit);
+        });
+    }
+    test_databases().lock().unwrap().push(name.clone());
     let url = format!(
         "{}/{}",
         admin_base(&admin).rsplit_once('/').unwrap().0,

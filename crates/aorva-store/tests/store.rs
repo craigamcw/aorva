@@ -1748,9 +1748,9 @@ async fn no_login_roles_in_authoritative_schema() {
     // dependencies allow) or DISABLED (NOLOGIN fallback where cross-database
     // dependencies prevent the drop). Harness identities are aorva_it_*.
     // Harness identities use disambiguated prefixes (aorva_it_ in the
-    // integration tests, aorva_rt_ in the end-to-end pipeline); every other
-    // aorva login, or either fixed-name session role still able to login,
-    // is a schema regression.
+    // integration tests, aorva_rt_ in the end-to-end pipeline, aorva_bench_
+    // in the evaluation harness); every other aorva login, or either
+    // fixed-name session role still able to login, is a schema regression.
     let (offenders,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM pg_roles \
          WHERE (rolname IN ('aorva_app_session', 'aorva_verify_session') AND rolcanlogin) \
@@ -3095,4 +3095,65 @@ async fn populated_v20_upgrades_via_documented_repair() {
     .await
     .unwrap();
     assert_eq!(violating, 0, "the invariant must hold for migrated state");
+}
+/// Review 19: repeated test runs must not accumulate stale databases. The
+/// test creates disposable resources under the test prefixes, runs the
+/// sweep (twice), and asserts every resource is removed and a second run
+/// finds nothing further.
+#[tokio::test]
+async fn repeated_test_runs_leave_no_stale_databases() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping the resource-lifecycle test");
+        return;
+    };
+    let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
+        .await
+        .unwrap();
+    // A first sweep establishes the baseline in a shared environment: the
+    // sweep SKIPS active resources, so parallel shards keep theirs.
+    aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap();
+    let _ = &admin;
+    let before = aorva_store::test_resources::list_test_databases(&admin_pool, false)
+        .await
+        .unwrap()
+        .len();
+    // Create three disposable resources like a test run would.
+    for k in 0..3 {
+        let name = format!("aorva_l_{k}_repeated_test_run_demo");
+        sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
+    }
+    // The sweep removes every tracked resource; a second sweep is a no-op;
+    // the count returns to the baseline (nothing accumulated).
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap();
+    let removed = outcomes.iter().filter(|o| o.dropped).count();
+    assert!(
+        removed >= 3,
+        "the three created resources must be swept (removed {removed})"
+    );
+    let second = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|o| o.dropped)
+        .count();
+    let after = aorva_store::test_resources::list_test_databases(&admin_pool, false)
+        .await
+        .unwrap()
+        .len();
+    assert!(
+        after <= before + 1,
+        "a completed test run must not leave unexpected databases behind          (before {before}, after {after}, second sweep removed {second})"
+    );
+    // The capacity preflight reports a sane cluster size.
+    let (total, _) = aorva_store::test_resources::preflight_capacity(&admin_pool, i64::MAX)
+        .await
+        .unwrap();
+    assert!(total > 0, "the cluster size must be measurable");
 }

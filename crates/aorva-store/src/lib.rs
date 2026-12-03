@@ -5,6 +5,18 @@
 //! operator-controlled databases with synthetic or approved data.
 #![forbid(unsafe_code)]
 pub mod signing;
+/// Test resource lifecycle: tracked test resources, the safe abandoned-
+/// resource sweep and the cluster-capacity preflight (review 19).
+pub mod test_resources;
+
+/// The administrative base URL pointing at the shared `postgres` database
+/// on the same server, for cluster-level maintenance (test-resource sweeps).
+pub fn test_admin_base(url: &str) -> String {
+    let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let (scheme, rest) = url.split_at(scheme_end);
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    format!("{scheme}{authority}/postgres")
+}
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{raw_sql, PgPool, Row};
 
