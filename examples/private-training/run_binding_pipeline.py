@@ -138,6 +138,10 @@ def main() -> int:
         format=serialization.PrivateFormat.Raw,
         encryption_algorithm=serialization.NoEncryption(),
     )).hex()
+    # Review 17 identity separation: the AUTHENTICATOR holds only the
+    # operator's public verification key from trusted configuration; the
+    # private signing key stays with the checkpoint signer.
+    os.environ["AORVA_CHECKPOINT_VK_HEX"] = operator_vk
 
     # 2. bootstrap a fresh disposable database
     out = run_cli("bootstrap", main_url, "100000000000000000", "100000000000000000", "policy-a")
@@ -481,6 +485,12 @@ def _revocation_stage(pool_base: str, db_name: str, out_dir: str) -> str:
     payload_bytes = canonical(payload)
     token = "aorva1." + b64u(payload_bytes) + "." + b64u(bytes.fromhex(ed_sign(operator, payload_bytes)))
     os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk
+    os.environ["AORVA_CHECKPOINT_VK_HEX"] = operator_vk
+    os.environ["AORVA_LEDGER_OPERATOR_SK_HEX"] = (operator.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )).hex()
     run_cli("bind", db, "revoke-run", token)
     weights = b"aorva-revocation-model-checkpoint\x00" + os.urandom(64)
     digest = sha256_hex(weights)
