@@ -14,3 +14,7 @@ belong in authoritative schema migrations, library APIs or CI workflows: they
 are provisioned exclusively by the test harness and removed afterwards.
 
 Every schema change must be validated against both a fresh installation and an existing installation of the previous published version. Replaced functions must have their obsolete signatures explicitly removed.
+
+## Authoritative-boundary rule
+
+Never duplicate authoritative database mutations in application-layer fast paths. Every optimisation must preserve the same privilege checks, transaction boundaries and invariants as the normal path: if a SQL definer already performs an operation securely under the installer's role, the application layer may read (for classification or snapshotting) but must route every mutation through that definer, even at the cost of a redundant round trip.
