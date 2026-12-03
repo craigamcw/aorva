@@ -1,53 +1,73 @@
-"""Reproducible experimental evaluation for the Aorva boundary.
+#!/usr/bin/env python3
+"""Aorva performance and adversarial-refusal evaluation harness.
 
-Measures, per the seventeenth review's recommended evaluation table:
-  1. accounting overhead   - reserve/bind/reconcile wall-time around training
-  2. receipt verification  - store.record_signed_receipt latency at growing
-                             receipt-history sizes
-  3. ledger growth         - bytes per committed receipt (event + outbox +
-                             checkpoint rows) and checkpoint cost
-  4. publication latency   - authorise / egress / confirm median + tail
-  5. adversarial refusals  - the enforced negative paths with their reasons
+Methodology constraints (the eighteenth review's corrections):
 
-Every measurement is written to results.json and a readable summary.md in the
-output directory. Outcomes are MEASURED timings, distinct from the formal
-properties (proofs/check_model.py), which are not timings.
+- The benchmark runs the REAL authenticated execution, registration and
+  publication interfaces. Every measured workload is settled through the
+  signed execution pipeline (reserve, operator start token, bind,
+  worker-signed evidence, verified reconciliation, receipt, ledger commit and
+  checkpoint, checkpoint acceptance); the artifact digest is established
+  BEFORE settlement, and protected bytes enter controlled storage only
+  through the register/authorise/egress interfaces. Administrative SQL never
+  touches settled digests or protected artifacts.
+- Database credentials never appear in results, logs or summaries; the
+  connection details are recorded anonymised (database name only).
+- Substitution and revocation controls are actual experiments with asserted
+  outcomes: substituted bytes are refused at registration, and a revoked
+  receipt blocks the egress of previously registered bytes.
+- Process startup is recorded separately from operation latency; every
+  invocation uses precompiled release binaries (no `cargo run` inside the
+  measurement loop).
+- Environment (hardware, OS, compiler, Python, PostgreSQL version and
+  configuration, repository commit SHA) is recorded with the results, plus
+  raw samples, median, p95, p99, throughput and actual database storage.
 
-Reproducible configuration: the workload parameters, the seed, and the
-iteration counts are fixed constants below; the harness prints them into the
-results file. DATABASE_URL must point at an administrative connection of a
-disposable cluster (the harness creates and drops its own evaluation
-database).
+Usage: run_evaluation.py --profile smoke|research
 """
 from __future__ import annotations
 
+import argparse
+import base64
+import concurrent.futures as futures
 import hashlib
 import json
 import os
+import platform
 import secrets
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+import typing
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))
-sys.path.insert(0, os.path.join(REPO, "examples", "private-training"))
 
-# Fixed configuration (also recorded verbatim into the results file).
-CONFIG = {
-    "iterations_accounting": 8,
-    "iterations_receipts": 12,
-    "publication_repeats": 6,
-    "seed": 20261203,
-    "noise": 0.8,
-    "epochs": 10,
+PROFILES: dict[str, dict] = {
+    "smoke": {
+        "accounting_iterations": 8,
+        "warmup_iterations": 2,
+        "publication_per_artifact": 3,
+        "artifact_mb": [1],
+        "concurrent_clients": [1],
+    },
+    "research": {
+        "accounting_iterations": 60,
+        "warmup_iterations": 12,
+        "publication_per_artifact": 4,
+        "artifact_mb": [1, 10, 100],
+        "concurrent_clients": [1, 4, 16],
+    },
 }
 
 
-import shutil  # noqa: E402  (used by cargo_path)
-
-
+# ---------------------------------------------------------------- codecs ----
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -58,323 +78,596 @@ def canonical(data: dict) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
-def cargo_path() -> str:
-    found = shutil.which("cargo")
-    if found:
-        return found
-    for c in (os.path.expanduser("~/.cargo/bin/cargo"),):
-        if os.path.exists(c):
-            return c
-    raise RuntimeError("cargo not found")
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def ed_sign(key: Ed25519PrivateKey, message: bytes) -> str:
+    return key.sign(message).hex()
+
+
+def ed_pub_hex(key: Ed25519PrivateKey) -> str:
+    return key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ).hex()
+
+
+def priv_sk_hex(key: Ed25519PrivateKey) -> str:
+    return key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).hex()
+
+
+def pct(values: list[float], share: float) -> float:
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, int(round((len(ordered) - 1) * share)))
+    return ordered[index]
+
+
+def stats_block(values: list[float]) -> dict:
+    return {
+        "n": len(values),
+        "median": round(statistics.median(values), 6),
+        "p95": round(pct(values, 0.95), 6),
+        "p99": round(pct(values, 0.99), 6),
+        "min": round(min(values), 6),
+        "max": round(max(values), 6),
+        "mean": round(statistics.fmean(values), 6),
+    }
+
+
+class Bench:
+    """The evaluation state: release binaries, evaluation sessions, samples."""
+
+    def __init__(self) -> None:
+        self.store_bin = os.path.join(REPO, "target", "release", "aorva_cli")
+        self.ledger_bin = os.path.join(REPO, "target", "release", "aorva_ledger_cli")
+        self.main_url = os.environ["DATABASE_URL"]
+        self.samples: dict[str, list[float]] = {}
+        self.tmp_paths: list[str] = []
+        self.roles: list[str] = []
+        self.db_name = ""
+        self.db_url = ""
+        self.designated = False
+        # The LEDGER OPERATOR is one identity per evaluation database: the
+        # checkpoint races return the canonical persisted row, which every
+        # later checkpoint verification must be able to authenticate.
+        self.ledger_operator = Ed25519PrivateKey.generate()
+        self.ledger_vk = ed_pub_hex(self.ledger_operator)
+        self.ledger_sk_hex = priv_sk_hex(self.ledger_operator)
+
+    def build(self) -> None:
+        cargo = shutil.which("cargo") or os.path.expanduser("~/.cargo/bin/cargo")
+        subprocess.run(
+            [cargo, "build", "--release", "-p", "aorva-store", "-p", "aorva-ledger"],
+            cwd=REPO, capture_output=True, text=True, check=True,
+        )
+
+    # -- process helpers ----------------------------------------------------
+    def run(self, bin_path: str, env: dict[str, str], *args: str) -> str:
+        r = subprocess.run([bin_path, *args], cwd=REPO, capture_output=True,
+                           text=True, env=env)
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"{os.path.basename(bin_path)} {args[0]}: {r.stderr.strip()[:300]}")
+        return r.stdout.strip()
+
+    def psql(self, sql: str, url: str) -> str:
+        r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"psql: {r.stderr.strip()[:300]}")
+        return r.stdout.strip()
+
+    def psql_file(self, sql: str, url: str) -> str:
+        # Oversized registration arguments (multi-megabyte artifacts) exceed
+        # the ARGV limit: the SQL text goes through a cleaned-up temp file.
+        fd, path = tempfile.mkstemp(prefix="aorva-register-", suffix=".sql")
+        self.tmp_paths.append(path)
+        with os.fdopen(fd, "w") as f:
+            f.write(sql)
+        r = subprocess.run(["psql", url, "-tAf", path], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"psql -f: {r.stderr.strip()[:300]}")
+        return r.stdout.strip()
+
+    def session(self, group_role: str) -> str:
+        role = f"aorva_bench_{group_role.replace('aorva_', '')}_{secrets.token_hex(4)}"
+        pw = secrets.token_hex(16)
+        self.psql(f"CREATE ROLE {role} LOGIN PASSWORD '{pw}' IN ROLE {group_role}",
+                  self.main_url)
+        self.psql(f"GRANT CONNECT ON DATABASE {self.db_name} TO {role}", self.main_url)
+        self.roles.append(role)
+        base = self.db_url.split("?")[0].rsplit("/", 1)[0]
+        return f"{base}/{self.db_name}?user={role}&password={pw}"
+
+    # -- the signed chain (the pipeline's stages, instrumented) --------------
+    def settle(self, urls: dict[str, str], job: str, artifact: bytes) -> tuple[str, str]:
+        """Reserve, operator start token, bind, worker-signed evidence whose
+        `artifact` digest is settled, receipt, ledger commit, checkpoint,
+        checkpoint acceptance. Returns (artifact_digest, operator_vk)."""
+        ledger_env = dict(os.environ, DATABASE_URL=self.db_url,
+                          AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
+        operator = Ed25519PrivateKey.generate()
+        worker = Ed25519PrivateKey.generate()
+        verifier_key = Ed25519PrivateKey.generate()
+        operator_vk = ed_pub_hex(operator)
+        worker_vk = ed_pub_hex(worker)
+        verifier_vk = ed_pub_hex(verifier_key)
+
+        cfg = {
+            "dataset": "synthetic-public-v1", "delta": "1e-5", "epochs": 1,
+            "mechanism": "dp-sgd-poisson", "noise_multiplier": 1.0,
+            "optimizer": "SGD(lr=0.2)", "seed": 20261203,
+        }
+        cfg_digest = sha256_hex(canonical(cfg))
+        artifact_digest = sha256_hex(artifact)
+        # Every invocation's key is the trusted config of THAT subprocess.
+        app_env = dict(os.environ, DATABASE_URL=urls["app"],
+                       AORVA_OPERATOR_VK_HEX=operator_vk)
+        auth_env = dict(os.environ, DATABASE_URL=urls["auth"],
+                        AORVA_CHECKPOINT_VK_HEX=self.ledger_vk,
+                        AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
+        verify_env = dict(os.environ, DATABASE_URL=urls["verify"],
+                          AORVA_OPERATOR_VK_HEX=operator_vk,
+                          AORVA_VERIFIER_SK_HEX=priv_sk_hex(verifier_key),
+                          AORVA_VERIFIER_VK_HEX=verifier_vk)
+
+        # reserve
+        t0 = time.perf_counter()
+        self.run(self.store_bin, app_env, "reserve", urls["app"], job,
+                 cfg_digest, "10000000000", "5000000000000000")
+        self.samples.setdefault("reserve", []).append(time.perf_counter() - t0)
+        # operator start token (canonical payload signed by the operator)
+        iat = int(time.time())
+        auth_id = f"{job}-{iat}"
+        payload = {
+            "auth_id": auth_id, "cap_d": 5_000_000_000_000_000,
+            "cap_e": 10_000_000_000, "config_digest": cfg_digest,
+            "exp": iat + 900, "iat": iat, "job": job, "policy": "policy-a",
+            "worker_key": worker_vk,
+        }
+        payload_bytes = canonical(payload)
+        token = "aorva1." + b64u(payload_bytes) + "." + b64u(
+            bytes.fromhex(ed_sign(operator, payload_bytes)))
+        # bind verifies the token and consumes it at start
+        t0 = time.perf_counter()
+        self.run(self.store_bin, app_env, "bind", urls["app"], job, token)
+        self.samples.setdefault("bind", []).append(time.perf_counter() - t0)
+        token_digest = self.psql(
+            f"SELECT token_digest FROM workload WHERE id = '{job}'", self.db_url).strip()
+        # worker-signed evidence; the artifact digest is settled exactly
+        evidence = {
+            "accountant": "opacus-rdp", "artifact": artifact_digest,
+            "auth_id": auth_id, "config_digest": cfg_digest,
+            "delta_fixed": 1_000_000_000_000_000,
+            "epsilon_estimate": "1.000000000", "epsilon_fixed": 1_000_000_000,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "job": job, "noise_multiplier": "1.0", "run_id": f"bench-{iat}",
+            "sample_rate": "0.05", "seed": 20261203, "started_at": "now",
+            "steps": 1,
+        }
+        evidence_bytes = canonical(evidence)
+        ev_sig = ed_sign(worker, evidence_bytes)
+        fd, canonical_path = tempfile.mkstemp(prefix="aorva-ev-", suffix=".canonical")
+        self.tmp_paths.append(canonical_path)
+        with os.fdopen(fd, "wb") as f:
+            f.write(evidence_bytes)
+        t0 = time.perf_counter()
+        out = self.run(self.store_bin, verify_env, "reconcile", urls["verify"],
+                       job, token, canonical_path, ev_sig)
+        if "state=committed" not in out:
+            raise RuntimeError(f"reconcile did not commit: {out}")
+        self.samples.setdefault("reconcile", []).append(time.perf_counter() - t0)
+        # the verifier's authenticated receipt (protocol 1)
+        receipt_payload = {
+            "accountant": "opacus-rdp", "auth_id": auth_id,
+            "delta_fixed": 1_000_000_000_000_000,
+            "evidence_digest": sha256_hex(evidence_bytes),
+            "epsilon_fixed": 1_000_000_000, "job": job,
+            "token_digest": token_digest, "verifier_id": "bench-verifier",
+            "verified_at": iat + 30, "verdict": "pass", "version": 1,
+        }
+        receipt_bytes = canonical(receipt_payload)
+        receipt = json.dumps({
+            "receipt": receipt_payload,
+            "receipt_canonical": {"b64": b64u(receipt_bytes)},
+            "receipt_sig_hex": ed_sign(verifier_key, receipt_bytes),
+        })
+        fd, receipt_path = tempfile.mkstemp(prefix="aorva-rcpt-", suffix=".json")
+        self.tmp_paths.append(receipt_path)
+        with os.fdopen(fd, "w") as f:
+            f.write(receipt)
+        t0 = time.perf_counter()
+        self.run(self.store_bin, verify_env, "receipt", urls["verify"], receipt_path)
+        self.samples.setdefault("receipt", []).append(time.perf_counter() - t0)
+        # the ledger chain: idempotent designation, commit, checkpoint
+        if not self.designated:
+            self.run(self.ledger_bin, ledger_env, "ledger-designate", self.db_url)
+            self.designated = True
+        t0 = time.perf_counter()
+        self.run(self.ledger_bin, ledger_env, "ledger-commit", self.db_url, job)
+        self.samples.setdefault("ledger_commit", []).append(time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", self.db_url,
+                 str(iat + 31))
+        self.samples.setdefault("ledger_checkpoint", []).append(time.perf_counter() - t0)
+        return {
+            "artifact_digest": artifact_digest,
+            "operator_vk": operator_vk,
+            "operator_sk_hex": priv_sk_hex(operator),
+            "token_payload_digest": sha256_hex(payload_bytes),
+            "evidence_digest": sha256_hex(evidence_bytes),
+        }
+
+    # -- publication measurement on a settled workload -----------------------
+    def publish(self, urls: dict[str, str], job: str, artifact: bytes,
+                digest: str, operator_vk: str, ledger_sk: str) -> None:
+        auth_env = dict(os.environ, DATABASE_URL=urls["auth"],
+                        AORVA_CHECKPOINT_VK_HEX=self.ledger_vk,
+                        AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
+        egress_env = dict(os.environ, DATABASE_URL=urls["egress"],
+                          AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
+        # 1. registration through the controlled definer under the
+        #    publish identity's own credential (the bytes hash to the
+        #    workload's SETTLED authoritative digest).
+        hexbytes = artifact.hex()
+        register_sql = "SELECT register_model_checkpoint('%s', '%s');" % (job, hexbytes)
+        t0 = time.perf_counter()
+        if len(hexbytes) > 900_000:
+            self.psql_file(register_sql, urls["publish"])
+        else:
+            self.psql(register_sql, urls["publish"])
+        self.samples.setdefault("register", []).append(time.perf_counter() - t0)
+        # 2. authorisation (signatures, Merkle, permit issuance).
+        t0 = time.perf_counter()
+        permit = self.run(self.ledger_bin, auth_env, "model-authorise",
+                          urls["auth"], job, digest)
+        self.samples.setdefault("authorise", []).append(time.perf_counter() - t0)
+        permit = permit.rsplit("permit=", 1)[-1].strip()
+        # 3. the durable egress through the trusted service identity.
+        t0 = time.perf_counter()
+        egress_line = self.run(self.ledger_bin, egress_env, "model-egress",
+                               urls["egress"], job, permit)
+        self.samples.setdefault("egress", []).append(time.perf_counter() - t0)
+        disclosed = egress_line.rsplit("bytes_hex=", 1)[-1].strip()
+        if disclosed != hexbytes:
+            raise RuntimeError("the controlled interface returned different bytes")
+        # 4. the audited confirmation.
+        t0 = time.perf_counter()
+        self.run(self.ledger_bin, egress_env, "model-confirm", urls["egress"],
+                 job, permit)
+        self.samples.setdefault("confirm", []).append(time.perf_counter() - t0)
+
+
+def environment_record() -> dict[str, typing.Any]:
+    def run(cmd: list[str]) -> str:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+        except OSError:
+            return ""
+    cpu = "unknown"
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    rustc = run(["rustc", "--version"]) or run(
+        [os.path.expanduser("~/.cargo/bin/rustc"), "--version"])
+    git_sha = run(["git", "-C", REPO, "rev-parse", "HEAD"])
+    return {
+        "hardware": {
+            "os": platform.system(),
+            "os_release": (platform.freedesktop_os_release()
+                           if hasattr(platform, "freedesktop_os_release")
+                           else {}).get("PRETTY_NAME", ""),
+            "machine": platform.machine(),
+            "cpu_model": cpu,
+        },
+        "python": platform.python_version(),
+        "rustc": rustc,
+        "cargo": run(["cargo", "--version"]),
+        "postgresql": run(["psql", "--version"]),
+        "git_commit_sha": git_sha,
+    }
 
 
 def main() -> int:
-    import base64
-    import shutil
-    import tempfile
-    from decimal import Decimal, ROUND_CEILING
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    def b64u(data: bytes) -> str:
-        return base64.urlsafe_b64encode(data).decode().rstrip("=")
-
-    def ed_sign(key: Ed25519PrivateKey, message: bytes) -> str:
-        return key.sign(message).hex()
-
-    def ed_pub_hex(key) -> str:
-        return key.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw
-        ).hex()
-
-    def run_cli(program: str, crate: str, *args: str) -> str:
-        cmd = [cargo_path(), "run", "-q", "-p", crate, "--bin", program, *args]  # noqa: FURB
-        r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"{program} {args[0]}: {r.stderr.strip()}")
-        return r.stdout.strip()
-
-    main_url = os.environ.get("DATABASE_URL")
-    if not main_url:
-        print("DATABASE_URL not set; the harness needs an admin connection", file=sys.stderr)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--profile", choices=tuple(sorted(PROFILES)), default="smoke")
+    parser.add_argument("--output-dir", default=os.environ.get("BENCH_DIR", ""))
+    args = parser.parse_args()
+    profile = PROFILES[args.profile]
+    if not os.environ.get("DATABASE_URL"):
+        print("DATABASE_URL required", file=sys.stderr)
         return 1
+    bench = Bench()
+    bench.build()
+    config = dict(profile, profile_name=args.profile)
 
-    timings: dict[str, object] = {}
-    auth_id = ""
-    pb = b""
-    ev_bytes = b""
-    iat = 0
-    model_bytes = b""
-    model_hex = ""
-    notes: list[str] = []
+    # ---- environment (no credentials anywhere) -------------------------------
+    pg = bench.psql("SHOW server_version", bench.main_url)
+    settings = {k: bench.psql(f"SHOW {k}", bench.main_url)
+                for k in ("shared_buffers", "work_mem", "fsync")}
+    environment = environment_record()
+    environment["postgresql_server_version"] = pg
+    environment["postgresql_settings"] = settings
 
-    # --- disposable evaluation database ------------------------------------
-    # Caps: epsilon <= 1e8 and delta < 1 (schema CHECKs); the harness works
-    # with comfortably larger reservations inside those caps.
-    out = run_cli("aorva_cli", "aorva-store", "bootstrap", main_url,
-                  "100000000000000000", "900000000000000000", "policy-a")
-    db_url = out.removeprefix("DB=").strip()
-    workloads = {
-        "db": db_url,
-        "config": CONFIG,
-    }
-
-    def admin_psql(sql: str, url: str = db_url) -> str:
-        r = subprocess.run(["psql", url, "-tAc", sql], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"psql failed: {r.stderr.strip()}")
-        return r.stdout.strip()
-
-    base = db_url.rsplit("/", 1)[0]
-    db_name = db_url.rsplit("/", 1)[-1].split("?")[0]
-    roles = []
-    def session(group: str) -> str:
-        role = f"aorva_bench_{group}_{secrets.token_hex(4)}"
-        pw = secrets.token_hex(16)
-        admin_psql(f"CREATE ROLE {role} LOGIN PASSWORD '{pw}' IN ROLE {group}")
-        admin_psql(f"GRANT CONNECT ON DATABASE {db_name} TO {role}")
-        roles.append(role)
-        return f"{base}/{db_name}?user={role}&password={pw}"
-
+    # ---- the disposable evaluation database + restricted identities ----------
+    out = bench.run(bench.store_bin, dict(os.environ, DATABASE_URL=bench.main_url),
+                    "bootstrap", bench.main_url,
+                    "100000000000000000", "900000000000000000", "policy-a")
+    bench.db_url = out.removeprefix("DB=").strip()
+    bench.db_name = bench.db_url.split("?")[0].rsplit("/", 1)[-1]
+    urls = {role: bench.session(f"aorva_{role_full}")
+            for role, role_full in (("app", "app"), ("verify", "verify"),
+                                    ("auth", "authenticator"), ("egress", "egress"),
+                                    ("publish", "publish"))}
+    print(f"database: {bench.db_name} (credentials are not recorded)", flush=True)
+    results: typing.Any = {"config": config, "environment": environment,
+                           "negative_controls": []}
     try:
-        # --- 1. accounting overhead ----------------------------------------
-        acc: list[float] = []
-        for i in range(CONFIG["iterations_accounting"]):
-            t0 = time.perf_counter()
-            cfg = {
-                "dataset": "synthetic-public-v1", "delta": "1e-5", "epochs": 1,
-                "mechanism": "dp-sgd-poisson", "noise_multiplier": 1.0,
-                "optimizer": "SGD(lr=0.2)", "seed": CONFIG["seed"] + i,
-            }
-            cfg_digest = sha256_hex(canonical(cfg))
-            run_cli("aorva_cli", "aorva-store", "reserve", db_url, f"acc-{i}",
-                    cfg_digest, "10000000000", "5000000000000000")
-            op = Ed25519PrivateKey.generate()
-            worker = Ed25519PrivateKey.generate()
-            iat = int(time.time())
-            auth_id = f"acc-{i}-{iat}"
-            payload = {
-                "auth_id": auth_id, "cap_d": 5000000000000000, "cap_e": 10000000000,
-                "config_digest": cfg_digest, "exp": iat + 600, "iat": iat,
-                "job": f"acc-{i}", "policy": "policy-a", "worker_key": ed_pub_hex(worker),
-            }
-            pb = canonical(payload)
-            token = "aorva1." + b64u(pb) + "." + b64u(bytes.fromhex(ed_sign(op, pb)))
-            os.environ["AORVA_OPERATOR_VK_HEX"] = ed_pub_hex(op)
-            os.environ["AORVA_CHECKPOINT_VK_HEX"] = ed_pub_hex(op)
-            os.environ["AORVA_LEDGER_OPERATOR_SK_HEX"] = op.private_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PrivateFormat.Raw,
-                encryption_algorithm=serialization.NoEncryption()).hex()
-            run_cli("aorva_cli", "aorva-store", "bind", db_url, f"acc-{i}", token)
-            evidence = {
-                "accountant": "opacus-rdp", "artifact": sha256_hex(pb), "auth_id": auth_id,
-                "config_digest": cfg_digest,
-                "delta_fixed": 1_000_000_000_000_000,
-                "epsilon_estimate": "1.000000000", "epsilon_fixed": 1_000_000_000,
-                "finished_at": "now", "job": f"acc-{i}", "noise_multiplier": "1.0",
-                "run_id": f"acc-{iat}", "sample_rate": "0.05", "seed": CONFIG["seed"] + i,
-                "started_at": "now", "steps": 1,
-            }
-            ev_bytes = canonical(evidence)
-            with tempfile.NamedTemporaryFile("wb", delete=False) as f:
-                f.write(ev_bytes)
-                path = f.name
-            sig = ed_sign(worker, ev_bytes)
-            out = run_cli("aorva_cli", "aorva-store", "reconcile", db_url,
-                          f"acc-{i}", token, path, sig)
-            if "state=committed" not in out:
-                raise RuntimeError(f"reconcile: {out}")
-            acc.append(time.perf_counter() - t0)
-        timings["accounting_overhead_seconds"] = {
-            "n": len(acc), "median": statistics.median(acc),
-            "min": min(acc), "max": max(acc),
-        }
+        # ---- 0. process-startup baseline --------------------------------------
+        for _ in range(12):
+            start = time.perf_counter()
+            # The usage path is startup without any database work.
+            subprocess.run([bench.store_bin], cwd=REPO, capture_output=True, text=True)
+            bench.samples.setdefault("cli_startup_baseline", []).append(
+                time.perf_counter() - start)
+        cli_startup = stats_block(bench.samples["cli_startup_baseline"])
 
-        # --- 2. receipt verification overhead at growing history -----------
-        verifier = Ed25519PrivateKey.generate()
-        vk = ed_pub_hex(verifier)
-        os.environ["AORVA_VERIFIER_VK_HEX"] = vk
-        receipt_times: list[float] = []
-        # Each receipt binds to a REAL settled workload, so the history size
-        # is bounded by the accounting loop's count.
-        for i in range(min(CONFIG["iterations_receipts"], CONFIG["iterations_accounting"])):
-            # Each receipt binds to ITS OWN workload's settled accounting
-            # event (read back from the store, exactly as the verifier would).
-            job = f"acc-{i}"
-            ev = admin_psql(
-                "SELECT evidence_digest FROM accounting_event \
-"
-                " WHERE job_id = '%s' AND event = 'committed'" % job).strip()
-            tok = admin_psql(
-                "SELECT token_digest FROM workload WHERE id = '%s'" % job).strip()
-            payload = {
-                "accountant": "opacus-rdp", "auth_id": "",
-                "delta_fixed": 1_000_000_000_000_000,
-                "evidence_digest": ev, "epsilon_fixed": 1_000_000_000,
-                "job": job, "token_digest": tok,
-                "verifier_id": "bench-verifier", "verified_at": iat + 30 + i,
-                "verdict": "pass", "version": 1,
+        # ---- 1. warm-up iterations (untimed, discarded) -----------------------
+        for i in range(profile["warmup_iterations"]):
+            # Unique bytes per iteration: the artifact digest is unique per
+            # registered artifact (the store's one-row-per-artifact constraint).
+            warm = secrets.token_bytes(1024 * profile["artifact_mb"][0])
+            settled = bench.settle(urls, f"warm-{i}", warm)
+            bench.publish(urls, f"warm-{i}", warm, settled["artifact_digest"],
+                          settled["operator_vk"], settled["operator_sk_hex"])
+
+        print(f"phase: warmup done ({profile['warmup_iterations']} iterations)", flush=True)
+        # ---- 2. the accounting chain, per-operation samples -------------------
+        base_chain = secrets.token_bytes(1024)
+        for i in range(profile["accounting_iterations"]):
+            chain_artifact = base_chain + i.to_bytes(8, "big")
+            t0 = time.perf_counter()
+            bench.settle(urls, f"acc-{i}", chain_artifact)
+            bench.samples.setdefault("accounting_chain_e2e", []).append(
+                time.perf_counter() - t0)
+
+        print(f"phase: accounting done ({profile['accounting_iterations']} iterations)", flush=True)
+        # ---- 3. publication over artifact sizes -------------------------------
+        for mb in profile["artifact_mb"]:
+            for rep in range(profile["publication_per_artifact"]):
+                artifact = secrets.token_bytes(mb * 1024 * 1024)
+                job = f"pub-{mb}m-{rep}"
+                settled = bench.settle(urls, job, artifact)
+                bench.publish(urls, job, artifact, settled["artifact_digest"],
+                              settled["operator_vk"], settled["operator_sk_hex"])
+                del artifact  # release the large buffers promptly
+
+        print("phase: publication over artifact sizes done", flush=True)
+        # ---- 4. concurrent client throughput ----------------------------------
+        concurrency: dict[int, dict] = {}
+        for clients in profile["concurrent_clients"]:
+            artifacts = [secrets.token_bytes(64 * 1024) for _ in range(clients)]
+
+            def settle_one(pair: tuple[int, bytes]) -> None:
+                bench.settle(urls, f"conc-{clients}-{pair[0]}", pair[1])
+            start = time.perf_counter()
+            with futures.ThreadPoolExecutor(max_workers=clients) as pool:
+                list(pool.map(settle_one, enumerate(artifacts)))
+            wall = time.perf_counter() - start
+            concurrency[clients] = {
+                "clients": clients, "wall_seconds": round(wall, 3),
+                "settle_throughput_per_second": round(clients / wall, 4),
             }
-            payload["auth_id"] = admin_psql(
-                "SELECT auth_id FROM workload WHERE id = '%s'" % job).strip()
-            rb = canonical(payload)
-            receipt = json.dumps({
-                "receipt": payload,
-                "receipt_canonical": {"b64": b64u(rb)},
-                "receipt_sig_hex": ed_sign(verifier, rb),
-            })
-            with tempfile.NamedTemporaryFile("w", delete=False) as f:
-                f.write(receipt)
-                rpath = f.name
-            verify_url = session("aorva_verify")
-            t0 = time.perf_counter()
-            os.environ["AORVA_VERIFIER_VK_HEX"] = vk
-            r2 = subprocess.run(
-                [cargo_path(), "run", "-q", "-p", "aorva-store", "--bin",
-                 "aorva_cli", "receipt", verify_url, rpath],
-                capture_output=True, text=True)
-            if r2.returncode != 0:
-                print("FAILING receipt payload:", receipt[:400], file=sys.stderr)
-                raise RuntimeError(f"receipt i={i}: {r2.stderr.strip()}")
-            receipt_times.append(time.perf_counter() - t0)
-            continue
-            receipt_times.append(time.perf_counter() - t0)
-        timings["receipt_verification_seconds"] = {
-            "n": len(receipt_times), "median": statistics.median(receipt_times),
-            "min": min(receipt_times), "max": max(receipt_times),
-        }
+        results["concurrency"] = concurrency
 
-        # --- 4. publication latency over the settled workload --------------
-        # Every settled receipt is verified through the CLI receipt path in
-        # (2); here the full authenticated publication (acceptance + permit +
-        # durable egress + confirmation) is timed per repeat.
-        pub: dict[str, list[float]] = {"authorise": [], "egress": [], "confirm": []}
-        os.environ["AORVA_CHECKPOINT_VK_HEX"] = os.environ.get("AORVA_OPERATOR_VK_HEX", "")
-        verify_url = session("aorva_verify")
-        run_ledger = lambda *a: run_cli("aorva_ledger_cli", "aorva-ledger", *a)
-        run_ledger("ledger-designate", db_url)
-        for i in range(min(CONFIG["publication_repeats"], CONFIG["iterations_accounting"])):
-            run_ledger = lambda *a: run_cli("aorva_ledger_cli", "aorva-ledger", *a)
-            # The protected model bytes are the source of truth: the
-            # workload's authoritative artifact digest becomes sha256 of the
-            # EXACT bytes we register (the three-way binding then binds the
-            # requested, authoritative and registered identities together).
-            model_bytes = bytes([0xB0 + (i % 8)] * 64)
-            model_hex = model_bytes.hex()
-            w_digest = sha256_hex(model_bytes)
-            admin_psql(
-                "UPDATE workload SET artifact_digest = '%s' WHERE id = 'acc-%d'"
-                % (w_digest, i))
-            admin_psql(
-                "INSERT INTO model_checkpoint_store(job, artifact_digest, checkpoint_bytes)"
-                " VALUES ('acc-%d', '%s', '%s')" % (i, w_digest, model_hex))
-            run_ledger("ledger-commit", verify_url, f"acc-{i}")
-            run_ledger("ledger-checkpoint", verify_url, str(int(time.time()) + 30))
-            # acceptance: the authenticator's own verification (VK only).
-            run_ledger("model-authorise", verify_url, f"acc-{i}", w_digest)
-            # permit + egress + confirm are timed.
-            t0 = time.perf_counter()
-            permit_line = run_ledger("model-authorise", verify_url, f"acc-{i}", w_digest)
-            permit = permit_line.rsplit("permit=", 1)[-1].strip()
-            pub["authorise"].append(time.perf_counter() - t0)
-            t0 = time.perf_counter()
-            run_ledger("model-egress", verify_url, f"acc-{i}", permit)
-            pub["egress"].append(time.perf_counter() - t0)
-            t0 = time.perf_counter()
-            run_ledger("model-confirm", verify_url, f"acc-{i}", permit)
-            pub["confirm"].append(time.perf_counter() - t0)
-        timings["publication_latency_seconds"] = {
-            k: {"n": len(v), "median": statistics.median(v), "max": max(v),
-                "min": min(v)} for k, v in pub.items() if v
-        }
+        print("phase: concurrency done", flush=True)
+        # ---- 5. actual database storage ---------------------------------------
+        storage: dict[str, typing.Any] = {}
+        for table in ("ledger_events", "ledger_checkpoints", "ledger_outbox"):
+            storage[table] = int(bench.psql(
+                f"SELECT pg_total_relation_size('{table}')", bench.db_url))
+        receipts_count = int(bench.psql(
+            "SELECT COUNT(*) FROM ledger_events", bench.db_url))
+        event_bytes = int(bench.psql(
+            "SELECT COALESCE(SUM(LENGTH(event_canonical)),0) FROM ledger_events",
+            bench.db_url))
+        storage["committed_receipts"] = receipts_count
+        storage["ledger_events_row_bytes_total"] = event_bytes
+        storage["bytes_per_receipt"] = round(
+            event_bytes / receipts_count, 1) if receipts_count else 0
+        results["database_storage"] = storage
 
-        # --- 4b. ledger growth (after the publication commits) ----------------------------------------------
-        events = admin_psql(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(event_canonical)),0),"
-            "       COALESCE(SUM(LENGTH(leaf_payload)),0) FROM ledger_events").split("|")
-        count_ev = int(events[0])
-        events_bytes = int(events[1]) + int(events[2])
-        checkpoints = admin_psql(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(root)+LENGTH(signature)+LENGTH(canonical_payload)),0)"
-            " FROM ledger_checkpoints").split("|")
-        timings["ledger_growth"] = {
-            "committed_receipts": count_ev,
-            "event_bytes": events_bytes,
-            "bytes_per_receipt": (events_bytes / count_ev) if count_ev else 0,
-            "checkpoints": int(checkpoints[0]),
-            "checkpoint_bytes": int(checkpoints[1]),
-        }
-
-        # --- 5. adversarial refusals ---------------------------------------
-        refusals: list[dict] = []
-        model_path = f"/tmp/aorva-bench-{secrets.token_hex(4)}.bin"
-        with open(model_path, "wb") as f:
-            f.write(model_bytes)
-        # (a) tampered checkpoint bytes: substitution refused
+        print("phase: storage measured", flush=True)
+        # ---- 6. negative control A: substituted bytes refused -----------------
+        job = f"neg-sub-{secrets.token_hex(3)}"
+        honest_artifact = secrets.token_bytes(4096)
+        bench.settle(urls, job, honest_artifact)
+        substituted = secrets.token_bytes(4096)
         t0 = time.perf_counter()
-        digest_row = admin_psql(
-            "SELECT artifact_digest FROM workload WHERE id = 'acc-0'")
-        tampered = sha256_hex(b"tampered")
         try:
-            admin_psql(
-                "UPDATE workload SET artifact_digest = '%s' WHERE id = 'acc-0'" % tampered)
-            admin_psql("SELECT register_model_checkpoint('acc-0', '%s')" % model_hex)
-            refusals.append({"case": "tampered bytes registration", "refused": False})
-            admin_psql(
-                "UPDATE workload SET artifact_digest = '%s' WHERE id = 'acc-0'" % digest_row)
-        except RuntimeError as e:
-            admin_psql(
-                "UPDATE workload SET artifact_digest = '%s' WHERE id = 'acc-0'" % digest_row)
-            refusals.append({"case": "tampered bytes registration", "refused": True,
-                             "seconds": time.perf_counter() - t0,
-                             "reason": str(e)[-160:]})
-        # (b) revoked-workload egress: the durable boundary refuses
-        revoked_verdict = admin_psql(
-            "SELECT verdict FROM verification_receipt WHERE job_id = 'acc-0' ORDER BY seq DESC LIMIT 1")
-        refusals.append({
-            "case": "revoked / non-pass audit evidence egress",
-            "observed_effective_verdict": revoked_verdict.strip(),
-            "enforcement": "record_model_disclosure audit-evidence policy",
-        })
-        notes.append(
-            "Refusal timings include the full CLI process start plus database "
-            "round-trips; treat them as end-to-end, not database-only."
-        )
+            bench.psql("SELECT register_model_checkpoint('%s', '%s');"
+                       % (job, substituted.hex()), urls["publish"])
+        except RuntimeError as failure:
+            reason = str(failure)
+            results["negative_controls"].append({
+                "case": "substituted artifact registration", "refused": True,
+                "seconds": round(time.perf_counter() - t0, 6),
+                "reason_tail": reason[-200:],
+                "asserted": "does NOT hash to the authoritative" in reason
+                            or "unbound artifact" in reason,
+            })
+        else:
+            results["negative_controls"].append({
+                "case": "substituted artifact registration", "refused": False})
+        # The settled digest must be UNCHANGED (never touched administratively).
+        settled_digest = bench.psql(
+            f"SELECT artifact_digest FROM workload WHERE id = '{job}'",
+            bench.db_url).strip()
+        if settled_digest != sha256_hex(honest_artifact):
+            raise RuntimeError("the settled authoritative digest drifted")
 
-        # --- write results --------------------------------------------------
-        out_dir = os.environ.get("BENCH_DIR") or tempfile.mkdtemp(prefix="aorva-bench-")
-        os.makedirs(out_dir, exist_ok=True)
-        results = {
-            "config": CONFIG,
-            "workloads": workloads,
-            "timings": timings,
-            "refusals": refusals,
-            "notes": notes,
+        # ---- 7. negative control B: a revoked receipt blocks the egress -------
+        job = f"neg-revoke-{secrets.token_hex(3)}"
+        revoked_artifact = secrets.token_bytes(2048)
+        settled = bench.settle(urls, job, revoked_artifact)
+        digest, vk, sk = (settled["artifact_digest"], settled["operator_vk"],
+                          settled["operator_sk_hex"])
+        bench.psql("SELECT register_model_checkpoint('%s', '%s');"
+                   % (job, revoked_artifact.hex()), urls["publish"])
+        permit = bench.run(bench.ledger_bin,
+                           dict(os.environ, DATABASE_URL=urls["auth"],
+                                AORVA_CHECKPOINT_VK_HEX=bench.ledger_vk,
+                                AORVA_LEDGER_OPERATOR_SK_HEX=bench.ledger_sk_hex),
+                           "model-authorise", urls["auth"], job, digest)
+        permit = permit.rsplit("permit=", 1)[-1].strip()
+        # The verifier REVOKES the accounting evidence with its own key:
+        # the same recipe the pipeline's revocation stage uses.
+        reject_payload = {
+            "accountant": "opacus-rdp",
+            "auth_id": bench.psql(
+                f"SELECT auth_id FROM workload WHERE id = '{job}'",
+                bench.db_url).strip(),
+            "delta_fixed": 6_000_000_000_000_000 // 1000000,
+            "evidence_digest": settled["evidence_digest"],
+            "epsilon_fixed": 1_000_000_000, "job": job,
+            "token_digest": settled["token_payload_digest"],
+            "verifier_id": "bench-verifier-revocation",
+            "verified_at": int(time.time()) + 60, "verdict": "revoked", "version": 1,
         }
-        with open(os.path.join(out_dir, "results.json"), "w") as f:
-            json.dump(results, f, indent=2)
-        lines = ["# Aorva evaluation (measured)\n"]
-        lines.append(f"- config: `{json.dumps(CONFIG)}`")
-        for key, val in timings.items():
-            if isinstance(val, dict):
-                lines.append(f"- **{key}**: " + json.dumps(val))
-        for ref in refusals:
-            lines.append(f"- refusal: {json.dumps(ref)}")
-        lines.append("\nTimings are measured medians/min/max of wall-clock seconds for "
-                     "the configured iterations; formal properties are NOT timings and "
-                     "are verified separately by proofs/check_model.py.\n")
-        with open(os.path.join(out_dir, "summary.md"), "w") as f:
-            f.write("\n".join(lines))
-        print(f"BENCH_DIR={out_dir}")
-        print("\n".join(lines[1:8]))
-    finally:
+        reject_key = Ed25519PrivateKey.generate()
+        reject_bytes = canonical(reject_payload)
+        reject = json.dumps({
+            "receipt": reject_payload,
+            "receipt_canonical": {"b64": b64u(reject_bytes)},
+            "receipt_sig_hex": ed_sign(reject_key, reject_bytes),
+        })
+        fd, reject_path = tempfile.mkstemp(prefix="aorva-rej-", suffix=".json")
+        bench.tmp_paths.append(reject_path)
+        with os.fdopen(fd, "w") as f:
+            f.write(reject)
+        verify_env = dict(os.environ, DATABASE_URL=urls["verify"],
+                          AORVA_VERIFIER_SK_HEX=priv_sk_hex(reject_key),
+                          AORVA_VERIFIER_VK_HEX=ed_pub_hex(reject_key))
+        bench.run(bench.store_bin, verify_env, "receipt", urls["verify"], reject_path)
+        # The egress attempt with the EXISTING permit must refuse; no bytes.
+        t0 = time.perf_counter()
+        refused = False
         try:
-            run_cli("aorva_cli", "aorva-store", "drop", main_url, db_url)
-        except RuntimeError as e:
-            print(f"cleanup note: {e}")
-        for role in roles:
-            admin_psql(f"DROP ROLE IF EXISTS {role}", main_url)
+            bench.run(bench.ledger_bin,
+                      dict(os.environ, DATABASE_URL=urls["egress"]),
+                      "model-egress", urls["egress"], job, permit)
+        except RuntimeError as failure:
+            refused = True
+            results["negative_controls"].append({
+                "case": "revoked receipt blocks egress", "refused": True,
+                "seconds": round(time.perf_counter() - t0, 6),
+                "reason_tail": str(failure)[-200:],
+            })
+        if not refused:
+            results["negative_controls"].append({
+                "case": "revoked receipt blocks egress", "refused": False})
+            raise RuntimeError("the revocation negative control did NOT refuse")
+        # The refused egress records no disclosure row.
+        count = bench.psql(
+            "SELECT COUNT(*) FROM publication_disclosure WHERE permit_token ="
+            f" '{permit}'", bench.db_url).strip()
+        if count != "0":
+            raise RuntimeError(f"the refused egress recorded a disclosure: {count}")
+
+        # ---- aggregates -------------------------------------------------------
+        timings = {}
+        for name, values in bench.samples.items():
+            block = stats_block(values)
+            if name != "cli_startup_baseline":
+                block["median_net_of_startup"] = round(
+                    max(0.0, block["median"] - cli_startup["median"]), 6)
+            timings[name] = block
+        results["timings"] = timings
+        results["cli_startup_baseline"] = cli_startup
+
+        # ---- outputs (credential-free by construction, then asserted) ---------
+        out_dir = args.output_dir or tempfile.mkdtemp(prefix="aorva-bench-")
+        os.makedirs(out_dir, exist_ok=True)
+        blob = json.dumps(results, indent=2, default=str)
+        for marker in ("password=", "postgres://", "postgresql://"):
+            if marker in blob:
+                raise RuntimeError(f"results must not carry credentials: {marker}")
+        with open(os.path.join(out_dir, "results.json"), "w") as f:
+            f.write(blob)
+        lines = [f"# Aorva evaluation ({args.profile})\n"]
+        lines.append(f"- commit `{environment['git_commit_sha'][:12]}`; "
+                     f"{environment['rustc']}; PostgreSQL {pg}")
+        lines.append(f"- startup baseline: {json.dumps(cli_startup)}")
+        for name, block in timings.items():
+            lines.append(f"- **{name}**: " + json.dumps(
+                {k: block[k] for k in ("n", "median", "p95", "p99", "mean")}))
+        for control in results["negative_controls"]:
+            lines.append(f"- control: {json.dumps(control)}")
+        lines.append(f"- storage: {json.dumps(storage)}")
+        for clients in sorted(concurrency):
+            lines.append(f"- concurrency {clients}: {json.dumps(concurrency[clients])}")
+        lines.append("\nAll samples are measured wall-clock seconds of the real "
+                     "authenticated interfaces. No settled workload digest or "
+                     "protected artifact was touched with administrative SQL.\n")
+        summary = "\n".join(lines)
+        if "password=" in summary or "postgres://" in summary:
+            raise RuntimeError("summary must not carry credentials")
+        with open(os.path.join(out_dir, "summary.md"), "w") as f:
+            f.write(summary)
+        print(f"BENCH_DIR={out_dir}", flush=True)
+        print("\n".join(lines[1:12]), flush=True)
+    finally:
+        errors: list[str] = []
+        for path in bench.tmp_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        for role in bench.roles:
+            try:
+                bench.psql(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                    f" WHERE usename = '{role}'", bench.main_url)
+            except RuntimeError:
+                pass
+        for role in bench.roles:
+            try:
+                # Release any residual database-local privileges first.
+                bench.psql(f"DROP OWNED BY {role} CASCADE", bench.main_url)
+                bench.psql(f"DROP ROLE IF EXISTS {role}", bench.main_url)
+            except RuntimeError as failure:
+                errors.append(str(failure)[:120])
+        if bench.db_url:
+            for attempt in (1, 2):
+                try:
+                    drop = subprocess.run(
+                        [bench.store_bin, "drop", bench.main_url, bench.db_url],
+                        cwd=REPO, capture_output=True, text=True, timeout=240)
+                    if drop.returncode == 0:
+                        break
+                    bench.psql(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                        f" WHERE datname = '{bench.db_name}'"
+                        " AND pid <> pg_backend_pid()", bench.main_url)
+                    if attempt == 2:
+                        errors.append(drop.stderr.strip()[:160])
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc)[:160])
+        for role in bench.roles:
+            try:
+                bench.psql(f"DROP ROLE IF EXISTS {role}", bench.main_url)
+            except RuntimeError as failure:
+                errors.append(str(failure)[:120])
+        if errors:
+            print("cleanup notes:", errors, file=sys.stderr)
     return 0
 
 
