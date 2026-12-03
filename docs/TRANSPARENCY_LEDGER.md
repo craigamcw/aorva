@@ -487,6 +487,47 @@ migration 031 closes them without touching any published migration:
   of disclosure. Regression tests cover an explicit caller rollback, a
   lost connection and the unresolved-transfer reconciliation.
 
+## Boundary closure (review 17)
+
+Migration 032 closes the remaining publication-boundary issues; no published
+migration is touched and no new protocol is introduced:
+
+- **Historical permits.** Every permit lacking its complete audit-evidence
+  binding is EXPLICITLY invalidated at migration time (consumed), and the
+  row is backfilled with the all-zero sentinel identity that no real
+  receipt can match; a table constraint then requires complete, non-null
+  bindings on every permit. The disclosure's binding comparisons are
+  null-safe (`IS DISTINCT FROM`), so a malformed permit identity is refused
+  on its own, never compensated downstream.
+- **One accepted root.** `verified_checkpoint` enforces ONE accepted root
+  per ledger identity and tree size; a conflicting acceptance is an
+  INTEGRITY INCIDENT, raised and never absorbed. The inclusion function
+  RETURNS the exact authenticated identity (leaf, tree size, root) and the
+  permit binds THAT identity - the root is never re-selected.
+- **Maintenance participation.** Publication authentication and disclosure
+  acquire the same LEDGER_MAINTENANCE lock the append and checkpoint paths
+  hold and REFUSE across the entire historical-recovery window. The fixed
+  global lock order is documented once and followed everywhere:
+  LEDGER_MAINTENANCE -> domain -> job.
+- **Identity separation.** The AUTHENTICATOR holds only the checkpoint
+  operator's PUBLIC verification key (trusted configuration
+  `AORVA_CHECKPOINT_VK_HEX`); the private signing key stays with the
+  checkpoint signer alone. Dedicated NOLOGIN group roles separate receipt
+  VERIFICATION (`aorva_verify`), checkpoint AUTHENTICATION
+  (`aorva_authenticator`) and the trusted EGRESS SERVICE (`aorva_egress`).
+- **Durability is a trusted-service property.** The byte path executes as a
+  single autocommit statement, so the server commits the durable
+  disclosure authorisation before the bytes are handed out - but a holder
+  of the egress credentials could still wrap the call in a caller-managed
+  transaction and roll it back after receiving bytes. Disclosure durability
+  therefore RELIES on the egress service withholding bytes until its own
+  commit succeeds; the credentials must never reach external consumers
+  (a restricted-session regression test documents this boundary).
+- **Delivery confirmation is service-reported.** `confirm_egress` marks the
+  acknowledged outcome on the egress service's report; independently
+  authenticated recipient acknowledgements would be a later extension, not
+  another immediate development task.
+
 Bypasses OUTSIDE the trusted storage boundary (named, per the review):
 
 1. Cluster-superuser / installer-role principals can write storage,
