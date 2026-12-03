@@ -246,38 +246,37 @@ and gates every step, the scratch rows preserve the stored leaf payloads
 byte-for-byte, and the reconstruction equality is the same one the live
 append boundary enforces.
 
-## Abstract model of the combined accounting + ledger protocol (review 10)
+## Abstract model of the combined protocol (review 11 rewrite)
 
-`proofs/check_model.py` exhaustively explores the finite abstract model of
-the accounting protocol EXTENDED with the durable outbox: each accepted
-receipt (a job reaching a charged state) atomically writes its durable
-obligation in the same modelled state change — acceptance plus obligation
-is one fused transition, mirroring migration 022's same-transaction write —
-and a designated-ledger delivery atomically moves pending to committed and
-consumes the obligation (migration 023). The model checks, in every
-reachable state:
+`proofs/check_model.py` models THREE INDEPENDENT state dimensions and was
+rewritten after review 11 identified that the first version conflated
+accounting settlement with receipt acceptance:
 
-- P1-P4 as before (exposure safety, freeze closure, bookkeeping composition,
-  path independence),
-- **P5** the invariant from review 10: for every accepted receipt
-  r, E_L(r) + O_L(r) = 1 in the designated ledger, and E_L(r) + O_L(r) = 0
-  for non-accepted ones, in EVERY reachable state - the property the
-  database tests establish operationally is here established over the
-  protocol's transition structure,
-- **P6** a non-designated ledger's append attempt is a no-op: committing in
-  the name of another ledger can never discharge an obligation,
-- **P7** delivery retries are idempotent: an attempt against an already
-  committed receipt changes nothing (racing retries cannot double-commit).
+1. Accounting lifecycle per workload (settlement states + freeze).
+2. Authenticated receipt history: zero or more receipts per workload, each
+   pass / fail / revoked - committed and charged-uncertain workloads WITHOUT
+   receipts are modelled, multiple receipts and revocations included.
+3. Ledger delivery per accepted receipt: pending / in_flight / committed.
 
-The model is deliberately non-vacuous: sabotaging the fused acceptance (the
-only place the atomic receipt-plus-obligation write lives) makes the
-checker raise the P5 violation immediately - the checker demonstrably
-distinguishes atomic from split acceptance. Reachable state space after the
-extension: 620 states, 1236 transitions, 234 with frozen domain.
+The fused atomic transition is RECEIPT ACCEPTANCE + OBLIGATION CREATION
+(migration 022) - accounting settlement and receipt acceptance are separate
+labelled transitions. Every labelled transition carries asserted
+preconditions and postconditions; wrong-ledger attempts, interrupted
+deliveries (in_flight -> abort -> pending) and idempotent retries are
+EXPLICIT labelled transitions, not omissions from the relation. In every
+reachable state the model checks the invariant
+forall r in R_accepted: E_L(r) + O_L(r) = 1 (review 10) together with the
+accounting properties (exposure safety, freeze closure, composition, path
+independence).
 
-What this does NOT establish: it is an abstract model, not a proof of the
-Rust or SQL implementation; and the invariant is about receipts the system
-ACCEPTED - execution completeness remains open (below).
+Non-vacuity is mechanical: a mutation battery runs four broken transition
+implementations (acceptance without obligation, event-without-consume,
+wrong-ledger discharge, retry re-creating the obligation) and requires each
+to be caught by its named property (P5, P6, P7) - reported in the checker
+output as Mutation tests detected: 4/4. The refinement mapping from every
+abstract transition to the authoritative Rust and SQL operations, the
+explicitly unrepresented behaviours and the bounded-model-checking scope
+statement live in docs/FORMAL_REFINEMENT.md.
 
 ## Appends are authoritative (reviews 8 and 9)
 
