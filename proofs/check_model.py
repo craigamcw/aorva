@@ -3,22 +3,41 @@ and ledger protocol. NOT a proof of the Rust or SQL implementation; see
 docs/FORMAL_REFINEMENT.md for the refinement mapping and the explicit list of
 implementation behaviours the model does not represent.
 
-Three INDEPENDENT state dimensions (review 11, P0):
+Four independent state dimensions (review 12):
   1. Accounting lifecycle: per-workload state
      new / reserved / running / committed / uncertain / charged_uncertain /
      cancelled, with the domain freeze flag. A charged workload does NOT
      imply a receipt: settlement and receipt acceptance are independent, so
      the model contains committed and charged-uncertain workloads without
-     any receipt.
+     any receipt. BOTH running -> uncertain transitions are modelled, exactly
+     as the implementation distinguishes them (migration 006/005
+     transition_job): the ordinary non-freezing timeout (action 'uncertain')
+     and the over-cap incident (reconcile exceeding the reservation, which
+     sets freeze).
   2. Authenticated receipt history: zero or more accepted receipts per
-     workload, each with a verdict pass / fail / revoked, including
-     multiple receipts for one workload (bounded to MAX_RECEIPTS accepted
-     receipts system-wide so the model stays finite and exhaustive).
+     workload, each with verdict pass / fail / revoked AND a submission
+     timestamp, including multiple receipts and stale submissions (bounded
+     to MAX_RECEIPTS accepted receipts system-wide). Receipt-acceptance
+     preconditions model the AUTHORITATIVE SQL boundary (012/013
+     store_authenticated_receipt), which requires the workload to EXIST with
+     matching authorisation and token digest and the receipt bounds inside
+     the reservation - it does NOT require settlement. auth_id is bound at
+     start (007), so the faithful precondition is any post-start state:
+     running / uncertain / committed / charged_uncertain.
   3. Ledger delivery: per accepted receipt, pending / in_flight / committed
      in the designated ledger. pending and in_flight both count as the
-     outstanding obligation O_L(r) (the consuming transaction has not
-     committed), so E_L(r) + O_L(r) = 1 is preserved continuously, including
-     through interrupted deliveries.
+     outstanding obligation O_L(r), so E_L(r) + O_L(r) = 1 continuously,
+     including through interrupted deliveries.
+  4. Release: per workload, released or not, driven by explicit release
+     ATTEMPTS. Release eligibility is separate from settlement:
+     ReleaseEligible(j) <=> C(j) committed AND V(j) a valid, non-superseded
+     passing receipt is effective AND ¬F the domain is not frozen. The A(j)
+     authorisation/artifact-binding component is enforced at ingestion (the
+     SQL auth/token gate; integration tests verify it) and is therefore not
+     re-modelled here. The EFFECTIVE verdict is the maximum by (timestamp,
+     rank) where fail/revoked outrank pass at equal timestamps - the
+     fail-closed equal-timestamp dominance - so a stale or equal-time pass
+     can never override a later revocation.
 
 The FUSED atomic transition is RECEIPT ACCEPTANCE + OBLIGATION CREATION
 (migration 022: one transaction), NOT accounting settlement plus receipt
@@ -36,13 +55,18 @@ transition (actual preconditions and postconditions asserted):
   P7 delivery integrity: an interrupted delivery aborts to the persistent
      obligation, and a retry against a committed receipt is a no-op (racing
      retries cannot double-commit).
+  P8 release safety: a released workload was release-eligible - committed,
+     with an effective passing receipt, on an unfrozen domain (formally
+     Released(j) => C(j) AND V(j) AND not-F; revocation dominance lives in
+     the effective-verdict definition the gate uses).
 
 apply() is the transition IMPLEMENTATION under test (mutable by the
 mutation battery); check_pre/check_post encode the labelled pre- and
 postconditions and invariants() checks each reachable state. The mutation
-battery at the bottom proves NON-VACUITY per property: four broken variants
-of apply() each MUST be caught by the intended property (P5, P6 or P7), so
-a passing exploration is not an assertion of a value against itself.
+battery at the bottom proves NON-VACUITY per property: six broken variants
+of apply() each MUST be caught by the intended property (P5, P6, P7 or
+P8), so a passing exploration is not an assertion of a value against
+itself.
 """
 from collections import deque
 
@@ -51,8 +75,14 @@ COSTS = ((1, 2), (2, 1), (1, 1))
 CAP = (3, 3)
 ACTIVE = ("reserved", "running", "uncertain")
 CHARGED = ("committed", "charged_uncertain")
+# The authoritative receipt boundary (012 store_authenticated_receipt) binds
+# auth_id/token_digest, which become non-null only at start (007): receipts
+# can be accepted for running, uncertain, committed and charged_uncertain
+# workloads - not for new, reserved or cancelled ones.
+ACCEPT_STATES = ("running", "uncertain", "committed", "charged_uncertain")
 VERDICTS = ("pass", "fail", "revoked")
 MAX_RECEIPTS = 2  # bounded-model-checking bound on accepted receipts
+TIMESTAMPS = (1, 2)  # bounded submission timestamps (1 earlier than 2)
 DELIVERY = (
     "pending",
     "in_flight",
@@ -72,7 +102,7 @@ E_O = {
     "accepted_no_obligation": (0, 0),
 }
 
-MUTANTS = ("P5a", "P5b", "P6", "P7")
+MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b")
 MUTANT = None  # set by the mutation battery
 
 
@@ -84,9 +114,38 @@ def spent_of(states, dim):
     return sum(c[dim] for c, s in zip(COSTS, states) if s in CHARGED)
 
 
+def effective_verdict(receipts, job):
+    """Honest effective verdict: the maximum receipt by (timestamp, rank)
+    where fail/revoked outrank pass on equal timestamps (review 10/12: the
+    fail-closed equal-timestamp dominance). A later timestamp always wins
+    over an earlier verdict; a stale or equal-time pass can never override a
+    revocation."""
+    rank = {"pass": 0, "fail": 1, "revoked": 1}
+    best_receipt = None
+    best_key = None
+    for r in receipts:
+        if r[0] != job:
+            continue
+        key = (r[2], rank[r[1]])
+        if best_key is None or key > best_key:
+            best_key = key
+            best_receipt = r
+    return best_receipt[1] if best_receipt is not None else None
+
+
+def eligible(state, job):
+    """ReleaseEligible(j) = C(j) AND V(j) AND ¬F (A(j) enforced upstream)."""
+    states, frozen, receipts, _released = state
+    return (
+        states[job] == "committed"
+        and effective_verdict(receipts, job) == "pass"
+        and not frozen
+    )
+
+
 def labels(state):
     """Every labelled transition applicable in this state."""
-    states, frozen, receipts = state
+    states, frozen, receipts, released = state
     for i, st in enumerate(states):
         if st == "new" and not frozen:
             yield ("reserve", i)
@@ -97,21 +156,32 @@ def labels(state):
         elif st == "running":
             yield ("commit", i)
             yield ("overcap", i)
+            yield ("timeout", i)
         elif st == "uncertain":
             yield ("charge_uncertain", i)
-        if st in CHARGED and len(receipts) < MAX_RECEIPTS:
+        if st in ACCEPT_STATES and len(receipts) < MAX_RECEIPTS:
             for verdict in VERDICTS:
-                # Receipt acceptance is INDEPENDENT of settlement: it models
-                # the verifier service's signed receipt arriving at the
-                # store, fused with the durable obligation write (022).
-                yield ("accept", i, verdict)
+                for ts in TIMESTAMPS:
+                    # Receipt acceptance is INDEPENDENT of settlement beyond
+                    # the authoritative boundary's post-start gate: it models
+                    # the verifier service's signed receipt arriving at the
+                    # store, fused with the durable obligation write (022).
+                    # Stale submissions (ts earlier than an existing
+                    # receipt's) are accepted by the boundary and ordered
+                    # only by the effective-verdict rule.
+                    yield ("accept", i, verdict, ts)
+        if st == "committed":
+            # Release ATTEMPTS are always expressible for settled workloads;
+            # the eligibility predicate is enforced by the gate, refused
+            # otherwise (a refusal is the no-op outcome).
+            yield ("release", i)
     for i, r in enumerate(receipts):
-        if r[2] == "pending":
+        if r[3] == "pending":
             yield ("deliver_begin", i)
-        elif r[2] == "in_flight":
+        elif r[3] == "in_flight":
             yield ("deliver_abort", i)
             yield ("deliver_commit", i)
-        elif r[2] == "committed":
+        elif r[3] == "committed":
             yield ("retry", i)
         # A wrong-ledger attempt is ALWAYS possible: it is refused.
         yield ("wrong_ledger", i)
@@ -119,7 +189,7 @@ def labels(state):
 
 def check_pre(label, state):
     """Label preconditions (asserted by the explorer, never trusted)."""
-    states, frozen, receipts = state
+    states, frozen, receipts, _released = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -132,19 +202,26 @@ def check_pre(label, state):
         return states[label[1]] == "running"
     if kind == "overcap":
         return states[label[1]] == "running"
+    if kind == "timeout":
+        return states[label[1]] == "running"
     if kind == "charge_uncertain":
         return states[label[1]] == "uncertain"
     if kind == "accept":
         i = label[1]
-        return states[i] in CHARGED and len(receipts) < MAX_RECEIPTS
+        return states[i] in ACCEPT_STATES and len(receipts) < MAX_RECEIPTS
+    if kind == "release":
+        # The ATTEMPT requires settlement (C); V and the freeze flag are
+        # gate-checked (a failed gate is the refusal, a no-op); the moment
+        # of acceptance is verified by check_post.
+        return states[label[1]] == "committed"
     if kind == "deliver_begin":
-        return receipts[label[1]][2] == "pending"
+        return receipts[label[1]][3] == "pending"
     if kind == "deliver_abort":
-        return receipts[label[1]][2] == "in_flight"
+        return receipts[label[1]][3] == "in_flight"
     if kind == "deliver_commit":
-        return receipts[label[1]][2] == "in_flight"
+        return receipts[label[1]][3] == "in_flight"
     if kind == "retry":
-        return receipts[label[1]][2] == "committed"
+        return receipts[label[1]][3] == "committed"
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -153,7 +230,7 @@ def check_pre(label, state):
 def apply(label, state):
     """The transition IMPLEMENTATION under test. Broken variants enter
     through MUTANT; the verified relation is the default branch."""
-    states, frozen, receipts = state
+    states, frozen, receipts, released = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -161,121 +238,224 @@ def apply(label, state):
         if held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0] and held_of(
             nxt, 1
         ) + spent_of(nxt, 1) <= CAP[1]:
-            return (nxt, frozen, receipts)
+            return (nxt, frozen, receipts, released)
         return state  # precondition held, budget lacks headroom: refused, no-op
     if kind == "start":
         i = label[1]
-        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts)
+        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released)
     if kind == "cancel":
         i = label[1]
-        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts)
+        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts, released)
     if kind == "commit":
         i = label[1]
-        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts)
+        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released)
     if kind == "overcap":
+        # The over-cap incident: uncertain AND freeze.
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released)
+    if kind == "timeout":
+        # The ordinary non-freezing timeout (action 'uncertain'): running ->
+        # uncertain with NO freeze change (migration 005, line 53).
+        i = label[1]
+        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released)
     if kind == "charge_uncertain":
         i = label[1]
-        return (states[:i] + ("charged_uncertain",) + states[i + 1 :], frozen, receipts)
+        return (
+            states[:i] + ("charged_uncertain",) + states[i + 1 :],
+            frozen,
+            receipts,
+            released,
+        )
     if kind == "accept":
-        i, verdict = label[1], label[2]
+        i, verdict, ts = label[1], label[2], label[3]
         if MUTANT == "P5a":
             # broken: acceptance without the durable obligation write - the
             # receipt exists (E=0) with no obligation (O=0)
             return (
                 states,
                 frozen,
-                receipts + ((i, verdict, "accepted_no_obligation"),),
+                receipts + ((i, verdict, ts, "accepted_no_obligation"),),
+                released,
             )
-        return (states, frozen, receipts + ((i, verdict, "pending"),))
-    if kind == "deliver_begin":
+        return (states, frozen, receipts + ((i, verdict, ts, "pending"),), released)
+    if kind == "release":
         i = label[1]
-        j, verdict, _ = receipts[i]
-        return (states, frozen, receipts[:i] + ((j, verdict, "in_flight"),) + receipts[i + 1 :])
-    if kind == "deliver_abort":
-        i = label[1]
-        j, verdict, _ = receipts[i]
-        return (states, frozen, receipts[:i] + ((j, verdict, "pending"),) + receipts[i + 1 :])
-    if kind == "deliver_commit":
-        i = label[1]
-        j, verdict, _ = receipts[i]
-        if MUTANT == "P5b":
-            # broken: the event lands but the obligation is not consumed -
-            # the real database state (ledger_events row + surviving outbox row)
+        if MUTANT == "P8a":
+            # broken: unauthorised release - the gate ignores the
+            # eligibility predicate entirely
             return (
                 states,
                 frozen,
-                receipts[:i] + ((j, verdict, "committed_unconsumed"),) + receipts[i + 1 :],
+                receipts,
+                released[:i] + (True,) + released[i + 1 :],
             )
-        return (states, frozen, receipts[:i] + ((j, verdict, "committed"),) + receipts[i + 1 :])
+        if MUTANT == "P8b":
+            # broken: stale-pass reinstatement - the gate ranks receipts by
+            # ARRIVAL order instead of (timestamp, dominance), so a stale
+            # pass accepted after a revocation appears to satisfy V
+            latest = None
+            for r in receipts:
+                if r[0] == i:
+                    latest = r[1]  # arrival order only: ignores ts, dominance
+            if latest == "pass":
+                return (
+                    states,
+                    frozen,
+                    receipts,
+                    released[:i] + (True,) + released[i + 1 :],
+                )
+            return state
+        if not eligible(state, i):
+            return state  # refused: the release-eligibility predicate fails
+        return (
+            states,
+            frozen,
+            receipts,
+            released[:i] + (True,) + released[i + 1 :],
+        )
+    if kind == "deliver_begin":
+        i = label[1]
+        j, verdict, ts, _ = receipts[i]
+        return (
+            states,
+            frozen,
+            receipts[:i] + ((j, verdict, ts, "in_flight"),) + receipts[i + 1 :],
+            released,
+        )
+    if kind == "deliver_abort":
+        i = label[1]
+        j, verdict, ts, _ = receipts[i]
+        return (
+            states,
+            frozen,
+            receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
+            released,
+        )
+    if kind == "deliver_commit":
+        i = label[1]
+        j, verdict, ts, _ = receipts[i]
+        if MUTANT == "P5b":
+            # broken: the event lands but the obligation is not consumed -
+            # the real database state (ledger_events row + surviving outbox)
+            return (
+                states,
+                frozen,
+                receipts[:i]
+                + ((j, verdict, ts, "committed_unconsumed"),)
+                + receipts[i + 1 :],
+                released,
+            )
+        return (
+            states,
+            frozen,
+            receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
+            released,
+        )
     if kind == "retry":
         i = label[1]
-        j, verdict, delivery = receipts[i]
         if MUTANT == "P7":
             # broken: a retry re-creates the obligation
-            return (states, frozen, receipts[:i] + ((j, verdict, "pending"),) + receipts[i + 1 :])
-        return (states, frozen, receipts[:i] + ((j, verdict, delivery),) + receipts[i + 1 :])
+            j, verdict, ts, _ = receipts[i]
+            return (
+                states,
+                frozen,
+                receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
+                released,
+            )
+        return (states, frozen, receipts, released)
     if kind == "wrong_ledger":
         i = label[1]
         if MUTANT == "P6":
             # broken: a wrong-ledger attempt discharges the obligation
-            j, verdict, _ = receipts[i]
+            j, verdict, ts, _ = receipts[i]
             return (
                 states,
                 frozen,
-                receipts[:i] + ((j, verdict, "committed"),) + receipts[i + 1 :],
+                receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
+                released,
             )
-        return (states, frozen, receipts)
+        return (states, frozen, receipts, released)
     raise AssertionError(f"unknown label {label}")
 
 
 def check_post(label, before, after):
     """Labelled postconditions - the verifier side, independent of apply()."""
-    bs, bf, breceipts = before
-    astates, afrozen, areceipts = after
+    bs, bf, breceipts, breleased = before
+    astates, afrozen, areceipts, areleased = after
     kind = label[0]
-    # The three dimensions are independent: accounting labels touch only the
-    # lifecycle; receipt labels touch only history and delivery.
-    if kind in ("reserve", "start", "cancel", "commit", "overcap", "charge_uncertain"):
+    # Dimensions are independent: accounting labels touch only the lifecycle;
+    # receipt labels only history and delivery; release only dimension 4.
+    if kind in ("reserve", "start", "cancel", "commit", "overcap", "timeout", "charge_uncertain"):
         assert areceipts == breceipts, "an accounting transition touched the receipt history"
-    else:
+        assert areleased == breleased, "an accounting transition touched release state"
+    elif kind in ("accept", "deliver_begin", "deliver_abort", "deliver_commit", "retry", "wrong_ledger"):
         assert astates == bs and afrozen == bf, (
             "a receipt transition touched the accounting lifecycle"
         )
+        assert areleased == breleased, "a receipt transition touched release state"
+    else:
+        assert astates == bs and afrozen == bf and areceipts == breceipts, (
+            "a release transition touched another dimension"
+        )
     if kind == "accept":
-        i, verdict = label[1], label[2]
+        i, verdict, ts = label[1], label[2], label[3]
         assert len(areceipts) == len(breceipts) + 1, "acceptance did not add a receipt"
         assert areceipts[:-1] == breceipts, "acceptance disturbed other receipts"
         assert areceipts[-1][0] == i and areceipts[-1][1] == verdict
+        assert areceipts[-1][2] == ts, "acceptance dropped the submission timestamp"
         # The fused atomic obligation creation (migration 022):
-        assert areceipts[-1][2] == "pending", (
+        assert areceipts[-1][3] == "pending", (
             "acceptance did not atomically create the durable obligation"
         )
     if kind == "deliver_begin":
         i = label[1]
-        assert areceipts[i][2] == "in_flight" and breceipts[i][2] == "pending"
+        assert areceipts[i][3] == "in_flight" and breceipts[i][3] == "pending"
     if kind == "deliver_abort":
         i = label[1]
-        assert areceipts[i][2] == "pending" and breceipts[i][2] == "in_flight", (
+        assert areceipts[i][3] == "pending" and breceipts[i][3] == "in_flight", (
             "an interrupted delivery must abort to the persistent obligation"
         )
     if kind == "deliver_commit":
         i = label[1]
-        assert areceipts[i][2] == "committed" and breceipts[i][2] == "in_flight", (
+        assert areceipts[i][3] == "committed" and breceipts[i][3] == "in_flight", (
             "delivery postcondition violated: the event must become committed and consume the obligation"
         )
     if kind == "retry":
         assert areceipts == breceipts, "a retry must be a no-op"
     if kind == "wrong_ledger":
         assert after == before, "a wrong-ledger attempt changed the state"
+    if kind == "release":
+        i = label[1]
+        assert astates == bs and afrozen == bf and areceipts == breceipts
+        assert areleased[i] in (breleased[i], True)
+        # P8 at the release MOMENT: only a NEWLY accepted release must have
+        # satisfied the eligibility predicate AT its attempt (a later
+        # revocation or freeze is a new circumstance, not a retroactive
+        # violation; a refused attempt on an already-released workload is
+        # the idempotent no-op).
+        if areleased[i] and not breleased[i]:
+            if effective_verdict(breceipts, i) != "pass":
+                raise AssertionError(
+                    "unauthorised release / stale-pass reinstatement: the "
+                    "effective verdict at the release attempt is not a pass"
+                )
+            if bf:
+                raise AssertionError("unauthorised release of a frozen domain")
+            assert bs[i] == "committed", (
+                "unauthorised release of an unsettled workload"
+            )
+    if kind == "timeout":
+        i = label[1]
+        assert astates[i] == "uncertain" and bs[i] == "running", (
+            "the timeout transition must take running to uncertain"
+        )
     # Overcap is the only freeze-setter.
     if kind != "overcap":
         assert afrozen == bf, "only the over-cap transition sets the freeze flag"
 
 
 def invariants(state, indep):
-    states, frozen, receipts = state
+    states, frozen, receipts, released = state
     # P1 exposure safety
     assert held_of(states, 0) + spent_of(states, 0) <= CAP[0]
     assert held_of(states, 1) + spent_of(states, 1) <= CAP[1]
@@ -288,16 +468,26 @@ def invariants(state, indep):
     # receipt (in_flight still counts the obligation: the consuming
     # transaction has not committed); a workload WITHOUT receipts has no
     # obligation - including committed and charged-uncertain workloads.
+    # Receipts may exist for RUNNING/UNCERTAIN workloads (the SQL boundary
+    # does not require settlement) - no settlement constraint here.
     for j, r in enumerate(receipts):
-        assert r[0] in range(JOBS) and r[1] in VERDICTS
-        assert states[r[0]] in CHARGED, (
-            "a receipt accepted for a workload that has not settled"
-        )
-        assert r[2] in E_O, f"unknown delivery state {r[2]}"
-        e, o = E_O[r[2]]
+        assert r[0] in range(JOBS) and r[1] in VERDICTS and r[2] in TIMESTAMPS
+        assert r[3] in E_O, f"unknown delivery state {r[3]}"
+        e, o = E_O[r[3]]
         assert e + o == 1, (
             f"receipt-to-ledger invariant violated for receipt {j}: E={e} O={o}"
         )
+    # P8 release safety, state-derivable component only: C(j) is terminal,
+    # so Released(j) => C(j) holds in every state. V(j) and \u00acF are checked
+    # AT the release attempt (check_post 'release'); they are point-in-time
+    # conditions - a later revocation or freeze is a new circumstance, not a
+    # retroactive violation of the release.
+    for j, rel in enumerate(released):
+        assert rel in (False, True), "release flag must be boolean"
+        if rel:
+            assert states[j] == "committed", (
+                "a released workload must be committed (C of the release predicate)"
+            )
     # P4 independent counters agree with the derived representation
     ihe, ida, ise, isd = indep[state]
     assert (ihe, ida) == (held_of(states, 0), held_of(states, 1)), (
@@ -309,7 +499,7 @@ def invariants(state, indep):
 
 
 def explore():
-    init = (("new",) * JOBS, False, ())
+    init = (("new",) * JOBS, False, (), (False,) * JOBS)
     visited: set = {init}
     todo: deque = deque([init])
     edges = 0
@@ -318,7 +508,7 @@ def explore():
     while todo:
         state = todo.popleft()
         invariants(state, indep)
-        states, frozen, _receipts = state
+        states, frozen, _receipts, _released = state
         if frozen:
             frozen_states += 1
         for label in labels(state):
@@ -374,6 +564,8 @@ EXPECTED_CATCH = {
     "P5b": "the event must become committed and consume the obligation",
     "P6": "a wrong-ledger attempt changed the state",
     "P7": "a retry must be a no-op",
+    "P8a": "unauthorised release",
+    "P8b": "stale-pass reinstatement",
 }
 
 
@@ -388,7 +580,7 @@ def mutation_battery():
             explore()
             results.append((mutant, False, "NOT DETECTED"))
         except AssertionError as exc:
-            caught = EXPECTED_CATCH[mutant] in (str(exc) or "")
+            caught = EXPECTED_CATCH[mutant] in (str(exc) or " ")
             results.append((mutant, caught, "caught" if caught else str(exc)[:200]))
     MUTANT = None
     return results
@@ -405,4 +597,4 @@ if __name__ == "__main__":
     for mutant, caught, note in results:
         print(f"mutation {mutant}: {'detected' if caught else 'MISSED'}")
     assert detected == len(results), "a mutation escaped detection"
-    print(f"Mutation tests detected (P5/P6/P7 non-vacuity): {detected}/{len(results)}")
+    print(f"Mutation tests detected (P5/P6/P7/P8 non-vacuity): {detected}/{len(results)}")
