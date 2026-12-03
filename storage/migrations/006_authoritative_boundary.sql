@@ -4,16 +4,31 @@
 -- revoked from PUBLIC and granted to the roles that need it. A session's
 -- membership is evaluated against session_user so the restriction survives
 -- the definer context switch.
+-- Race-safe ensure: roles are CLUSTER-level, advisory locks are DATABASE-level,
+-- so a parallel install in another database can create the role between this
+-- transaction's check and its CREATE. The duplicate handler absorbs that.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_owner') THEN
-    CREATE ROLE aorva_owner NOLOGIN;
+    BEGIN
+      CREATE ROLE aorva_owner NOLOGIN;
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
+      NULL;  -- a parallel install created it first
+    END;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_app') THEN
-    CREATE ROLE aorva_app NOLOGIN;
+    BEGIN
+      CREATE ROLE aorva_app NOLOGIN;
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
+      NULL;  -- a parallel install created it first
+    END;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_verify') THEN
-    CREATE ROLE aorva_verify NOLOGIN;
+    BEGIN
+      CREATE ROLE aorva_verify NOLOGIN;
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
+      NULL;  -- a parallel install created it first
+    END;
   END IF;
 END $$;
 

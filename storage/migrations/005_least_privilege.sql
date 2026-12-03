@@ -3,13 +3,24 @@
 -- for PUBLIC in PostgreSQL; every function is revoked from PUBLIC and
 -- granted explicitly, and transition_job refuses the reconcile action to
 -- sessions that do not carry the verification boundary role.
+-- Race-safe ensure: roles are CLUSTER-level, advisory locks are DATABASE-level,
+-- so a parallel install in another database can create the role between this
+-- transaction's check and its CREATE. The duplicate handler absorbs that.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_app') THEN
-    CREATE ROLE aorva_app NOLOGIN;
+    BEGIN
+      CREATE ROLE aorva_app NOLOGIN;
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
+      NULL;  -- a parallel install created it first
+    END;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='aorva_verify') THEN
-    CREATE ROLE aorva_verify NOLOGIN;
+    BEGIN
+      CREATE ROLE aorva_verify NOLOGIN;
+    EXCEPTION WHEN unique_violation OR duplicate_object THEN
+      NULL;  -- a parallel install created it first
+    END;
   END IF;
 END $$;
 

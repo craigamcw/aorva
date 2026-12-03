@@ -145,6 +145,24 @@ fn admin_url() -> Option<String> {
 /// NOLOGIN group roles from the authoritative schema, CONNECT on the test
 /// database only. Returns the app and verify session URLs and the cleanup
 /// closure inputs. The authoritative schema never provisions logins.
+/// Extracts ONLY scheme://host:port from an admin URL: admin credentials are
+/// never reused in harness session URLs (a credential-bearing authority would
+/// shift the URL's userinfo split and silently replace the role password).
+fn harness_hostport(admin_base: &str) -> String {
+    let authority = admin_base
+        .split("://")
+        .nth(1)
+        .unwrap_or(admin_base)
+        .split('/')
+        .next()
+        .unwrap_or(admin_base);
+    authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .to_string()
+}
+
 async fn provision_test_identities(admin_base: &str, db: &str, nonce: &str) -> (String, String) {
     let pw_app = format!(
         "{:016x}",
@@ -181,13 +199,7 @@ async fn provision_test_identities(admin_base: &str, db: &str, nonce: &str) -> (
     .execute(&mut conn)
     .await
     .unwrap();
-    let hostport = admin_base
-        .split("//")
-        .nth(1)
-        .unwrap_or(admin_base)
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1");
+    let hostport = harness_hostport(admin_base);
     (
         format!("postgres://{app_role}:{pw_app}@{hostport}/{db}"),
         format!("postgres://{verify_role}:{pw_verify}@{hostport}/{db}"),
@@ -1955,4 +1967,21 @@ async fn replay_cannot_undo_revocation() {
         "a stale signed pass must be refused by monotonicity, got {err:?}"
     );
     assert!(!elig().await, "stale passes stay blocked");
+}
+
+#[test]
+fn harness_urls_never_reuse_admin_credentials() {
+    let red = "postgres://postgres:postgres@10.9.8.7:5432/admin-db";
+    let hp = harness_hostport(red);
+    assert!(
+        !hp.contains('@'),
+        "harness hostport must never carry admin credentials: {hp}"
+    );
+    assert!(!hp.ends_with("postgres"), "port must be preserved: {hp}");
+    assert!(
+        hp.ends_with(":5432"),
+        "host:port must survive the split: {hp}"
+    );
+    let bare = "postgres://10.9.8.7:5432";
+    assert_eq!(harness_hostport(bare), "10.9.8.7:5432");
 }
