@@ -212,7 +212,9 @@ async fn connect_fresh() -> (Store,) {
         .await
         .unwrap();
     // Track the resource under THIS test-run's identity; the atexit hook
-    // guarantees destruction after successes, failures and panics (review 19).
+    // guarantees destruction after successes, failures and panics (review
+    // 19), and the CLUSTER REGISTRY records ownership for the sweep's
+    // safety gate (review 20): an unregistered database is never swept.
     unsafe {
         // Idempotent: exit handlers run in reverse registration order and
         // this one is registered exactly once for the process.
@@ -222,6 +224,17 @@ async fn connect_fresh() -> (Store,) {
         });
     }
     test_databases().lock().unwrap().push(name.clone());
+    if let Ok(admin_pool) =
+        sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str()).await
+    {
+        let run = aorva_store::test_resources::register_run(&admin_pool)
+            .await
+            .unwrap_or_default();
+        let _ = aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
+            .await;
+        let _ = aorva_store::test_resources::terminate_run(&admin_pool, &run).await;
+        let _ = admin_pool.close().await;
+    }
     let url = format!(
         "{}/{}",
         admin_base(&admin).rsplit_once('/').unwrap().0,

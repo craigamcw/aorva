@@ -253,8 +253,6 @@ fn fresh_name() -> String {
 }
 
 async fn cleanup(admin: &str, name: &str) {
-    let term =
-        format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'");
     let drop = format!("DROP DATABASE IF EXISTS {name}");
     if let Ok(mut c) = sqlx::PgConnection::connect_with(
         &admin
@@ -263,7 +261,6 @@ async fn cleanup(admin: &str, name: &str) {
     )
     .await
     {
-        let _ = sqlx::raw_sql(&term).execute(&mut c).await;
         let _ = sqlx::raw_sql(&drop).execute(&mut c).await;
     }
 }
@@ -284,6 +281,21 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, Signin
         .execute(&mut conn)
         .await
         .unwrap();
+    // The run lease + resource registration: the sweep's ownership gate
+    // depends on this metadata (review 20). The lease is terminated right
+    // after the resource is recorded so the fixture's own drop remains the
+    // first destructor and the sweep is the second.
+    if let Ok(admin_pool) =
+        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
+    {
+        let run = aorva_store::test_resources::register_run(&admin_pool)
+            .await
+            .unwrap_or_default();
+        let _ = aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
+            .await;
+        let _ = aorva_store::test_resources::terminate_run(&admin_pool, &run).await;
+        let _ = admin_pool.close().await;
+    }
     let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
     // Deterministic demo trust root: every test database is anchored to the
     // same operator key, which the tests receive here.
@@ -1751,18 +1763,20 @@ async fn no_login_roles_in_authoritative_schema() {
     // integration tests, aorva_rt_ in the end-to-end pipeline, aorva_bench_
     // in the evaluation harness); every other aorva login, or either
     // fixed-name session role still able to login, is a schema regression.
-    let (offenders,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM pg_roles \
+    let offenders: Vec<(String,)> = sqlx::query_as(
+        "SELECT rolname FROM pg_roles \
          WHERE (rolname IN ('aorva_app_session', 'aorva_verify_session') AND rolcanlogin) \
             OR (rolname LIKE 'aorva%' AND rolcanlogin \
-                AND rolname !~ '^aorva_it_' AND rolname !~ '^aorva_rt_')",
+                AND rolname !~ '^aorva_it_' AND rolname !~ '^aorva_rt_' \
+                AND rolname !~ '^aorva_bench_')",
     )
-    .fetch_one(s.pool_ref())
+    .fetch_all(s.pool_ref())
     .await
     .unwrap();
-    assert_eq!(
-        offenders, 0,
-        "authoritative schema left usable login accounts: {offenders} roles"
+    assert!(
+        offenders.is_empty(),
+        "authoritative schema left usable login accounts: {:?}",
+        offenders.iter().map(|(n,)| n).collect::<Vec<_>>()
     );
 
     cleanup(&base, &db).await;
@@ -3096,12 +3110,17 @@ async fn populated_v20_upgrades_via_documented_repair() {
     .unwrap();
     assert_eq!(violating, 0, "the invariant must hold for migrated state");
 }
-/// Review 19: repeated test runs must not accumulate stale databases. The
-/// test creates disposable resources under the test prefixes, runs the
-/// sweep (twice), and asserts every resource is removed and a second run
-/// finds nothing further.
+/// Review 20: the safety properties of the default cleanup sweep.
+///
+/// - a live parallel run's database survives the default sweep even while
+///   it temporarily has ZERO connections;
+/// - an active benchmark role's sessions are NEVER terminated by the
+///   default sweep; the role survives;
+/// - only expired/ended ownership lets the sweep proceed, with a plain
+///   DROP (never FORCE, never termination), and failures are reported in
+///   the outcomes (a drop that failed because a connection raced in).
 #[tokio::test]
-async fn repeated_test_runs_leave_no_stale_databases() {
+async fn cleanup_respects_ownership_and_liveness() {
     let Some(admin) = admin_url() else {
         eprintln!("DATABASE_URL not set; skipping the resource-lifecycle test");
         return;
@@ -3109,51 +3128,173 @@ async fn repeated_test_runs_leave_no_stale_databases() {
     let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
         .await
         .unwrap();
-    // A first sweep establishes the baseline in a shared environment: the
-    // sweep SKIPS active resources, so parallel shards keep theirs.
-    aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+    // THE LIVE PARALLEL RUN: its lease is fresh and it owns a database
+    // whose connections are (temporarily) zero.
+    let live_run = aorva_store::test_resources::register_run(&admin_pool)
         .await
         .unwrap();
-    let _ = &admin;
-    let before = aorva_store::test_resources::list_test_databases(&admin_pool, false)
+    let live_db = format!("aorva_l_live_{}", std::process::id());
+    sqlx::raw_sql(&format!("CREATE DATABASE {live_db}"))
+        .execute(&admin_pool)
         .await
-        .unwrap()
-        .len();
-    // Create three disposable resources like a test run would.
-    for k in 0..3 {
-        let name = format!("aorva_l_{k}_repeated_test_run_demo");
-        sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
-            .execute(&admin_pool)
-            .await
-            .unwrap();
-    }
-    // The sweep removes every tracked resource; a second sweep is a no-op;
-    // the count returns to the baseline (nothing accumulated).
+        .unwrap();
+    aorva_store::test_resources::record_resource(&admin_pool, &live_run, "database", &live_db)
+        .await
+        .unwrap();
+    // A live run also owns an ACTIVE benchmark role with an open session.
+    let live_role = format!("aorva_bench_live_{}", std::process::id());
+    let (role_pw,) = ("pw0123456789",);
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {live_role} LOGIN PASSWORD '{role_pw}'"
+    ))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    aorva_store::test_resources::record_resource(&admin_pool, &live_run, "role", &live_role)
+        .await
+        .unwrap();
+    let role_url = format!(
+        "{}/postgres?user={live_role}&password={role_pw}",
+        aorva_store::test_admin_base(&admin)
+            .rsplit_once('/')
+            .unwrap()
+            .0,
+    );
+    let role_conn = sqlx::PgPool::connect(&role_url).await.unwrap();
+    let (live_user,): (String,) = sqlx::query_as("SELECT current_user")
+        .fetch_one(&role_conn)
+        .await
+        .unwrap();
+    assert_eq!(live_user, live_role, "the session must run under the role");
+    // The DEFAULT sweep (emergency = false): the live run-owned database
+    // (with zero connections right now) and the ACTIVE role both survive.
     let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
         .await
         .unwrap();
-    let removed = outcomes.iter().filter(|o| o.dropped).count();
-    assert!(
-        removed >= 3,
-        "the three created resources must be swept (removed {removed})"
-    );
-    let second = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
-        .await
-        .unwrap()
+    let kept_db = outcomes.iter().any(|o| o.database == live_db && !o.dropped);
+    let kept_role = outcomes
         .iter()
-        .filter(|o| o.dropped)
-        .count();
-    let after = aorva_store::test_resources::list_test_databases(&admin_pool, false)
+        .any(|o| o.database == format!("role:{live_role}") && !o.dropped);
+    assert!(
+        kept_db,
+        "a live run's database must survive the default sweep: {outcomes:?}"
+    );
+    assert!(
+        kept_role,
+        "an ACTIVE benchmark role must survive the default sweep: {outcomes:?}"
+    );
+    let still_there = aorva_store::test_resources::list_test_databases(&admin_pool, false)
         .await
         .unwrap()
-        .len();
-    assert!(
-        after <= before + 1,
-        "a completed test run must not leave unexpected databases behind          (before {before}, after {after}, second sweep removed {second})"
-    );
-    // The capacity preflight reports a sane cluster size.
-    let (total, _) = aorva_store::test_resources::preflight_capacity(&admin_pool, i64::MAX)
+        .into_iter()
+        .any(|(n, _)| n == live_db);
+    assert!(still_there, "the live database must still exist");
+    // The role's session is still alive (it was never terminated).
+    let (still_live,): (String,) = sqlx::query_as("SELECT current_user")
+        .fetch_one(&role_conn)
         .await
         .unwrap();
-    assert!(total > 0, "the cluster size must be measurable");
+    assert_eq!(
+        still_live, live_role,
+        "the active session must never be terminated"
+    );
+    // END the run: its resources become sweep candidates, and the ordinary
+    // path removes them with a PLAIN DROP (no termination was ever issued).
+    aorva_store::test_resources::terminate_run(&admin_pool, &live_run)
+        .await
+        .unwrap();
+    let (gone,): (i64,) = sqlx::query_as("SELECT COUNT(*)::int2::bigint FROM (SELECT 1) t")
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+    let _ = gone;
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap();
+    let swept_db = outcomes.iter().any(|o| o.database == live_db && o.dropped);
+    assert!(swept_db, "an ended run's resources are swept: {outcomes:?}");
+    drop(role_conn);
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap();
+    let swept_role = outcomes
+        .iter()
+        .any(|o| o.database == format!("role:{live_role}") && o.dropped);
+    assert!(swept_role, "an ended run's role is swept: {outcomes:?}");
+    // Failure reporting: a resource holding a connection when the sweep's
+    // plain DROP runs produces a REPORTED failure (kept, nothing terminated,
+    // no FORCE) - not silent destruction.
+    let admin_conn = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
+        .await
+        .unwrap();
+    let blocker_db = format!("aorva_l_block_{}", std::process::id());
+    sqlx::raw_sql(&format!("CREATE DATABASE {blocker_db}"))
+        .execute(&admin_conn)
+        .await
+        .unwrap();
+    // The blocker is registered under a LIVE run and holds a connection:
+    // both gates must keep it (the ownership gate fires first).
+    let blocker_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::record_resource(
+        &admin_pool,
+        &blocker_run,
+        "database",
+        &blocker_db,
+    )
+    .await
+    .unwrap();
+    let inside_url = format!(
+        "{}/{blocker_db}",
+        aorva_store::test_admin_base(&admin)
+            .rsplit_once('/')
+            .unwrap()
+            .0
+    );
+    let inside = sqlx::PgPool::connect(&inside_url).await.unwrap();
+    let (_,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&inside).await.unwrap();
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap_or_default();
+    let report = outcomes.iter().find(|o| o.database == blocker_db);
+    assert!(
+        report.is_some() && !report.unwrap().dropped,
+        "the connection-guarded resource must be reported as kept: {outcomes:?}"
+    );
+    // Release the connection: the OWNERSHIP gate still keeps it while the
+    // run is live (zero connections does not prove abandonment).
+    drop(inside);
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap_or_default();
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o.database == blocker_db && !o.dropped),
+        "zero connections does not prove abandonment: {outcomes:?}"
+    );
+    // After the run ENDS, the ordinary path removes it with a plain drop.
+    aorva_store::test_resources::terminate_run(&admin_pool, &blocker_run)
+        .await
+        .unwrap();
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap_or_default();
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o.database == blocker_db && o.dropped),
+        "the ended run's resource is swept: {outcomes:?}"
+    );
+    drop(admin_conn);
+    // The footprints: the aggregate is reported; the filesystem free
+    // capacity is a MEASURED SEPARATE value (the local tunnel reports it).
+    let report = aorva_store::test_resources::preflight_capacity(&admin_pool)
+        .await
+        .unwrap();
+    assert!(
+        report.db_footprint_bytes > 0,
+        "the footprint must be measurable"
+    );
 }

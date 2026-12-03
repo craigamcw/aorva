@@ -16,3 +16,13 @@ The corrected experiments supersede these results: see
 negative controls assert the specific rejection reason and the post-state.
 The substitution control in the pilots (refused, asserted) and the
 accounting-chain figures remain directionally useful pilot evidence.
+
+Superseded interpretations, labelled explicitly (review 20):
+
+- The pilot-era "overhead ratio" compared additional pipeline time against
+  training time, not the complete protected training time against the
+  baseline; the corrected experiment reports `overhead_ratio_warm_median`
+  over the full protected lifecycle.
+- The pilot's p99 values were computed from as few as 8 observations and are
+  maxima, not tail estimates; the corrected harness reports percentiles
+  only where the observation count supports them.

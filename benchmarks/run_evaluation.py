@@ -59,6 +59,7 @@ PROFILES: dict[str, dict] = {
         "artifact_mb": [1],
         "concurrent_clients": [1],
         "sustained_seconds_per_concurrency": 4,
+        "throughput_window_repeats": 2,
         "training_pairs": 0,
     },
     "research": {
@@ -69,6 +70,7 @@ PROFILES: dict[str, dict] = {
         "artifact_mb": [1, 10, 100],
         "concurrent_clients": [1, 4, 16],
         "sustained_seconds_per_concurrency": 8,
+        "throughput_window_repeats": 3,
         "training_pairs": 3,
     },
 }
@@ -114,15 +116,28 @@ def pct(values: list[float], share: float) -> float:
 
 
 def stats_block(values: list[float]) -> dict:
-    return {
-        "n": len(values),
+    n = len(values)
+    block = {
+        "n": n,
         "median": round(statistics.median(values), 6),
-        "p95": round(pct(values, 0.95), 6),
-        "p99": round(pct(values, 0.99), 6),
         "min": round(min(values), 6),
         "max": round(max(values), 6),
         "mean": round(statistics.fmean(values), 6),
     }
+    if n >= 8:
+        block["p95"] = round(pct(values, 0.95), 6)
+    else:
+        block["p95"] = None
+        block["tail_note"] = "n < 8: percentile estimates not reported"
+    if n >= 20:
+        block["p99"] = round(pct(values, 0.99), 6)
+    else:
+        # Review 20: a p99 from fewer than 20 observations is a max, not a
+        # tail estimate; report it as absent rather than misleading.
+        block["p99"] = None
+        block["tail_note"] = (
+            block.get("tail_note", "") + f" p99 requires n >= 20 (n={n})").strip()
+    return block
 
 
 class Bench:
@@ -204,9 +219,12 @@ class Bench:
         return f"{base}/{self.db_name}?user={role}&password={pw}"
 
     # -- the signed chain (the pipeline's stages, instrumented) --------------
-    def settle(self, urls: dict[str, str], job: str, artifact: bytes,
+    def settle(self, urls: dict[str, str], job: str,
+               artifact: bytes | None = None,
+               artifact_fn: "typing.Callable[[], bytes] | None" = None,
                sample: bool = True, phase: str = "measured",
-               concurrency: int = 1, iteration: int | None = None) -> tuple[str, str]:
+               concurrency: int = 1, iteration: int | None = None,
+               artifact_mb_override: float = 0) -> tuple[str, str]:
         """Reserve, operator start token, bind, worker-signed evidence whose
         `artifact` digest is settled, receipt, ledger commit, checkpoint,
         checkpoint acceptance. Returns (artifact_digest, operator_vk)."""
@@ -225,7 +243,9 @@ class Bench:
             "optimizer": "SGD(lr=0.2)", "seed": 20261203,
         }
         cfg_digest = sha256_hex(canonical(cfg))
-        artifact_digest = sha256_hex(artifact)
+        # The artifact digest is computed AFTER the artifact-producing work
+        # (which may run here via artifact_fn) - never before authorisation
+        # for the protected lifecycle ordering (review 20).
         # Every invocation's key is the trusted config of THAT subprocess.
         app_env = dict(os.environ, DATABASE_URL=urls["app"],
                        AORVA_OPERATOR_VK_HEX=operator_vk)
@@ -245,7 +265,7 @@ class Bench:
         # delta reserve (a margin above the settled 1e15) keeps the fixed
         # delta ceiling from exhausting after ~180 settles (review 19).
         self.run(self.store_bin, app_env, "reserve", urls["app"], job,
-                 cfg_digest, "10000000000", "1200000000000000")
+                 cfg_digest, "10000000000", "2000000000")
         if sample:
             self.record("reserve", time.perf_counter() - t0, phase=phase,
                         concurrency=concurrency, iteration=iteration)
@@ -253,7 +273,7 @@ class Bench:
         iat = int(time.time())
         auth_id = f"{job}-{iat}"
         payload = {
-            "auth_id": auth_id, "cap_d": 1_200_000_000_000_000,
+            "auth_id": auth_id, "cap_d": 2_000_000_000,
             "cap_e": 10_000_000_000, "config_digest": cfg_digest,
             "exp": iat + 900, "iat": iat, "job": job, "policy": "policy-a",
             "worker_key": worker_vk,
@@ -269,11 +289,21 @@ class Bench:
                         concurrency=concurrency, iteration=iteration)
         token_digest = self.psql(
             f"SELECT token_digest FROM workload WHERE id = '{job}'", self.db_url).strip()
+        # The PROTECTED EXECUTION ORDERING: the artifact-producing work
+        # (e.g. actual model training) runs AFTER reservation and
+        # execution authorisation, exactly as a genuine protected run does;
+        # the digest of its output is then settled by verified
+        # reconciliation (review 20).
+        if artifact_fn is not None:
+            artifact = artifact_fn()
+        if artifact is None:
+            raise RuntimeError("settle needs artifact bytes or an artifact_fn")
+        artifact_digest = sha256_hex(artifact)
         # worker-signed evidence; the artifact digest is settled exactly
         evidence = {
             "accountant": "opacus-rdp", "artifact": artifact_digest,
             "auth_id": auth_id, "config_digest": cfg_digest,
-            "delta_fixed": 1_000_000_000_000_000,
+            "delta_fixed": 1_000_000_000,
             "epsilon_estimate": "1.000000000", "epsilon_fixed": 1_000_000_000,
             "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "job": job, "noise_multiplier": "1.0", "run_id": f"bench-{iat}",
@@ -297,7 +327,7 @@ class Bench:
         # the verifier's authenticated receipt (protocol 1)
         receipt_payload = {
             "accountant": "opacus-rdp", "auth_id": auth_id,
-            "delta_fixed": 1_000_000_000_000_000,
+            "delta_fixed": 1_000_000_000,
             "evidence_digest": sha256_hex(evidence_bytes),
             "epsilon_fixed": 1_000_000_000, "job": job,
             "token_digest": token_digest, "verifier_id": "bench-verifier",
@@ -335,6 +365,7 @@ class Bench:
                         concurrency=concurrency, iteration=iteration)
         return {
             "artifact_digest": artifact_digest,
+            "artifact_bytes": artifact,
             "operator_vk": operator_vk,
             "operator_sk_hex": priv_sk_hex(operator),
             "token_payload_digest": sha256_hex(payload_bytes),
@@ -441,6 +472,35 @@ def main() -> int:
         return 1
     bench = Bench()
     bench.build()
+    # Provenance (review 20): the research profile refuses a dirty working
+    # tree (measure against the committed implementation); with the explicit
+    # override it records the COMPLETE source snapshot identity (HEAD +
+    # diff/content fingerprints) instead.
+    git_sha = subprocess.run(["git", "-C", REPO, "rev-parse", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+    if args.profile in ("research",):
+        dirty = subprocess.run(
+            ["git", "-C", REPO, "status", "--porcelain"],
+            capture_output=True, text=True).stdout.strip()
+        if dirty and os.environ.get("AORVA_BENCH_ALLOW_DIRTY") != "1":
+            print("refusing: the research profile requires a clean working "
+                  "tree (commit the implementation first; override with "
+                  "AORVA_BENCH_ALLOW_DIRTY=1)", file=sys.stderr)
+            return 1
+        _state_out = subprocess.run(["git", "-C", REPO, "status", "--porcelain"],
+                                    capture_output=True, text=True).stdout
+        _diff_out = subprocess.run(["git", "-C", REPO, "diff", "HEAD"],
+                                   capture_output=True, text=True).stdout
+        source_snapshot = {
+            "git_commit_sha": git_sha,
+            "tree_dirty": bool(dirty),
+            "worktree_state_sha256": hashlib.sha256(
+                _state_out.encode()).hexdigest()[:16],
+            "worktree_diff_sha256": hashlib.sha256(
+                _diff_out.encode()).hexdigest()[:16],
+        }
+    else:
+        source_snapshot = {"git_commit_sha": git_sha}
     bench.lock_path = os.path.join(tempfile.gettempdir(), "aorva-evaluation.lock")
     bench.lock_fd = None
     import fcntl
@@ -477,6 +537,7 @@ def main() -> int:
     settings = {k: bench.psql(f"SHOW {k}", bench.main_url)
                 for k in ("shared_buffers", "work_mem", "fsync")}
     environment = environment_record()
+    environment["source_snapshot"] = source_snapshot
     environment["postgresql_server_version"] = pg
     environment["postgresql_settings"] = settings
 
@@ -556,88 +617,135 @@ def main() -> int:
                 del artifact  # release the large buffers promptly
 
         # ---- 3b. matched training comparison (only when configured) ---------
+        # The TRUE protected training lifecycle (review 20 correction): the
+        # reservation, start-token authorisation and bind happen BEFORE the
+        # training runs, exactly as a genuine protected execution does; the
+        # model produced by that training is then reconciled, receipted,
+        # ledger-committed, checkpointed and published. The measured
+        # `protected` figure is therefore COMPLETE protected training time
+        # (training included), not merely the additional pipeline time, and
+        # the baseline runs the identical training alone. The FIRST pair is
+        # a declared cold start: kept in the raw data, EXCLUDED from the
+        # medians and the ratio.
         if profile.get("training_pairs"):
             from experiment import run as train_opacus
-            training: dict[str, list[float]] = {"opacus_only": [],
-                                                "opacus_with_aorva": []}
-            for k in range(profile["training_pairs"]):
+            pairs: list[dict] = []
+            for k in range(profile["training_pairs"] + 1):
                 seed_pair = 20261203 + k
+                cold = k == 0
+                # The baseline: the identical training, alone.
                 t0 = time.perf_counter()
-                result, weights_bytes = train_opacus(seed=seed_pair, noise=0.8, epochs=1)
-                train_seconds = time.perf_counter() - t0
-                training["opacus_only"].append(round(train_seconds, 4))
-                # THE MATCHED experiment: the ACTUAL trained weights go
-                # through the complete authenticated chain.
-                digest = sha256_hex(weights_bytes)
+                baseline_result, _baseline_weights = train_opacus(
+                    seed=seed_pair, noise=0.8, epochs=1)
+                baseline_seconds = time.perf_counter() - t0
+                # The protected run: authorisation BEFORE training.
+                protected_train = lambda: train_opacus(
+                    seed=seed_pair, noise=0.8, epochs=1)[1]  # noqa: E731
                 t0 = time.perf_counter()
-                settled = bench.settle(urls, f"train-{k}", weights_bytes,
+                settled = bench.settle(urls, f"train-{k}",
+                                       artifact_fn=protected_train,
                                        iteration=k)
-                bench.publish(urls, f"train-{k}", weights_bytes,
+                trained_artifact = settled["artifact_bytes"]
+                bench.publish(urls, f"train-{k}", trained_artifact,
                               settled["artifact_digest"],
                               settled["operator_vk"], iteration=k)
-                with_aorva = time.perf_counter() - t0
-                training["opacus_with_aorva"].append(round(with_aorva, 4))
-            # The first pair warms torch up; the ratio uses MEDIANS (the
-            # first observed run is retained in the raw lists but excluded
-            # from the ratio because it is a runtime warm-up, not a steady-
-            # state measurement).
-            only = training["opacus_only"]
-            with_ = training["opacus_with_aorva"]
+                protected_seconds = time.perf_counter() - t0
+                pairs.append({
+                    "cold_start": cold,
+                    "baseline_seconds": round(baseline_seconds, 6),
+                    "protected_seconds": round(protected_seconds, 6),
+                    "artifact_bytes": len(trained_artifact),
+                })
+            warm_pairs = [p for p in pairs if not p["cold_start"]]
+            warm_base = [p["baseline_seconds"] for p in warm_pairs]
+            warm_prot = [p["protected_seconds"] for p in warm_pairs]
             results["matched_training_experiment"] = {
                 "kind": "actual-opacus-training-comparison",
-                "opacus_only_seconds": only,
-                "opacus_with_aorva_pipeline_seconds": with_,
-                "overhead_ratio_median": round(
-                    statistics.median(with_) / statistics.median(only), 4),
-                "steady_state_note":
-                    "the first pair includes interpreter and torch warm-up; "
-                    "the median ratio uses all pairs and remains dominated "
-                    "by the short epoch-1 training time",
+                "definition":
+                    "protected = reservation + authorisation + THE TRAINING "
+                    "ITSELF + reconciliation + receipt + ledger commit + "
+                    "checkpoint + acceptance + registration + authorisation "
+                    "+ egress + confirmation; baseline = the identical "
+                    "training alone",
+                "cold_start_policy":
+                    "the first pair is a declared cold start: retained in "
+                    "the raw data, excluded from the medians and the ratio",
+                "pairs": pairs,
+                "warm_baseline_seconds_median": round(
+                    statistics.median(warm_base), 6),
+                "warm_protected_seconds_median": round(
+                    statistics.median(warm_prot), 6),
+                "overhead_ratio_warm_median": round(
+                    statistics.median(warm_prot)
+                    / statistics.median(warm_base), 4),
+                "uncertainty": {
+                    "warm_pairs_n": len(warm_pairs),
+                    "baseline_spread_seconds": [
+                        round(min(warm_base), 6), round(max(warm_base), 6)],
+                    "protected_spread_seconds": [
+                        round(min(warm_prot), 6), round(max(warm_prot), 6)],
+                },
             }
-            print(f"phase: matched training comparison done "
-                  f"(median overhead ratio "
-                  f"{results['matched_training_experiment']['overhead_ratio_median']}x)",
-                  flush=True)
+            print(
+                f"phase: matched training comparison done (warm medians: "
+                f"baseline {statistics.median(warm_base):.4f}s, protected "
+                f"{statistics.median(warm_prot):.4f}s, ratio "
+                f"{results['matched_training_experiment']['overhead_ratio_warm_median']}x)",
+                flush=True)
 
         print("phase: publication over artifact sizes done", flush=True)
-        # ---- 4. sustained concurrent throughput (time-bounded after warm-up)
+        # ---- 4. sustained concurrent throughput, REPEATED (review 20): each
+        # level runs several measurement windows and the per-window
+        # throughput values are reported for variability.
         concurrency: dict[int, dict] = {}
         burst_seconds = profile["sustained_seconds_per_concurrency"]
+        window_repeats = profile.get("throughput_window_repeats", 1)
         for clients in profile["concurrent_clients"]:
-            # A short single-client warm burst pre-loads caches per level.
+            # A short single-client warm settle pre-loads caches per level.
             bench.settle(urls, f"conc-warm-{clients}-{secrets.token_hex(3)}",
                          secrets.token_bytes(64 * 1024), sample=False,
                          phase="concurrency_warmup")
-            completed = 0
-            errors = 0
-
-            def sustain(worker_id: int) -> tuple[int, int]:
-                done = failed = 0
-                deadline = time.perf_counter() + burst_seconds
-                k = 0
-                while time.perf_counter() < deadline:
-                    k += 1
-                    try:
-                        bench.settle(
-                            urls, f"conc-{clients}-{worker_id}-{k}-{secrets.token_hex(2)}",
-                            secrets.token_bytes(64 * 1024),
-                            concurrency=clients, iteration=k)
-                        done += 1
-                    except RuntimeError:
-                        failed += 1
-                return done, failed
-
-            start = time.perf_counter()
-            with futures.ThreadPoolExecutor(max_workers=clients) as pool:
-                outcomes = list(pool.map(sustain, range(clients)))
-                wall = time.perf_counter() - start
-            completed = sum(o[0] for o in outcomes)
-            errors = sum(o[1] for o in outcomes)
+            windows: list[float] = []
+            completed_total = 0
+            errors_total = 0
+            for w in range(window_repeats):
+                def sustain(worker_id: int) -> tuple[int, int]:
+                    done = failed = 0
+                    deadline = time.perf_counter() + burst_seconds
+                    k = 0
+                    while time.perf_counter() < deadline:
+                        k += 1
+                        try:
+                            bench.settle(
+                                urls,
+                                f"conc-{clients}-{worker_id}-{w}-{k}-"
+                                f"{secrets.token_hex(2)}",
+                                secrets.token_bytes(64 * 1024),
+                                concurrency=clients, iteration=k)
+                            done += 1
+                        except RuntimeError:
+                            failed += 1
+                    return done, failed
+                start = time.perf_counter()
+                with futures.ThreadPoolExecutor(max_workers=clients) as pool:
+                    outcomes = list(pool.map(sustain, range(clients)))
+                    wall = time.perf_counter() - start
+                completed = sum(o[0] for o in outcomes)
+                errors = sum(o[1] for o in outcomes)
+                completed_total += completed
+                errors_total += errors
+                windows.append(round(completed / wall, 4))
             concurrency[clients] = {
                 "clients": clients,
-                "sustained_seconds": round(wall, 3),
-                "settle_throughput_per_second": round(completed / wall, 4),
-                "completed": completed, "errors": errors,
+                "window_seconds": burst_seconds,
+                "windows": windows,
+                "settle_throughput_per_second_median": round(
+                    statistics.median(windows), 4) if windows else 0,
+                "throughput_variability_per_second": {
+                    "min": min(windows), "max": max(windows),
+                } if windows else {},
+                "completed": completed_total,
+                "errors": errors_total,
             }
         results["concurrency"] = concurrency
 
@@ -708,7 +816,7 @@ def main() -> int:
             "auth_id": bench.psql(
                 f"SELECT auth_id FROM workload WHERE id = '{job}'",
                 bench.db_url).strip(),
-            "delta_fixed": 6_000_000_000_000_000 // 1000000,
+            "delta_fixed": 1_500_000_000,
             "evidence_digest": settled["evidence_digest"],
             "epsilon_fixed": 1_000_000_000, "job": job,
             "token_digest": settled["token_payload_digest"],
@@ -832,8 +940,17 @@ def main() -> int:
                      f"{environment['rustc']}; PostgreSQL {pg}")
         lines.append(f"- startup baseline: {json.dumps(cli_startup)}")
         for name, block in timings.items():
-            lines.append(f"- **{name}**: " + json.dumps(
-                {k: block[k] for k in ("n", "median", "p95", "p99", "mean")}))
+            shown = {k: block[k] for k in ("n", "median", "mean")
+                     if k in block}
+            if block.get("p95") is not None:
+                shown["p95"] = block["p95"]
+            if block.get("p99") is not None:
+                shown["p99"] = block["p99"]
+            if block.get("tail_note"):
+                shown["tail_note"] = block["tail_note"]
+            if "median_net_of_startup" in block:
+                shown["median_net_of_startup"] = block["median_net_of_startup"]
+            lines.append(f"- **{name}**: " + json.dumps(shown))
         for control in results["negative_controls"]:
             lines.append(f"- control: {json.dumps(control)}")
         lines.append(f"- storage: {json.dumps(storage)}")
