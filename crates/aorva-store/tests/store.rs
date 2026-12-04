@@ -3230,7 +3230,17 @@ async fn cleanup_respects_ownership_and_liveness() {
     // THE LIVE PARALLEL RUN: its lease is fresh and it owns a database
     // whose connections are (temporarily) zero.
     let live_db = format!("aorva_l_live_{}", std::process::id());
-    fixture_register_database(&admin, &live_db).await;
+    let isolated_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::record_resource(
+        &admin_pool,
+        &isolated_run,
+        "database",
+        &live_db,
+    )
+    .await
+    .unwrap();
     sqlx::raw_sql(&format!("CREATE DATABASE {live_db}"))
         .execute(&admin_pool)
         .await
@@ -3335,7 +3345,17 @@ async fn cleanup_respects_ownership_and_liveness() {
         .await
         .unwrap();
     let blocker_db = format!("aorva_l_block_{}", std::process::id());
-    fixture_register_database(&admin, &blocker_db).await;
+    let isolated_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::record_resource(
+        &admin_pool,
+        &isolated_run,
+        "database",
+        &blocker_db,
+    )
+    .await
+    .unwrap();
     sqlx::raw_sql(&format!("CREATE DATABASE {blocker_db}"))
         .execute(&admin_conn)
         .await
@@ -3430,7 +3450,17 @@ async fn cleanup_cli_read_only_and_adopt_contract() {
         .await
         .unwrap();
     let live_db = format!("aorva_l_cli_{}", std::process::id());
-    fixture_register_database(&admin, &live_db).await;
+    let isolated_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::record_resource(
+        &admin_pool,
+        &isolated_run,
+        "database",
+        &live_db,
+    )
+    .await
+    .unwrap();
     sqlx::raw_sql(&format!("CREATE DATABASE {live_db}"))
         .execute(&admin_pool)
         .await
