@@ -22,6 +22,15 @@
 
 use aorva_store::test_resources;
 
+/// EPIPE-safe line printing (an operator piping the inventory through
+/// `head` must not panic the utility).
+fn say(line: &str) {
+    use std::io::Write;
+    let out = std::io::stdout();
+    let mut lock = out.lock();
+    let _ = writeln!(lock, "{line}");
+}
+
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
@@ -106,12 +115,16 @@ async fn main() {
         let roles = test_resources::list_test_roles(&pool)
             .await
             .unwrap_or_default();
-        println!("inventory: databases={} roles={}", dbs.len(), roles.len());
+        say(&format!(
+            "inventory: databases={} roles={}",
+            dbs.len(),
+            roles.len()
+        ));
         for (name, _oid) in &dbs {
-            println!("database: {name}");
+            say(&format!("database: {name}"));
         }
         for role in &roles {
-            println!("role: {role}");
+            say(&format!("role: {role}"));
         }
         std::process::exit(0);
     }
@@ -131,19 +144,27 @@ async fn main() {
         let mut failures = 0usize;
         for (name, _oid) in &dbs {
             match test_resources::owner_alive(&pool, "database", name).await {
-                Ok(None) => println!("dry-run candidate database (unregistered): {name}"),
+                Ok(None) => {
+                    say(&format!(
+                        "dry-run candidate database (unregistered): {name}"
+                    ));
+                }
                 Ok(Some(false)) => {
                     let sessions = test_resources::db_sessions(&pool, name).await.unwrap_or(-1);
                     if sessions == 0 {
-                        println!("dry-run candidate database (expired lease): {name}");
+                        say(&format!(
+                            "dry-run candidate database (expired lease): {name}"
+                        ));
                     } else {
-                        println!(
+                        say(&format!(
                             "dry-run kept database (expired lease, {sessions} live sessions): {name}"
-                        );
+                        ));
                     }
                 }
                 Ok(Some(true)) => {
-                    println!("dry-run kept database (owned by a live run): {name}")
+                    say(&format!(
+                        "dry-run kept database (owned by a live run): {name}"
+                    ));
                 }
                 Err(e) => {
                     println!("dry-run FAILED database check: {name}: {e}");
@@ -153,8 +174,8 @@ async fn main() {
         }
         for role in &roles {
             match test_resources::owner_alive(&pool, "role", role).await {
-                Ok(Some(true)) => println!("dry-run kept role (owned by a live run): {role}"),
-                Ok(Some(false)) | Ok(None) => println!("dry-run candidate role: {role}"),
+                Ok(Some(true)) => say(&format!("dry-run kept role (owned by a live run): {role}")),
+                Ok(Some(false)) | Ok(None) => say(&format!("dry-run candidate role: {role}")),
                 Err(e) => {
                     println!("dry-run FAILED role check: {role}: {e}");
                     failures += 1;
@@ -214,7 +235,7 @@ async fn main() {
     }
     // Emergency mode: the explicitly vouched destructive sweep.
     let outcomes =
-        test_resources::sweep_abandoned_test_databases_ex(&pool, include_active, emergency)
+        test_resources::sweep_abandoned_test_databases_ex(&pool, emergency, include_active)
             .await
             .expect("sweep completed");
     let removed = outcomes

@@ -459,18 +459,35 @@ pub async fn sweep_abandoned_test_databases_ex(
                 continue;
             }
             Ok(None) => {
-                // UNREGISTERED = unknown ownership: the default sweep never
-                // touches it. A parallel test's database can temporarily
-                // have zero connections between operations; treating that
-                // as abandonment is exactly the race review 20 forbids.
-                outcomes.push(SweepOutcome {
-                    status: SweepStatus::Kept,
-                    database: name,
-                    active_sessions: 0,
-                    dropped: false,
-                    reason: "kept: unregistered (unknown ownership)".into(),
-                });
-                continue;
+                if !emergency {
+                    // UNREGISTERED = unknown ownership: the default sweep
+                    // never touches it. A parallel test's database can
+                    // temporarily have zero connections between
+                    // operations; treating that as abandonment is exactly
+                    // the race review 20 forbids.
+                    outcomes.push(SweepOutcome {
+                        status: SweepStatus::Kept,
+                        database: name,
+                        active_sessions: 0,
+                        dropped: false,
+                        reason: "kept: unregistered (unknown ownership)".into(),
+                    });
+                    continue;
+                }
+                // EMERGENCY MODE: the operator has explicitly vouched, but
+                // the claim below is still atomic and still REJECTS a live
+                // owner - vouching never overrides live ownership.
+                if let Err(e) = claim_resource(pool, &claimant, "database", &name, false).await {
+                    outcomes.push(SweepOutcome {
+                        status: SweepStatus::Failed,
+                        database: name,
+                        active_sessions: 0,
+                        dropped: false,
+                        reason: format!("claim failed: {e}"),
+                    });
+                    failures += 1;
+                    continue;
+                }
             }
             Ok(Some(false)) => {}
             Err(e) => {
