@@ -306,11 +306,51 @@ fn fixture_runs() -> &'static std::sync::Mutex<Vec<String>> {
     RUNS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// The run lease + resource registration (review 21): ONE process-scoped
+/// lease covering the full test lifecycle - registered on first use,
+/// heartbeaten on every record, and ended only by the cleanup path, never
+/// right after the database is created. Conflicting ownership from a
+/// crashed predecessor is re-claimed, never rewritten silently. Called
+/// BEFORE the database is created: ownership precedes visibility.
+async fn fixture_register_database(admin: &str, name: &str) {
+    if let Ok(admin_pool) =
+        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
+    {
+        let run = aorva_store::test_resources::register_run(&admin_pool)
+            .await
+            .unwrap_or_default();
+        fixture_runs().lock().unwrap().push(run.clone());
+        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
+        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
+            .await
+        {
+            Ok(()) => {}
+            Err(e) if e.contains("conflicting ownership") => {
+                let _ = aorva_store::test_resources::claim_resource(
+                    &admin_pool,
+                    &run,
+                    "database",
+                    name,
+                    false,
+                )
+                .await;
+            }
+            Err(_) => {}
+        }
+        let _ = admin_pool.close().await;
+    }
+}
+
 /// Creates an isolated database with the reference schema and a seeded
 /// (cap_e, cap_d) domain. Panics on infrastructure failures; a missing
 /// DATABASE_URL is handled by the caller as a skip.
 async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, SigningKey, SigningKey) {
     let name = fresh_name();
+    // OWNERSHIP BEFORE VISIBILITY (review-21 CI fix): the registry row is
+    // written BEFORE the database exists, so no sweep - including an
+    // emergency sweep's claim of unregistered resources - can observe a
+    // matching name whose ownership is not yet established.
+    fixture_register_database(admin, &name).await;
     let mut conn = sqlx::PgConnection::connect_with(
         &admin
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -322,38 +362,6 @@ async fn fresh_db(admin: &str, cap_e: u64, cap_d: u64) -> (String, Store, Signin
         .execute(&mut conn)
         .await
         .unwrap();
-    // The run lease + resource registration (review 21): ONE process-scoped
-    // lease covering the full test lifecycle - registered on first use,
-    // heartbeaten on every record, and terminated only by the suite's exit
-    // hook, never right after the database is created. Conflicting
-    // ownership from a crashed predecessor is re-claimed, never rewritten
-    // silently.
-    if let Ok(admin_pool) =
-        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
-    {
-        let run = aorva_store::test_resources::register_run(&admin_pool)
-            .await
-            .unwrap_or_default();
-        fixture_runs().lock().unwrap().push(run.clone());
-        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
-        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
-            .await
-        {
-            Ok(()) => {}
-            Err(e) if e.contains("conflicting ownership") => {
-                let _ = aorva_store::test_resources::claim_resource(
-                    &admin_pool,
-                    &run,
-                    "database",
-                    &name,
-                    false,
-                )
-                .await;
-            }
-            Err(_) => {}
-        }
-        let _ = admin_pool.close().await;
-    }
     let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, name);
     // Deterministic demo trust root: every test database is anchored to the
     // same operator key, which the tests receive here.
@@ -1026,6 +1034,9 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
     // is an operator error and must fail loudly rather than silently differ.
     let db = fresh_name();
     let a = admin.rsplit_once('/').unwrap().0.to_string();
+    // Ownership before visibility (review-21 CI fix): even manually created
+    // fixture databases are registered before they exist.
+    fixture_register_database(&admin, &db).await;
     let mut conn = sqlx::PgConnection::connect_with(
         &format!("{}/postgres", a)
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -1073,6 +1084,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
     // Migration runner: a legacy baseline-only database is upgraded to the
     // current version set, and re-running the installer changes nothing.
     let db2 = fresh_name();
+    fixture_register_database(&admin, &db2).await;
     let mut conn2 = sqlx::PgConnection::connect_with(
         &format!("{}/postgres", a)
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -1456,6 +1468,7 @@ async fn authoritative_boundary_enforced_with_real_sessions() {
     };
     let base = admin.rsplit_once('/').unwrap().0.to_string();
     let db = fresh_name();
+    fixture_register_database(&admin, &db).await;
     {
         let mut conn = sqlx::PgConnection::connect_with(
             &format!("{}/postgres", base)
@@ -1680,6 +1693,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
     };
     let base = admin.rsplit_once('/').unwrap().0.to_string();
     let db = fresh_name();
+    fixture_register_database(&admin, &db).await;
 
     // 1. Concurrent startup: N runners apply migrations simultaneously; every
     // migration must land exactly once and every runner must succeed.
@@ -1791,6 +1805,7 @@ async fn no_login_roles_in_authoritative_schema() {
     };
     let base = admin.rsplit_once('/').unwrap().0.to_string();
     let db = fresh_name();
+    fixture_register_database(&admin, &db).await;
     {
         let mut conn = sqlx::PgConnection::connect_with(
             &format!("{}/postgres", base)
@@ -1865,6 +1880,7 @@ async fn receipt_trust_root_anchored_in_config() {
 /// Connect WITHOUT an anchored trust root (receipt/verifier not configured).
 async fn fresh_db_unconfigured(admin: &str) -> (String, aorva_store::Store) {
     let name = fresh_name();
+    fixture_register_database(admin, &name).await;
     let mut conn = sqlx::PgConnection::connect_with(
         &admin
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -1891,7 +1907,7 @@ async fn unsigned_receipts_cannot_unlock_release() {
     };
     let (_db, s, _operator, _verifier_sk) = fresh_db(&admin, 1_000, 1_000).await;
 
-    // RED 1: the SQL record_receipt function currently carries EXECUTE grants
+    //  RED 1: the SQL record_receipt function currently carries EXECUTE grants
     // to runtime roles; the authoritative receipt path must be internal-only.
     let (grants,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM information_schema.role_routine_grants \
@@ -2580,6 +2596,7 @@ async fn equal_timestamp_revocation_dominates() {
 async fn legacy_snapshot(admin: &str, upto: i64) -> String {
     let migrations = aorva_store::Store::published_migrations();
     let name = fresh_name();
+    fixture_register_database(admin, &name).await;
     let mut conn = sqlx::PgConnection::connect_with(
         &admin
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -3189,15 +3206,21 @@ async fn cleanup_respects_ownership_and_liveness() {
         .unwrap();
     // THE LIVE PARALLEL RUN: its lease is fresh and it owns a database
     // whose connections are (temporarily) zero.
-    let live_run = aorva_store::test_resources::register_run(&admin_pool)
-        .await
-        .unwrap();
     let live_db = format!("aorva_l_live_{}", std::process::id());
+    fixture_register_database(&admin, &live_db).await;
     sqlx::raw_sql(&format!("CREATE DATABASE {live_db}"))
         .execute(&admin_pool)
         .await
         .unwrap();
-    aorva_store::test_resources::record_resource(&admin_pool, &live_run, "database", &live_db)
+    // The helper's process-scoped lease is the owner; adopt it.
+    let (live_run,): (String,) = sqlx::query_as(
+        "SELECT run_id FROM test_run_resources WHERE kind = 'database' AND name = $1",
+    )
+    .bind(&live_db)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    aorva_store::test_resources::heartbeat(&admin_pool, &live_run)
         .await
         .unwrap();
     // A live run also owns an ACTIVE benchmark role with an open session.
@@ -3287,23 +3310,24 @@ async fn cleanup_respects_ownership_and_liveness() {
         .await
         .unwrap();
     let blocker_db = format!("aorva_l_block_{}", std::process::id());
+    fixture_register_database(&admin, &blocker_db).await;
     sqlx::raw_sql(&format!("CREATE DATABASE {blocker_db}"))
         .execute(&admin_conn)
         .await
         .unwrap();
     // The blocker is registered under a LIVE run and holds a connection:
     // both gates must keep it (the ownership gate fires first).
-    let blocker_run = aorva_store::test_resources::register_run(&admin_pool)
-        .await
-        .unwrap();
-    aorva_store::test_resources::record_resource(
-        &admin_pool,
-        &blocker_run,
-        "database",
-        &blocker_db,
+    // Adopt the helper's process-scoped lease as the blocker's owner.
+    let (blocker_run,): (String,) = sqlx::query_as(
+        "SELECT run_id FROM test_run_resources WHERE kind = 'database' AND name = $1",
     )
+    .bind(&blocker_db)
+    .fetch_one(&admin_pool)
     .await
     .unwrap();
+    aorva_store::test_resources::heartbeat(&admin_pool, &blocker_run)
+        .await
+        .unwrap();
     let inside_url = format!(
         "{}/{blocker_db}",
         aorva_store::test_admin_base(&admin)
@@ -3379,15 +3403,22 @@ async fn cleanup_cli_read_only_and_adopt_contract() {
     let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
         .await
         .unwrap();
-    let live_run = aorva_store::test_resources::register_run(&admin_pool)
-        .await
-        .unwrap();
     let live_db = format!("aorva_l_cli_{}", std::process::id());
+    fixture_register_database(&admin, &live_db).await;
     sqlx::raw_sql(&format!("CREATE DATABASE {live_db}"))
         .execute(&admin_pool)
         .await
         .unwrap();
-    aorva_store::test_resources::record_resource(&admin_pool, &live_run, "database", &live_db)
+    // The fixture's process-scoped lease owns the database (the helper's
+    // registration); the test adopts that owner for its assertions.
+    let (live_run,): (String,) = sqlx::query_as(
+        "SELECT run_id FROM test_run_resources WHERE kind = 'database' AND name = $1",
+    )
+    .bind(&live_db)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    aorva_store::test_resources::heartbeat(&admin_pool, &live_run)
         .await
         .unwrap();
     let bin = env!("CARGO_BIN_EXE_aorva_test_cleanup");
@@ -3453,6 +3484,8 @@ async fn cleanup_cli_read_only_and_adopt_contract() {
     );
     // ADOPTION OF A GENUINELY UNREGISTERED DATABASE: allowed (the exact
     // legacy-leftover case), after which the entry is sweepable.
+    // The stray is DELIBERATELY unregistered (the adoption contract's
+    // positive case) - no fixture registration here.
     let stray_db = format!("aorva_l_stray_{}", std::process::id());
     sqlx::raw_sql(&format!("CREATE DATABASE {stray_db}"))
         .execute(&admin_pool)
@@ -3549,11 +3582,13 @@ async fn expired_lease_cannot_be_revived_and_claim_is_atomic() {
         .await
         .unwrap();
     let claimed_db = format!("aorva_l_claim_{}", std::process::id());
-    sqlx::raw_sql(&format!("CREATE DATABASE {claimed_db}"))
-        .execute(&admin_pool)
+    // Ownership BEFORE visibility, under the run destined to die: the
+    // registry row exists before the database does.
+    aorva_store::test_resources::record_resource(&admin_pool, &dead_run, "database", &claimed_db)
         .await
         .unwrap();
-    aorva_store::test_resources::record_resource(&admin_pool, &dead_run, "database", &claimed_db)
+    sqlx::raw_sql(&format!("CREATE DATABASE {claimed_db}"))
+        .execute(&admin_pool)
         .await
         .unwrap();
     aorva_store::test_resources::claim_resource(

@@ -34,6 +34,45 @@ fn admin_base(admin: &str) -> String {
 /// the PROCESS's identity, and a destruction guard guarantees the database
 /// is dropped (terminating its sessions first) even when a test panics.
 /// Completed runs must leave no unexpected databases behind (review 19).
+/// The integration fixture's registry path: ONE process-scoped run lease
+/// (review 21 - registered on first use, heartbeat renewed on every
+/// record, terminated only by the exit hook) recording each database's
+/// ownership, called BEFORE the database becomes visible.
+async fn fixture_register_database(admin: &str, name: &str) {
+    test_databases().lock().unwrap().push(name.to_string());
+    if let Ok(admin_pool) =
+        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
+    {
+        // ONE process-scoped run lease for the whole integration suite
+        // (review 21): it registers once on first use, stays alive with a
+        // heartbeat for the FULL test lifecycle, and is terminated only by
+        // the exit hook AFTER the tracked databases are dropped - never
+        // "ended" while the tests still run. Conflicting ownership is
+        // refused, never transferred.
+        let run = fixture_run_lease(&admin_pool).await;
+        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
+        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
+            .await
+        {
+            Ok(()) => {}
+            Err(e) if e.contains("conflicting ownership") => {
+                // Pre-existing registry rows from a crashed earlier run of
+                // this binary: reclaim the dead owner's resource.
+                let _ = aorva_store::test_resources::claim_resource(
+                    &admin_pool,
+                    &run,
+                    "database",
+                    name,
+                    false,
+                )
+                .await;
+            }
+            Err(_) => {}
+        }
+        let _ = admin_pool.close().await;
+    }
+}
+
 extern "C" fn drop_all_tracked_at_exit() {
     // The process is exiting: no async runtime, so the destruction path uses
     // the same tooling the operators have (psql). Errors are swallowed: the
@@ -225,6 +264,10 @@ async fn connect_fresh() -> (Store,) {
         std::process::exit(0);
     };
     let name = fresh_name();
+    // OWNERSHIP BEFORE VISIBILITY (review-21 CI fix): the registry row
+    // exists before the database does; a concurrent sweep can never see a
+    // matching name with unestablished ownership.
+    fixture_register_database(&admin, &name).await;
     let mut conn = sqlx::PgConnection::connect(&admin_base(&admin))
         .await
         .unwrap();
@@ -245,38 +288,6 @@ async fn connect_fresh() -> (Store,) {
         });
     }
     test_databases().lock().unwrap().push(name.clone());
-    if let Ok(admin_pool) =
-        sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str()).await
-    {
-        // ONE process-scoped run lease for the whole integration suite
-        // (review 21): it registers once on first use, stays alive with a
-        // heartbeat for the FULL test lifecycle, and is terminated only by
-        // the exit hook AFTER the tracked databases are dropped - never
-        // "ended" while the tests still run. Conflicting ownership is
-        // refused, never transferred.
-        let run = fixture_run_lease(&admin_pool).await;
-        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
-        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
-            .await
-        {
-            Ok(()) => {}
-            Err(e) if e.contains("conflicting ownership") => {
-                // Pre-existing registry rows from a crashed earlier run of
-                // this binary: reclaim the dead owner's resource.
-                let our_run = aorva_store::test_resources::claim_resource(
-                    &admin_pool,
-                    &run,
-                    "database",
-                    &name,
-                    false,
-                )
-                .await;
-                let _ = our_run;
-            }
-            Err(_) => {}
-        }
-        let _ = admin_pool.close().await;
-    }
     let url = format!(
         "{}/{}",
         admin_base(&admin).rsplit_once('/').unwrap().0,
