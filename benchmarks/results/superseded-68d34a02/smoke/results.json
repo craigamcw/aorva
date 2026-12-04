@@ -1,0 +1,4860 @@
+{
+  "config": {
+    "kind": "synthetic-protocol-microbenchmark",
+    "accounting_iterations": 8,
+    "warmup_iterations": 2,
+    "publication_per_artifact_by_mb": {
+      "1": 6
+    },
+    "artifact_mb": [
+      1
+    ],
+    "concurrent_clients": [
+      1
+    ],
+    "sustained_seconds_per_concurrency": 4,
+    "throughput_window_repeats": 2,
+    "training_pairs": 3,
+    "profile_name": "smoke"
+  },
+  "environment": {
+    "hardware": {
+      "os": "Linux",
+      "os_release": "Omarchy",
+      "machine": "x86_64",
+      "cpu_model": "13th Gen Intel(R) Core(TM) i7-1360P"
+    },
+    "python": "3.14.9",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "postgresql": "psql (PostgreSQL) 18.6",
+    "git_commit_sha": "5acf1f8c31f6d5bcb13e6a9927cc99255aac7a95",
+    "source_snapshot": {
+      "git_commit_sha": "5acf1f8c31f6d5bcb13e6a9927cc99255aac7a95"
+    },
+    "postgresql_server_version": "16.4",
+    "postgresql_settings": {
+      "shared_buffers": "128MB",
+      "work_mem": "4MB",
+      "fsync": "on"
+    }
+  },
+  "negative_controls": [
+    {
+      "case": "substituted artifact registration",
+      "refused": true,
+      "seconds": 0.015029,
+      "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE",
+      "asserted": true
+    },
+    {
+      "case": "revoked receipt blocks egress",
+      "refused": true,
+      "asserted": true,
+      "asserted_reason": "receipt CHANGED since the permit was issued",
+      "seconds": 0.014002,
+      "reason_tail": "aorva_ledger_cli error: Sql(\"error returned from database: disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued\")",
+      "disclosure_records": 0,
+      "permit_state": "consumed=false"
+    }
+  ],
+  "preflight_existing_test_databases": "14",
+  "matched_training_experiment": {
+    "kind": "actual-opacus-training-comparison",
+    "definition": "protected = reservation + authorisation + THE TRAINING ITSELF + reconciliation + receipt + ledger commit + checkpoint + acceptance + registration + authorisation + egress + confirmation; baseline = the identical training alone",
+    "cold_start_policy": "the first pair is a declared cold start: retained in the raw data, excluded from the medians and the ratio",
+    "pairs": [
+      {
+        "cold_start": true,
+        "baseline_seconds": 1.949019,
+        "protected_seconds": 0.27651,
+        "artifact_bytes": 2653
+      },
+      {
+        "cold_start": false,
+        "baseline_seconds": 0.114909,
+        "protected_seconds": 0.285877,
+        "artifact_bytes": 2653
+      },
+      {
+        "cold_start": false,
+        "baseline_seconds": 0.103254,
+        "protected_seconds": 0.280586,
+        "artifact_bytes": 2653
+      },
+      {
+        "cold_start": false,
+        "baseline_seconds": 0.271715,
+        "protected_seconds": 0.321169,
+        "artifact_bytes": 2653
+      }
+    ],
+    "warm_baseline_seconds_median": 0.114909,
+    "warm_protected_seconds_median": 0.285877,
+    "overhead_ratio_warm_median": 2.4879,
+    "uncertainty": {
+      "warm_pairs_n": 3,
+      "baseline_spread_seconds": [
+        0.103254,
+        0.271715
+      ],
+      "protected_spread_seconds": [
+        0.280586,
+        0.321169
+      ]
+    }
+  },
+  "concurrency": {
+    "1": {
+      "clients": 1,
+      "window_seconds": 4,
+      "windows": [
+        8.7261,
+        8.6467
+      ],
+      "settle_throughput_per_second_median": 8.6864,
+      "throughput_variability_per_second": {
+        "min": 8.6467,
+        "max": 8.7261
+      },
+      "completed": 70,
+      "errors": 0
+    }
+  },
+  "database_storage": {
+    "ledger_events": 163840,
+    "ledger_checkpoints": 114688,
+    "ledger_outbox": 32768,
+    "committed_receipts": 91,
+    "ledger_events_row_bytes_total": 53736,
+    "bytes_per_receipt": 590.5
+  },
+  "timings": {
+    "cli_startup_baseline": {
+      "n": 12,
+      "median": 0.003076,
+      "min": 0.002717,
+      "max": 0.0034,
+      "mean": 0.003042,
+      "p95": 0.003324,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=12)"
+    },
+    "reserve": {
+      "n": 88,
+      "median": 0.013592,
+      "min": 0.011576,
+      "max": 0.018071,
+      "mean": 0.013586,
+      "p95": 0.01486,
+      "p99": 0.015579,
+      "median_net_of_startup": 0.010516
+    },
+    "bind": {
+      "n": 88,
+      "median": 0.013634,
+      "min": 0.011404,
+      "max": 0.017344,
+      "mean": 0.013494,
+      "p95": 0.01515,
+      "p99": 0.01593,
+      "median_net_of_startup": 0.010558
+    },
+    "reconcile": {
+      "n": 88,
+      "median": 0.019776,
+      "min": 0.016438,
+      "max": 0.023434,
+      "mean": 0.019879,
+      "p95": 0.022239,
+      "p99": 0.02342,
+      "median_net_of_startup": 0.0167
+    },
+    "receipt": {
+      "n": 88,
+      "median": 0.015502,
+      "min": 0.01281,
+      "max": 0.019764,
+      "mean": 0.015561,
+      "p95": 0.017589,
+      "p99": 0.018322,
+      "median_net_of_startup": 0.012426
+    },
+    "ledger_commit": {
+      "n": 88,
+      "median": 0.023148,
+      "min": 0.019235,
+      "max": 0.026675,
+      "mean": 0.023061,
+      "p95": 0.02617,
+      "p99": 0.026518,
+      "median_net_of_startup": 0.020072
+    },
+    "ledger_checkpoint": {
+      "n": 88,
+      "median": 0.015497,
+      "min": 0.012436,
+      "max": 0.01774,
+      "mean": 0.015424,
+      "p95": 0.017219,
+      "p99": 0.017558,
+      "median_net_of_startup": 0.012421
+    },
+    "accounting_chain_e2e": {
+      "n": 8,
+      "median": 0.11778,
+      "min": 0.109784,
+      "max": 0.121123,
+      "mean": 0.117146,
+      "p95": 0.121123,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=8)",
+      "median_net_of_startup": 0.114704
+    },
+    "register": {
+      "n": 10,
+      "median": 0.168073,
+      "min": 0.014241,
+      "max": 0.183926,
+      "mean": 0.110303,
+      "p95": 0.183926,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=10)",
+      "median_net_of_startup": 0.164997
+    },
+    "authorise": {
+      "n": 10,
+      "median": 0.028139,
+      "min": 0.021739,
+      "max": 0.035688,
+      "mean": 0.028763,
+      "p95": 0.035688,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=10)",
+      "median_net_of_startup": 0.025063
+    },
+    "egress": {
+      "n": 10,
+      "median": 0.037929,
+      "min": 0.017725,
+      "max": 0.044753,
+      "mean": 0.031206,
+      "p95": 0.044753,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=10)",
+      "median_net_of_startup": 0.034853
+    },
+    "confirm": {
+      "n": 10,
+      "median": 0.012196,
+      "min": 0.010462,
+      "max": 0.013931,
+      "mean": 0.01221,
+      "p95": 0.013931,
+      "p99": null,
+      "tail_note": "p99 requires n >= 20 (n=10)",
+      "median_net_of_startup": 0.00912
+    }
+  },
+  "cli_startup_baseline": {
+    "n": 12,
+    "median": 0.003076,
+    "min": 0.002717,
+    "max": 0.0034,
+    "mean": 0.003042,
+    "p95": 0.003324,
+    "p99": null,
+    "tail_note": "p99 requires n >= 20 (n=12)"
+  },
+  "observations": [
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.012632
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.013076
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.020422
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.016767
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.026458
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.016677
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.013911
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.014207
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.018866
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.016592
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.02617
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.015781
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012397
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012193
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.019798
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.016725
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.024482
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.015679
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014747
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014144
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.021919
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.017038
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.023349
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.016294
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.01443
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.013354
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.019291
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.015704
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.024635
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.016217
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.014629
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.014707
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.021547
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.017049
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.022944
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.01401
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.012529
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.014568
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.021154
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.015307
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.026365
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.012436
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.013664
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.013764
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.017754
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.014903
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.0222
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.014353
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.013974
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.013911
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.021531
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.015738
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.020827
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.013833
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.183926
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.034178
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.038851
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.011884
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.01464
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.012956
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.020742
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014485
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.022088
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014836
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.177921
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.035688
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.044753
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.013798
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.01442
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.014609
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.021309
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.01831
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.024165
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.016657
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.172811
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.032951
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.03815
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.012206
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012705
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.013941
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.019349
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.014353
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.024524
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.013688
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.167784
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.028987
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.037707
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012553
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014679
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014904
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.021116
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.017589
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.022212
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014873
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.168363
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.025799
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.038688
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.010462
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.013698
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.014901
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.020345
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.016358
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.02162
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.015712
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.172198
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.027291
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.04069
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 1.0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.012186
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.013742
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.012447
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.017783
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.015193
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.021503
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.014715
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.014241
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.021739
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.018461
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 0,
+      "seconds": 0.011663
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014205
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.015
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.016438
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.013098
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.023578
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.015143
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014568
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.025826
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.017725
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.010799
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.012883
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.01309
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.019247
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.014795
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.021285
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.012568
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.016025
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.025306
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.017927
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.013931
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.018071
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.015627
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.017717
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.015559
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.022986
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.014879
+    },
+    {
+      "operation": "register",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.015191
+    },
+    {
+      "operation": "authorise",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.029868
+    },
+    {
+      "operation": "egress",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.019105
+    },
+    {
+      "operation": "confirm",
+      "phase": "measured",
+      "artifact_mb": 0.003,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.01262
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014399
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.01464
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.022239
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014788
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.020932
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.014315
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.012155
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.013589
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.018503
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.013751
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.019993
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.016237
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012686
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012575
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.018289
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.017086
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.025289
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.016158
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.012327
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.013665
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.021498
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014285
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.023763
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.014178
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.013657
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.013552
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.01926
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.015852
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.021879
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.015233
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.011576
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.015001
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.021511
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.01469
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.020699
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.015541
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.012217
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.01184
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.020555
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.014796
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.023931
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.017079
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.01285
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.012916
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.017452
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.014816
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.023576
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.01523
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.014505
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.011404
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.020151
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.01556
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.022706
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.014657
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.012559
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.013876
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.018611
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.01339
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.020231
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.014583
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.012861
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.013249
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.018707
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.015484
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.024469
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.015727
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.014478
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.012703
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.02173
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.019764
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.026675
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.016951
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.01319
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.012209
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.019386
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.014764
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.023776
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.015073
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.01281
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.012705
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.022128
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.015731
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.024717
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.015189
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.012807
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.01388
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.022126
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.01496
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.022512
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.016028
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.013037
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.011469
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.018776
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.015115
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.023822
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.014872
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.01486
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.012175
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.02342
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.018179
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.02342
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.013751
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.013566
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.01593
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.023434
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.016997
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.024753
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.013612
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.013491
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.014059
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.021352
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.01281
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.023849
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.014797
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.014333
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.01383
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.021377
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.017129
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.023263
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.01573
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.014778
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.013732
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.019798
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.015805
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.023371
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.015318
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.014005
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.014982
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.021757
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.014621
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.022072
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.015768
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.013634
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.014037
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.017497
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.013669
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.023775
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.016383
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.013888
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.011982
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.02127
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.014515
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.023073
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.014851
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.013934
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.014082
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.021056
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.015263
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.022636
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.014577
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.014772
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.013835
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.017682
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.013618
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.022835
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.016614
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.012659
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.011576
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.02087
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.01579
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.022433
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.015738
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.014624
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.012784
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.020266
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.015989
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.019292
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.01527
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.013444
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.012938
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.017323
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.014597
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.023017
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.017219
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.013131
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.013653
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.018831
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.015393
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.02193
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.015612
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.013639
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.013616
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.018256
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.013504
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.021489
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.014162
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.014009
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.01266
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.020932
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.015453
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.020714
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.013537
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.015032
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.013736
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.019116
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.01552
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.021739
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.015404
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.014007
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.011731
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.019428
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.015539
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.022353
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.015487
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.013959
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.012944
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.017759
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.014581
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.023434
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.01645
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.013071
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.013318
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.018257
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.016659
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.025433
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 1,
+      "seconds": 0.016297
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.015503
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.015322
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.020442
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.015558
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.022756
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 2,
+      "seconds": 0.015985
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.014249
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.012279
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.019265
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.01662
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.021995
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 3,
+      "seconds": 0.015357
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.01225
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.012884
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.020683
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.015552
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.026518
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 4,
+      "seconds": 0.015482
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.014035
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.013963
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.018472
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.016746
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.021371
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 5,
+      "seconds": 0.015307
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.013174
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.011836
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.018496
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.015993
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.023627
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 6,
+      "seconds": 0.016276
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.013281
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.01307
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.018471
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.014135
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.023389
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 7,
+      "seconds": 0.016083
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.013222
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.014721
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.01785
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.014701
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.02325
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 8,
+      "seconds": 0.015657
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.013438
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.011699
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.021582
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.014572
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.021048
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 9,
+      "seconds": 0.01742
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.013831
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.01168
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.021088
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.015742
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.023269
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 10,
+      "seconds": 0.016911
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.012371
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.014389
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.018462
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.017269
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.020289
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 11,
+      "seconds": 0.01391
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.014143
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.012827
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.019302
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.014201
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.022647
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 12,
+      "seconds": 0.015004
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.013489
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.013661
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.020511
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.015968
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.022908
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 13,
+      "seconds": 0.014559
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.01358
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.013423
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.01821
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.01714
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.02456
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 14,
+      "seconds": 0.015475
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.012259
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.013959
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.021635
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.015183
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.025325
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 15,
+      "seconds": 0.016006
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.013165
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.015068
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.018549
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.016635
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.023054
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 16,
+      "seconds": 0.016026
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.012829
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.011713
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.018791
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.014639
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.019235
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 17,
+      "seconds": 0.014875
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.014344
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.014836
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.021503
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.017232
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.022044
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 18,
+      "seconds": 0.017334
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.013066
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.013049
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.017477
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.015823
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.023879
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 19,
+      "seconds": 0.015774
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.014748
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.01515
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.022825
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.015387
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.025298
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 20,
+      "seconds": 0.016702
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.014103
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.014258
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.019511
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.018322
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.026016
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 21,
+      "seconds": 0.014292
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.012273
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.011638
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.018164
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.016538
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.023224
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 22,
+      "seconds": 0.015507
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.01193
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.01392
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.018656
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.015371
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.020831
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 23,
+      "seconds": 0.014959
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.01213
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.013119
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.019675
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.015093
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.023808
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 24,
+      "seconds": 0.013348
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.012245
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.012474
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.018793
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.016514
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.020774
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 25,
+      "seconds": 0.014436
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.013392
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.013702
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.019754
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.016735
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.024464
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 26,
+      "seconds": 0.01774
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.01469
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.017344
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.022537
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.016301
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.024542
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 27,
+      "seconds": 0.015586
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.013521
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.011959
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.021255
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.015288
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.02264
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 28,
+      "seconds": 0.015317
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.013603
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.012554
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.02124
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.014523
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.023877
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 29,
+      "seconds": 0.015619
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.012834
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.013277
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.020201
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.01381
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.024939
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 30,
+      "seconds": 0.015677
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.014215
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.013809
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.019448
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.015561
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.023869
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 31,
+      "seconds": 0.016281
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.015579
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.01319
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.020136
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.014489
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.0217
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 32,
+      "seconds": 0.016344
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.012682
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.014554
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.020755
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.014094
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.02192
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 33,
+      "seconds": 0.016896
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.014353
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.013937
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.018493
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.014934
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.020912
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 34,
+      "seconds": 0.015608
+    },
+    {
+      "operation": "reserve",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.012164
+    },
+    {
+      "operation": "bind",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.013927
+    },
+    {
+      "operation": "reconcile",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.020155
+    },
+    {
+      "operation": "receipt",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.016663
+    },
+    {
+      "operation": "ledger_commit",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.024114
+    },
+    {
+      "operation": "ledger_checkpoint",
+      "phase": "measured",
+      "artifact_mb": 0,
+      "concurrency": 1,
+      "iteration": 35,
+      "seconds": 0.017558
+    }
+  ],
+  "experiment_kind": "synthetic-protocol-microbenchmark",
+  "publication_by_artifact_mb": {
+    "1": {
+      "register": {
+        "n": 6,
+        "median": 0.172505,
+        "min": 0.167784,
+        "max": 0.183926,
+        "mean": 0.173834,
+        "p95": null,
+        "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
+        "p99": null
+      },
+      "authorise": {
+        "n": 6,
+        "median": 0.030969,
+        "min": 0.025799,
+        "max": 0.035688,
+        "mean": 0.030816,
+        "p95": null,
+        "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
+        "p99": null
+      },
+      "egress": {
+        "n": 6,
+        "median": 0.038769,
+        "min": 0.037707,
+        "max": 0.044753,
+        "mean": 0.039807,
+        "p95": null,
+        "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
+        "p99": null
+      },
+      "confirm": {
+        "n": 6,
+        "median": 0.012196,
+        "min": 0.010462,
+        "max": 0.013798,
+        "mean": 0.012181,
+        "p95": null,
+        "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
+        "p99": null
+      }
+    }
+  }
+}
