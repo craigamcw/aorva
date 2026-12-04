@@ -204,7 +204,10 @@ async fn tear_down_tracked_database(
         reason: reason.into(),
     };
     let quoted = safe_identifier(name)?;
-    if !TEST_DB_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+    if !TEST_DB_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
         return Err("not a fixture database".into());
     }
     // A live claimant prevents transfer to a competing cleanup run.
@@ -217,13 +220,19 @@ async fn tear_down_tracked_database(
     .await
     .map_err(|e| e.to_string())?;
     let Some((owner, Some(oid))) = registered else {
-        return Ok(outcome(TearDownStatus::Kept, "unregistered or unbound resource"));
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "unregistered or unbound resource",
+        ));
     };
     if current_oid(pool, "database", name).await? != Some(oid) {
         return Ok(outcome(TearDownStatus::Kept, "catalog identity mismatch"));
     }
     if owner != claimant_run_id && owner_alive(pool, "database", name).await? != Some(false) {
-        return Ok(outcome(TearDownStatus::Kept, "owned by a live or unknown run"));
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "owned by a live or unknown run",
+        ));
     }
     claim_resource(pool, claimant_run_id, "database", name, false).await?;
     // Serialize competing calls by the same claimant. Use a dedicated
@@ -240,7 +249,10 @@ async fn tear_down_tracked_database(
     .await
     .map_err(|e| e.to_string())?;
     if !locked {
-        return Ok(outcome(TearDownStatus::Kept, "another teardown is in progress"));
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "another teardown is in progress",
+        ));
     }
     heartbeat(pool, claimant_run_id).await?;
     let valid: bool = sqlx::query_scalar(
@@ -255,7 +267,10 @@ async fn tear_down_tracked_database(
     .await
     .map_err(|e| e.to_string())?;
     if !valid {
-        return Ok(outcome(TearDownStatus::Kept, "ownership or identity changed"));
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "ownership or identity changed",
+        ));
     }
     sqlx::query(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
@@ -266,7 +281,10 @@ async fn tear_down_tracked_database(
     .await
     .map_err(|e| e.to_string())?;
     if current_oid(pool, "database", name).await? != Some(oid) {
-        return Ok(outcome(TearDownStatus::Kept, "catalog identity changed before drop"));
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "catalog identity changed before drop",
+        ));
     }
     sqlx::raw_sql(&format!("DROP DATABASE {quoted}"))
         .execute(&mut conn)
@@ -282,7 +300,10 @@ async fn tear_down_tracked_database(
     .execute(&mut conn)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(outcome(TearDownStatus::Removed, "dropped (ownership archived)"))
+    Ok(outcome(
+        TearDownStatus::Removed,
+        "dropped (ownership archived)",
+    ))
 }
 
 /// End only this run; retain ownership records for recovery.
