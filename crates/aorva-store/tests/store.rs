@@ -3841,9 +3841,8 @@ async fn completed_run_teardown_preserves_parallel_runs() {
         .execute(&admin_pool)
         .await
         .unwrap();
-    let failed = aorva_store::test_resources::tear_down_tracked_database_blocking(
-        &base, &a_run, &a_db,
-    );
+    let failed =
+        aorva_store::test_resources::tear_down_tracked_database_blocking(&base, &a_run, &a_db);
     aorva_store::test_resources::terminate_own_run_blocking(&base, &a_run).unwrap();
     let preserved: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM test_run_resources r JOIN test_run_leases l
@@ -3859,18 +3858,16 @@ async fn completed_run_teardown_preserves_parallel_runs() {
     let b_owned = aorva_store::test_resources::owner_alive(&admin_pool, "database", &b_db)
         .await
         .unwrap();
-    let refused = aorva_store::test_resources::tear_down_tracked_database_blocking(
-        &base, &b_run, &a_db,
-    );
+    let refused =
+        aorva_store::test_resources::tear_down_tracked_database_blocking(&base, &b_run, &a_db);
     // The same DDL failure must preserve the resource after a recovery claim.
     sqlx::raw_sql(&format!("ALTER DATABASE {a_db} IS_TEMPLATE false"))
         .execute(&admin_pool)
         .await
         .unwrap();
     for db in [&a_db, &b_db] {
-        let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
-            &base, &b_run, db,
-        );
+        let outcome =
+            aorva_store::test_resources::tear_down_tracked_database_blocking(&base, &b_run, db);
         assert_eq!(
             outcome.status,
             aorva_store::test_resources::TearDownStatus::Removed,
@@ -3878,11 +3875,20 @@ async fn completed_run_teardown_preserves_parallel_runs() {
         );
     }
     aorva_store::test_resources::terminate_own_run_blocking(&base, &b_run).unwrap();
-    assert_eq!(failed.status, aorva_store::test_resources::TearDownStatus::Failed);
+    assert_eq!(
+        failed.status,
+        aorva_store::test_resources::TearDownStatus::Failed
+    );
     assert!(failed.reason.contains("drop failed"), "{failed:?}");
-    assert!(preserved, "failed drop must remain registered after run termination");
+    assert!(
+        preserved,
+        "failed drop must remain registered after run termination"
+    );
     assert_eq!(b_owned, Some(true), "parallel run must remain live");
-    assert_eq!(refused.status, aorva_store::test_resources::TearDownStatus::Failed);
+    assert_eq!(
+        refused.status,
+        aorva_store::test_resources::TearDownStatus::Failed
+    );
     let (left,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM pg_database WHERE datname = $1 OR datname = $2")
             .bind(&a_db)
