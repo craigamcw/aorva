@@ -39,15 +39,16 @@ fn admin_base(admin: &str) -> String {
 /// record, terminated only by the exit hook) recording each database's
 /// ownership, called BEFORE the database becomes visible.
 async fn fixture_register_database(admin: &str, name: &str) {
-    // FAIL CLOSED (review 23): ownership is established BEFORE the resource
-    // is tracked, and any failure to establish it aborts the fixture - a
-    // resource that is destructibly torn down later must never have been
-    // created without an established, validated owner.
+    // FAIL CLOSED (review 23/24): ownership is established BEFORE the
+    // resource is tracked, and ANY failure - connection, lease, registry
+    // write, unreclaimable conflict - aborts the fixture before database
+    // creation.
     if aorva_store::test_resources::lease_lost() {
         panic!("lease renewal failed: ownership is lost; refusing further resource use");
     }
-    if let Ok(admin_pool) =
-        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
+    let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str())
+        .await
+        .unwrap_or_else(|e| panic!("the fixture could not reach the registry (fail-closed): {e}"));
     {
         // ONE process-scoped run lease for the whole integration suite
         // (review 21): it registers once on first use and is terminated
@@ -99,9 +100,9 @@ async fn fixture_register_database(admin: &str, name: &str) {
 }
 
 extern "C" fn drop_all_tracked_at_exit() {
-    // The process is exiting: no async runtime, so the destruction path uses
-    // the same tooling the operators have (psql). Errors are swallowed: the
-    // recovery utility sweeps anything that escaped (review 19).
+    // The exit hook routes through THE ONE shared destructive teardown
+    // (review 24): the same claim / identity-validated / archive-on-success
+    // mechanism the recovery utility uses - no second, weaker path.
     let tracked: Vec<String> = {
         let guard = test_databases().lock();
         match guard {
@@ -117,48 +118,43 @@ extern "C" fn drop_all_tracked_at_exit() {
         eprintln!("aorva-test-lifecycle: no DATABASE_URL at exit");
         return;
     }
-    for name in tracked.iter() {
-        let _ = std::process::Command::new("psql")
-            .arg(&admin)
-            .args([
-                "-tAc",
-                &format!(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \\
-                     WHERE datname = '{name}' AND pid <> pg_backend_pid()"
-                ),
-            ])
-            .output();
-        let out = std::process::Command::new("psql")
-            .arg(&admin)
-            .args([
-                "-tAc",
-                &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
-            ])
-            .output();
-        let _ = out;
-    }
-    // The run lease terminates here - AFTER every tracked database is
-    // gone (review 21): the lease covers the full test lifecycle. ONLY the
-    // current run's lease is terminated (review 23): a global DELETE would
-    // cascade away OTHER live runs' ownership records through the
-    // registry's foreign key and strip their protection mid-run.
     let mine = {
         let guard = fixture_run_id().lock().unwrap_or_else(|p| p.into_inner());
         guard.clone()
     };
+    // The exit-hook run lease: when the async fixture registered a run, its
+    // id is known; without it the teardown still validates the registry's
+    // OWN liveness state per resource.
+    let claimant = if mine.is_empty() {
+        format!("exit-hook-{}", std::process::id())
+    } else {
+        mine.clone()
+    };
+    for name in tracked.iter() {
+        let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
+            &admin, &claimant, name,
+        );
+        eprintln!(
+            "aorva-test-lifecycle: {} ({})",
+            outcome.database, outcome.reason
+        );
+    }
+    // The CURRENT run's lease terminates here - after the tracked databases
+    // are either gone (their ownership archived) or kept (ownership
+    // metadata PRESERVED for the recovery utility, review 24).
     if !mine.is_empty() {
-        let _ = std::process::Command::new("psql")
-            .arg(&admin)
-            .args([
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-c",
-                &format!("SELECT aorva_test_ensure_leases(); DELETE FROM test_run_leases WHERE run_id = '{mine}'"),
-            ])
-            .output();
+        if let Err(e) = aorva_store::test_resources::terminate_own_run_blocking(&admin, &mine) {
+            eprintln!("aorva-test-lifecycle: lease termination failed: {e}");
+        }
     }
 }
 
+/// THIS process's own run lease id (set when the fixture first registers)
+/// so the exit hook can terminate ONLY its own lease (review 23).
+fn fixture_run_id() -> &'static std::sync::Mutex<String> {
+    static RUN: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
 /// The integration fixture's process-scoped run lease: registered ONCE per
 /// process, renewed on every record, terminated only by the exit hook.
 async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
@@ -172,13 +168,6 @@ async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
         .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
     let _ = RUN.set(run.clone());
     run
-}
-
-/// THIS process's own run lease id (set when the fixture first registers)
-/// so the exit hook can terminate ONLY its own lease (review 23).
-fn fixture_run_id() -> &'static std::sync::Mutex<String> {
-    static RUN: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-    RUN.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
 fn test_databases() -> &'static std::sync::Mutex<Vec<String>> {

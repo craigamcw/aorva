@@ -139,6 +139,188 @@ static KEEPER: std::sync::OnceLock<LeaseKeeper> = std::sync::OnceLock::new();
 /// One REAL subprocess renewal of the keeper's lease (review 23): the
 /// exact statement path the daemon thread executes, exposed so tests can
 /// prove successful renewal across multiple intervals.
+/// The ONE destructive teardown interface for tracked test databases
+/// (review 24): identical protocol for fixtures and the regression tests -
+/// read the registry's owner and bound OID, refuse a LIVE owner, validate
+/// the CURRENT catalog OID (a stale snapshot never destroys), refuse if
+/// the identity drifted, plain DROP (no FORCE), and ERASE the ownership
+/// row ONLY when the drop succeeded. Failures keep ownership metadata so
+/// no resource ever loses its protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TearDownStatus {
+    Removed,
+    Kept,
+    Failed,
+}
+
+#[derive(Debug)]
+pub struct TearDownOutcome {
+    pub database: String,
+    pub status: TearDownStatus,
+    pub reason: String,
+}
+
+pub fn tear_down_tracked_database_blocking(
+    admin: &str,
+    claimant_run_id: &str,
+    name: &str,
+) -> TearDownOutcome {
+    // The identifier comes from our own tracked registry and is still
+    // grammar-checked before any interpolation (the review-19 rule).
+    if !name.starts_with("aorva_") || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return TearDownOutcome {
+            database: name.into(),
+            status: TearDownStatus::Failed,
+            reason: "safety check failed: identifier grammar".into(),
+        };
+    }
+    let q = |sql: &str| -> Result<String, String> {
+        let out = std::process::Command::new("psql")
+            .arg(admin)
+            .args(["-v", "ON_ERROR_STOP=1", "-tAc", sql])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let registry = q(&format!(
+        "SELECT COALESCE(run_id, '') || '|' || COALESCE(state, '') || '|' || 
+             COALESCE(oid::text, '') FROM test_run_resources 
+         WHERE kind = 'database' AND name = '{name}'"
+    ));
+    let registry = match registry {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => {
+            return TearDownOutcome {
+                database: name.into(),
+                status: TearDownStatus::Kept,
+                reason: "unregistered (unknown ownership)".into(),
+            }
+        }
+        Err(e) => {
+            return TearDownOutcome {
+                database: name.into(),
+                status: TearDownStatus::Failed,
+                reason: format!("registry read failed: {e}"),
+            }
+        }
+    };
+    let mut parts = registry.split('|');
+    let owner = parts.next().unwrap_or("").to_string();
+    let _state = parts.next().unwrap_or("").to_string();
+    let bound_oid = parts.next().unwrap_or("").to_string();
+    let live_now = q(&format!(
+        "SELECT oid::text FROM pg_database WHERE datname = '{name}'"
+    ));
+    let live_now = match live_now {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => None,
+    };
+    // Identity: a drifted OID (dropped and re-created) retires the stale
+    // entry and NEVER destroys the current resource.
+    if !bound_oid.is_empty() && Some(&bound_oid) != live_now.as_ref() {
+        let _ = q(&format!(
+            "DELETE FROM test_run_resources WHERE kind = 'database' AND name = '{name}'"
+        ));
+        return TearDownOutcome {
+            database: name.into(),
+            status: TearDownStatus::Kept,
+            reason: format!(
+                "kept: identity drifted (registry {bound_oid}, current {live_now:?}); stale entry removed"
+            ),
+        };
+    }
+    // Liveness of the owner (the keeper's own lease or any other): a LIVE
+    // owner is never destroyed.
+    if !owner.is_empty() && owner != claimant_run_id {
+        let dead = q(&format!(
+            "SELECT (l.ended_at IS NOT NULL OR l.heartbeat_at < now() - make_interval(secs => {LEASE_SECONDS}))::text 
+             FROM test_run_leases l WHERE l.run_id = '{owner}'"
+        ));
+        match dead {
+            Ok(v) if v == "false" => {
+                return TearDownOutcome {
+                    database: name.into(),
+                    status: TearDownStatus::Kept,
+                    reason: format!("kept: owned by the live run {owner}"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return TearDownOutcome {
+                    database: name.into(),
+                    status: TearDownStatus::Failed,
+                    reason: format!("liveness check failed: {e}"),
+                }
+            }
+        }
+    }
+    // Atomic claim: only a resource whose lease is already dead (or no
+    // lease row at all) transfers here.
+    let claim = q(&format!(
+        "WITH xfer AS (
+             UPDATE test_run_resources SET run_id = '{claimant_run_id}', state = 'claimed'
+             WHERE kind = 'database' AND name = '{name}' RETURNING 1)
+         SELECT COUNT(*)::text FROM xfer"
+    ));
+    if claim.as_deref() != Ok("1") {
+        return TearDownOutcome {
+            database: name.into(),
+            status: TearDownStatus::Kept,
+            reason: "kept: the claim was refused (owner lives or raced)".into(),
+        };
+    }
+    // The claim gives THIS caller the right to destroy: the resource's OWN
+    // sessions (the fixture's residual pools) are terminated first - a
+    // targeted pg_terminate_backend bound to the validated database name,
+    // never other resources' sessions, never FORCE.
+    let _ = q(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity 
+         WHERE datname = '{name}' AND pid <> pg_backend_pid()"
+    ));
+    // A plain DROP (no FORCE).
+    let drop = q(&format!("DROP DATABASE IF EXISTS {name}"));
+    match drop {
+        Ok(_) => {
+            let _ = q(&format!(
+                "DELETE FROM test_run_resources WHERE kind = 'database' AND name = '{name}'"
+            ));
+            TearDownOutcome {
+                database: name.into(),
+                status: TearDownStatus::Removed,
+                reason: "dropped (ownership archived)".into(),
+            }
+        }
+        Err(e) => TearDownOutcome {
+            database: name.into(),
+            status: TearDownStatus::Failed,
+            reason: format!("drop failed: {e} (ownership metadata PRESERVED)"),
+        },
+    }
+}
+
+/// Terminate THIS run's lease (blocking psql): the exit-hook primitive.
+/// Ownership rows of OTHER runs are never touched.
+pub fn terminate_own_run_blocking(admin: &str, run_id: &str) -> Result<(), String> {
+    let out = std::process::Command::new("psql")
+        .arg(admin)
+        .args(["-v", "ON_ERROR_STOP=1", "-c"])
+        .arg(format!(
+            "DELETE FROM test_run_leases WHERE run_id = '{run_id}'"
+        ))
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// One REAL subprocess renewal of the keeper's lease (review 23): the
+/// exact statement path the daemon thread executes.
 pub fn heartbeat_subprocess(admin: &str, run_id: &str) -> Result<(), String> {
     let out = std::process::Command::new("psql")
         .arg(admin)

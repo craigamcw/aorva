@@ -265,26 +265,27 @@ fn fresh_name() -> String {
 }
 
 async fn cleanup(admin: &str, name: &str) {
-    let drop = format!("DROP DATABASE IF EXISTS {name}");
-    if let Ok(mut c) = sqlx::PgConnection::connect_with(
-        &admin
-            .parse::<sqlx::postgres::PgConnectOptions>()
-            .expect("postgres url"),
-    )
-    .await
-    {
-        let _ = sqlx::raw_sql(&drop).execute(&mut c).await;
+    // The ONE destructive teardown interface (review 24): the fixture path
+    // and the recovery utility share the same claim / identity-validated /
+    // archive-on-success implementation. The claimant is the test process's
+    // own run lease; resources whose drop FAILS keep their ownership
+    // metadata.
+    let ours: Vec<String> = fixture_runs().lock().unwrap().clone();
+    let claimant = ours
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("cleanup-{}", std::process::id()));
+    let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
+        &aorva_store::test_admin_base(admin),
+        &claimant,
+        name,
+    );
+    if outcome.status == aorva_store::test_resources::TearDownStatus::Failed {
+        panic!("teardown failed for {name}: {}", outcome.reason);
     }
-    // End THIS process's own run leases only after each database is gone
-    // (review 21): other processes' leases are NEVER touched here - only
-    // runs registered by this binary's fixture (tracked below), and only
-    // once they own no resources at all.
+    // The run leases created by THIS test binary end here: their resources
+    // are either gone (archived) or preserved with metadata intact.
     if let Ok(pool) = sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await {
-        let _ = sqlx::query("DELETE FROM test_run_resources WHERE kind = 'database' AND name = $1")
-            .bind(name)
-            .execute(&pool)
-            .await;
-        let ours: Vec<String> = fixture_runs().lock().unwrap().clone();
         for run in ours {
             let alone: Option<(i64,)> =
                 sqlx::query_as("SELECT COUNT(*)::bigint FROM test_run_resources WHERE run_id = $1")
@@ -3772,10 +3773,10 @@ async fn lease_keeper_subprocess_renews_across_intervals() {
     let run = aorva_store::test_resources::register_run(&admin_pool)
         .await
         .unwrap();
-    if aorva_store::test_resources::heartbeat_subprocess(&admin, &run).is_err() {
-        eprintln!("psql subprocess unavailable in this environment; skipping");
-        return;
-    }
+    // REVIEW 24: an implementation failure must FAIL the test, never masquerade
+    // as missing infrastructure (psql is a hard dependency of the lifecycle).
+    aorva_store::test_resources::heartbeat_subprocess(&admin, &run)
+        .unwrap_or_else(|e| panic!("the FIRST subprocess renewal failed: {e}"));
     let (h1,): (String,) =
         sqlx::query_as("SELECT heartbeat_at::text FROM test_run_leases WHERE run_id = $1")
             .bind(&run)
@@ -3885,11 +3886,45 @@ async fn completed_run_teardown_preserves_parallel_runs() {
         outcomes.iter().any(|o| o.database == a_db && !o.dropped),
         "unregistered leftovers are untouched by the default sweep: {outcomes:?}"
     );
-    // A global DELETE would have removed BOTH leases; assert the registry's
-    // lease set still contains B's.
+    // Now the ACTUAL SHARED TEARDOWN function (the one destructive
+    // interface, review 24): A's resource was already removed when the
+    // hook's lease ended; B's stays with a live owner (kept), so we end
+    // B's lease first, then the shared teardown removes BOTH databases and
+    // archives both ownership rows - the regression cleans up after
+    // itself.
     aorva_store::test_resources::terminate_run(&admin_pool, &b_run)
         .await
         .unwrap();
+    // B's resource is claimed and torn down through the shared interface;
+    // A's was left UNREGISTERED by the CASCADE simulation - the adoption
+    // contract (an explicitly selected, genuinely unregistered resource,
+    // owned by the test's own claimant) brings it back under ownership, and
+    // the same shared interface then destroys it.
+    for (db, adopt) in [(&b_db, false), (&a_db, true)] {
+        if adopt {
+            aorva_store::test_resources::claim_resource(&admin_pool, &b_run, "database", db, true)
+                .await
+                .expect("the regression's own leftover must be adoptable");
+        }
+        let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
+            &aorva_store::test_admin_base(&admin),
+            &b_run,
+            db,
+        );
+        assert_eq!(
+            outcome.status,
+            aorva_store::test_resources::TearDownStatus::Removed,
+            "both databases must be torn down through the shared interface: {outcome:?}"
+        );
+    }
+    let (left,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM pg_database WHERE datname = $1 OR datname = $2")
+            .bind(&a_db)
+            .bind(&b_db)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "the regression leaves no databases behind");
 }
 
 /// Lease expiry is evaluated with POSTGRESQL's clock (review 21): an

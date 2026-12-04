@@ -26,12 +26,20 @@ figures, and expect your environment to differ.
     python3 proofs/check_model.py
     python3 examples/private-training/test_verifier.py
     DATABASE_URL=<admin-url> python3 examples/private-training/run_binding_pipeline.py
-    DATABASE_URL=<admin-url> AORVA_BENCH_TRAINING_PAIRS=3       .venv/bin/python benchmarks/run_evaluation.py --profile research       --output-dir benchmarks/results/research
 
-Expected: fmt/clippy clean; 14 test suites green (92 tests); the model
+Expected: fmt/clippy clean; 14 test suites green; the model
 checker reports 752768 states / 4277352 transitions / 227952 frozen-domain
-states and a 10/10 mutation battery; the pipeline ends `PIPELINE PASS`; the
-research run ends with `BENCH_DIR=` and both negative controls asserted.
+states and a 10/10 mutation battery; the pipeline ends `PIPELINE PASS`.
+
+## The research benchmark (NOT part of CI: optional, ~35 minutes)
+
+The measured artifacts under `benchmarks/results/` were produced by the
+research profile; that run is only worth re-executing when the MEASURED
+implementation changes (not for unrelated test or documentation work):
+
+    DATABASE_URL=<admin-url> AORVA_BENCH_TRAINING_PAIRS=3 .venv/bin/python benchmarks/run_evaluation.py --profile research --output-dir benchmarks/results/research
+
+It ends with `BENCH_DIR=` and both negative controls asserted.
 
 ## The benchmark profiles
 
