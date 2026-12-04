@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures as futures
+import decimal
 import hashlib
 import json
 import os
@@ -126,11 +127,17 @@ def stats_block(values: list[float]) -> dict:
     }
     if n >= 8:
         block["p95"] = round(pct(values, 0.95), 6)
+        block["p95_note"] = (
+            "exploratory: a percentile from a small within-block sample"
+            if n < 60 else None)
     else:
         block["p95"] = None
         block["tail_note"] = "n < 8: percentile estimates not reported"
     if n >= 20:
         block["p99"] = round(pct(values, 0.99), 6)
+        block["p99_note"] = (
+            "exploratory: a p99 from this many observations is highly "
+            "variable across reruns" if n < 200 else None)
     else:
         # Review 20: a p99 from fewer than 20 observations is a max, not a
         # tail estimate; report it as absent rather than misleading.
@@ -420,6 +427,197 @@ class Bench:
             self.record("confirm", time.perf_counter() - t0, phase=phase,
                         artifact_mb=mb, iteration=iteration)
 
+    # ---- the faithful protected-training lifecycle (review 21) -------------
+    def protected_training_lifecycle(
+        self, urls: dict[str, str], job: str, seed: int,
+        noise: float, epochs: int, iteration: int | None = None,
+    ) -> tuple[dict, dict]:
+        """Reservation + authorisation BEFORE the training; SIGNED
+        configuration and privacy-accounting evidence derived from the
+        ACTUAL Opacus training result (never hardcoded); the evidence is
+        then verified by the INDEPENDENT verifier (verify_evidence.py), and
+        the receipt the verifier emits is consumed by the store boundary.
+        Returns (timing_info, settled dict)."""
+        from experiment import run as train_opacus
+        from verify_evidence import recompute_epsilon
+        ledger_env = dict(os.environ, DATABASE_URL=self.db_url,
+                          AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
+        operator = Ed25519PrivateKey.generate()
+        worker = Ed25519PrivateKey.generate()
+        verifier_key = Ed25519PrivateKey.generate()
+        operator_vk = ed_pub_hex(operator)
+        worker_vk = ed_pub_hex(worker)
+        verifier_vk = ed_pub_hex(verifier_key)
+        verify_env = dict(os.environ, DATABASE_URL=urls["verify"],
+                          AORVA_OPERATOR_VK_HEX=operator_vk,
+                          AORVA_VERIFIER_SK_HEX=priv_sk_hex(verifier_key),
+                          AORVA_VERIFIER_VK_HEX=verifier_vk)
+        # The declared configuration, BEFORE any training: this is the only
+        # configuration authorisation and binding ever see.
+        # The training shape is deterministic (1000 samples, batch 50 ->
+        # 20 steps/epoch; Poisson sampling): the recomputation sizes the
+        # reservation BEFORE authorisation.
+        steps = epochs * 20
+        sample_rate = 1 / 20
+        eps_pred = recompute_epsilon(noise, sample_rate, steps, 1e-5)
+        epsilon_pred_fixed = int(
+            (decimal.Decimal(repr(eps_pred)) * decimal.Decimal(1_000_000_000))
+            .to_integral_value(rounding=decimal.ROUND_CEILING))
+        res_e = epsilon_pred_fixed + max(epsilon_pred_fixed // 20, 1)
+        res_d = 20_000_000_000_000  # 2e-5 delta at 1e18 quanta
+        cfg = {
+            "dataset": "synthetic-public-v1", "delta": "1e-5", "epochs": epochs,
+            "mechanism": "dp-sgd-poisson", "noise_multiplier": noise,
+            "optimizer": "SGD(lr=0.2)", "seed": seed,
+        }
+        cfg_digest = sha256_hex(canonical(cfg))
+        app_env = dict(os.environ, DATABASE_URL=urls["app"],
+                       AORVA_OPERATOR_VK_HEX=operator_vk)
+        timings: dict[str, float] = {}
+        t0 = time.perf_counter()
+        self.run(self.store_bin, app_env, "reserve", urls["app"], job,
+                 cfg_digest, str(res_e), str(res_d))
+        timings["reserve"] = time.perf_counter() - t0
+        iat = int(time.time())
+        auth_id = f"{job}-{iat}"
+        payload = {
+            "auth_id": auth_id, "cap_d": res_d, "cap_e": res_e,
+            "config_digest": cfg_digest, "exp": iat + 900, "iat": iat,
+            "job": job, "policy": "policy-a", "worker_key": worker_vk,
+        }
+        payload_bytes = canonical(payload)
+        token = "aorva1." + b64u(payload_bytes) + "." + b64u(
+            bytes.fromhex(ed_sign(operator, payload_bytes)))
+        t0 = time.perf_counter()
+        self.run(self.store_bin, app_env, "bind", urls["app"], job, token)
+        timings["bind"] = time.perf_counter() - t0
+        token_digest = self.psql(
+            f"SELECT token_digest FROM workload WHERE id = '{job}'",
+            self.db_url).strip()
+        # THE TRAINING ITSELF (inside the protected span), and the
+        # accounting evidence derived from the ACTUAL result.
+        training_start = time.perf_counter()
+        result, weights_bytes = train_opacus(seed=seed, noise=noise, epochs=epochs)
+        training_seconds = time.perf_counter() - training_start
+        # The result must match the DECLARED configuration exactly.
+        declared_checks = (
+            (result["dataset"], "synthetic-public-v1"),
+            (result["epochs"], epochs),
+            (result["noise_multiplier"], noise),
+            (result["delta"], 1e-5),
+        )
+        for got, want in declared_checks:
+            if got != want:
+                raise RuntimeError(
+                    f"the actual training result contradicts the declared "
+                    f"configuration: {got!r} != {want!r}")
+        if result["weights_sha256"] != sha256_hex(weights_bytes):
+            raise RuntimeError("the trainer's weight digest mismatches its bytes")
+        artifact_digest = sha256_hex(weights_bytes)
+        # Privacy accounting FROM THE RESULT: the accountant's own estimate
+        # (recorded for audit) and the INDEPENDENT recomputation over the
+        # ACTUAL step count and sample rate drive the reconciled bound.
+        eps_recomputed = recompute_epsilon(
+            noise, float(result["sample_rate"]), int(result["steps"]),
+            float(result["delta"]))
+        epsilon_fixed = int(
+            (decimal.Decimal(repr(eps_recomputed)) * decimal.Decimal(1_000_000_000))
+            .to_integral_value(rounding=decimal.ROUND_CEILING))
+        delta_fixed = int(
+            decimal.Decimal("1e-5") * decimal.Decimal(1_000_000_000_000_000_000))
+        evidence = {
+            "accountant": "opacus-rdp", "artifact": artifact_digest,
+            "auth_id": auth_id, "config_digest": cfg_digest,
+            "delta_fixed": delta_fixed,
+            "epsilon_estimate": repr(result["epsilon_estimate"]),
+            "epsilon_fixed": epsilon_fixed,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "job": job, "noise_multiplier": str(result["noise_multiplier"]),
+            "run_id": f"bench-train-{seed}-{iat}",
+            "sample_rate": str(result["sample_rate"]), "seed": seed,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(iat)),
+            "steps": int(result["steps"]),
+        }
+        evidence_bytes = canonical(evidence)
+        ev_sig = ed_sign(worker, evidence_bytes)
+        fd, canonical_path = tempfile.mkstemp(prefix="aorva-trev-", suffix=".canonical")
+        self.tmp_paths.append(canonical_path)
+        with os.fdopen(fd, "wb") as f:
+            f.write(evidence_bytes)
+        t0 = time.perf_counter()
+        out = self.run(self.store_bin, verify_env, "reconcile", urls["verify"],
+                       job, token, canonical_path, ev_sig)
+        if "state=committed" not in out:
+            raise RuntimeError(f"training reconcile did not commit: {out}")
+        timings["reconcile"] = time.perf_counter() - t0
+        # The INDEPENDENT verifier (verify_evidence.py): it re-derives the
+        # epsilon from the bundle, checks every signature and emits the
+        # authenticated receipt the store consumes.
+        bundle = {
+            "token": token, "canonical_b64": {"b64": b64u(evidence_bytes)},
+            "worker_sig_hex": ev_sig, "worker_vk_hex": worker_vk,
+            "evidence_digest_hex": sha256_hex(evidence_bytes),
+            "evidence": evidence,
+        }
+        fd, bundle_path = tempfile.mkstemp(prefix="aorva-tbnd-", suffix=".json")
+        self.tmp_paths.append(bundle_path)
+        with os.fdopen(fd, "w") as f:
+            json.dump(bundle, f)
+        fd, receipt_path = tempfile.mkstemp(prefix="aorva-trcpt-", suffix=".json")
+        self.tmp_paths.append(receipt_path)
+        os.close(fd)
+        v = subprocess.run(
+            [sys.executable, os.path.join(
+                REPO, "examples", "private-training", "verify_evidence.py"),
+             bundle_path, "--operator-key", operator_vk,
+             "--emit-receipt", receipt_path],
+            capture_output=True, text=True, timeout=300,
+            env={**os.environ,
+                 "AORVA_VERIFIER_SK_HEX": priv_sk_hex(verifier_key)})
+        if v.returncode != 0 or "VERDICT: PASS" not in v.stdout:
+            raise RuntimeError(
+                f"independent verification FAILED for the training evidence: "
+                f"{v.stdout[-400:]}{v.stderr[-200:]}")
+        t0 = time.perf_counter()
+        self.run(self.store_bin, verify_env, "receipt", urls["verify"], receipt_path)
+        timings["receipt"] = time.perf_counter() - t0
+        # the ledger chain (designation is idempotent and done once)
+        if not self.designated:
+            self.run(self.ledger_bin, ledger_env, "ledger-designate", self.db_url)
+            self.designated = True
+        t0 = time.perf_counter()
+        self.run(self.ledger_bin, ledger_env, "ledger-commit", self.db_url, job)
+        timings["ledger_commit"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", self.db_url,
+                 str(iat + 31))
+        timings["ledger_checkpoint"] = time.perf_counter() - t0
+        settled = {
+            "artifact_digest": artifact_digest,
+            "artifact_bytes": weights_bytes,
+            "operator_vk": operator_vk,
+            "evidence_digest": sha256_hex(evidence_bytes),
+            "token_payload_digest": sha256_hex(payload_bytes),
+            "epsilon_recomputed": eps_recomputed,
+            "epsilon_fixed": epsilon_fixed,
+        }
+        info = {
+            "job": job, "seed": seed, "noise_multiplier": noise,
+            "epochs": epochs, "steps": int(result["steps"]),
+            "sample_rate": str(result["sample_rate"]),
+            "declared_config_delta": "1e-5",
+            "epsilon_estimate_accountant": repr(result["epsilon_estimate"]),
+            "epsilon_recomputed_from_actual_execution": round(eps_recomputed, 6),
+            "epsilon_fixed": epsilon_fixed,
+            "delta_fixed": delta_fixed,
+            "independent_verifier": "verify_evidence.py",
+            "independent_verdict": "VERDICT: PASS",
+            "training_seconds": round(training_seconds, 6),
+            "component_timings_seconds": {
+                k: round(x, 6) for k, x in timings.items()},
+        }
+        return info, settled
+
 
 def environment_record() -> dict[str, typing.Any]:
     def run(cmd: list[str]) -> str:
@@ -629,32 +827,39 @@ def main() -> int:
         # medians and the ratio.
         if profile.get("training_pairs"):
             from experiment import run as train_opacus
+            training_noise, training_epochs = 0.8, 1
             pairs: list[dict] = []
+            evidence_reports: list[dict] = []
             for k in range(profile["training_pairs"] + 1):
                 seed_pair = 20261203 + k
                 cold = k == 0
                 # The baseline: the identical training, alone.
                 t0 = time.perf_counter()
                 baseline_result, _baseline_weights = train_opacus(
-                    seed=seed_pair, noise=0.8, epochs=1)
+                    seed=seed_pair, noise=training_noise, epochs=training_epochs)
                 baseline_seconds = time.perf_counter() - t0
-                # The protected run: authorisation BEFORE training.
-                protected_train = lambda: train_opacus(
-                    seed=seed_pair, noise=0.8, epochs=1)[1]  # noqa: E731
+                # The protected FAITHFUL lifecycle (review 21): reservation +
+                # (sized-from-the-recomputation) authorisation BEFORE the
+                # training; the evidence derives from the ACTUAL training
+                # result; the evidence is verified by the independent
+                # verifier; the verifier's receipt feeds the store boundary.
                 t0 = time.perf_counter()
-                settled = bench.settle(urls, f"train-{k}",
-                                       artifact_fn=protected_train,
-                                       iteration=k)
-                trained_artifact = settled["artifact_bytes"]
-                bench.publish(urls, f"train-{k}", trained_artifact,
+                info, settled = bench.protected_training_lifecycle(
+                    urls, f"train-{k}", seed_pair,
+                    training_noise, training_epochs, iteration=k)
+                bench.publish(urls, f"train-{k}", settled["artifact_bytes"],
                               settled["artifact_digest"],
                               settled["operator_vk"], iteration=k)
                 protected_seconds = time.perf_counter() - t0
+                info["baseline_seconds"] = round(baseline_seconds, 6)
+                info["protected_lifecycle_seconds"] = round(protected_seconds, 6)
+                info["cold_start"] = cold
+                evidence_reports.append(info)
                 pairs.append({
                     "cold_start": cold,
                     "baseline_seconds": round(baseline_seconds, 6),
                     "protected_seconds": round(protected_seconds, 6),
-                    "artifact_bytes": len(trained_artifact),
+                    "artifact_bytes": len(settled["artifact_bytes"]),
                 })
             warm_pairs = [p for p in pairs if not p["cold_start"]]
             warm_base = [p["baseline_seconds"] for p in warm_pairs]
@@ -678,6 +883,14 @@ def main() -> int:
                 "overhead_ratio_warm_median": round(
                     statistics.median(warm_prot)
                     / statistics.median(warm_base), 4),
+                "evidence_fidelity": {
+                    "accounting_source":
+                        "the signed evidence and the reconciled bounds derive "
+                        "from the ACTUAL Opacus training result (the "
+                        "accountant's estimate and an independent recomputed "
+                        "epsilon); no accounting figure is hardcoded",
+                    "independent_verifier_report": evidence_reports,
+                },
                 "uncertainty": {
                     "warm_pairs_n": len(warm_pairs),
                     "baseline_spread_seconds": [
@@ -685,6 +898,10 @@ def main() -> int:
                     "protected_spread_seconds": [
                         round(min(warm_prot), 6), round(max(warm_prot), 6)],
                 },
+                "sample_size_note":
+                    "three warm pairs: an exploratory result (useful for the "
+                    "protocol-scale comparison; NOT generalisable to larger "
+                    "models or longer training runs)",
             }
             print(
                 f"phase: matched training comparison done (warm medians: "

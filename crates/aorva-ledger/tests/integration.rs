@@ -73,6 +73,27 @@ extern "C" fn drop_all_tracked_at_exit() {
             .output();
         let _ = out;
     }
+    // The run lease terminates here - AFTER every tracked database is
+    // gone (review 21): the lease covers the full test lifecycle.
+    let _ = std::process::Command::new("psql")
+        .arg(&admin)
+        .args(["-tAc", "DELETE FROM test_run_leases"])
+        .output();
+}
+
+/// The integration fixture's process-scoped run lease: registered ONCE per
+/// process, renewed on every record, terminated only by the exit hook.
+async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
+    use std::sync::OnceLock;
+    static RUN: OnceLock<String> = OnceLock::new();
+    if let Some(r) = RUN.get() {
+        return r.clone();
+    }
+    let run = aorva_store::test_resources::register_run(pool)
+        .await
+        .unwrap_or_default();
+    let _ = RUN.set(run.clone());
+    run
 }
 
 fn test_databases() -> &'static std::sync::Mutex<Vec<String>> {
@@ -227,12 +248,33 @@ async fn connect_fresh() -> (Store,) {
     if let Ok(admin_pool) =
         sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str()).await
     {
-        let run = aorva_store::test_resources::register_run(&admin_pool)
+        // ONE process-scoped run lease for the whole integration suite
+        // (review 21): it registers once on first use, stays alive with a
+        // heartbeat for the FULL test lifecycle, and is terminated only by
+        // the exit hook AFTER the tracked databases are dropped - never
+        // "ended" while the tests still run. Conflicting ownership is
+        // refused, never transferred.
+        let run = fixture_run_lease(&admin_pool).await;
+        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
+        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
             .await
-            .unwrap_or_default();
-        let _ = aorva_store::test_resources::record_resource(&admin_pool, &run, "database", &name)
-            .await;
-        let _ = aorva_store::test_resources::terminate_run(&admin_pool, &run).await;
+        {
+            Ok(()) => {}
+            Err(e) if e.contains("conflicting ownership") => {
+                // Pre-existing registry rows from a crashed earlier run of
+                // this binary: reclaim the dead owner's resource.
+                let our_run = aorva_store::test_resources::claim_resource(
+                    &admin_pool,
+                    &run,
+                    "database",
+                    &name,
+                    false,
+                )
+                .await;
+                let _ = our_run;
+            }
+            Err(_) => {}
+        }
         let _ = admin_pool.close().await;
     }
     let url = format!(

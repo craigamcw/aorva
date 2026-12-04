@@ -41,9 +41,19 @@ pub const TEST_ROLE_PREFIXES: [&str; 3] = ["aorva_it_", "aorva_rt_", "aorva_benc
 /// The default lease: a run whose heartbeat is older than this is dead.
 pub const LEASE_SECONDS: i64 = 900;
 
+/// The typed disposition of a swept resource (review 21): failures are a
+/// VARIANT, not a decoded English string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepStatus {
+    Removed,
+    Kept,
+    Failed,
+}
+
 #[derive(Debug)]
 pub struct SweepOutcome {
     pub database: String,
+    pub status: SweepStatus,
     pub active_sessions: i64,
     pub dropped: bool,
     pub reason: String,
@@ -122,7 +132,9 @@ fn hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into())
 }
 
-/// Record a resource owned by a run.
+/// Record a resource owned by a run. CONFLICTING OWNERSHIP IS REJECTED,
+/// never silently transferred (review 21): the only ownership transfer is
+/// [claim_resource]'s atomic dead-owner claim.
 pub async fn record_resource(
     pool: &sqlx::PgPool,
     run_id: &str,
@@ -130,30 +142,175 @@ pub async fn record_resource(
     name: &str,
 ) -> Result<(), String> {
     ensure_registry(pool).await?;
-    sqlx::query(
+    let inserted: (Option<String>,) = sqlx::query_as(
         "INSERT INTO test_run_resources(run_id, kind, name) 
          VALUES ($1, $2, $3) 
-         ON CONFLICT (kind, name) DO UPDATE SET run_id = $1",
+         ON CONFLICT (kind, name) DO UPDATE SET run_id = test_run_resources.run_id 
+         RETURNING (SELECT CASE 
+             WHEN test_run_resources.run_id = $1 THEN NULL 
+             ELSE test_run_resources.run_id END)",
     )
     .bind(run_id)
     .bind(kind)
     .bind(name)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
+    match inserted.0 {
+        None => Ok(()),
+        Some(owner) => Err(format!(
+            "conflicting ownership for {kind} {name}: belongs to {owner}"
+        )),
+    }
+}
+
+/// Renew the run's lease. Fail-closed: an EXPIRED lease cannot be revived
+/// by a heartbeat (review 21) - termination (or an atomic claim) is the
+/// only way out of an expired lease.
+pub async fn heartbeat(pool: &sqlx::PgPool, run_id: &str) -> Result<(), String> {
+    let renewed: (i64,) = sqlx::query_as(
+        "WITH upd AS ( 
+             UPDATE test_run_leases SET heartbeat_at = now() 
+             WHERE run_id = $1 AND ended_at IS NULL 
+               AND heartbeat_at > now() - make_interval(secs => $2) 
+             RETURNING 1) 
+         SELECT COUNT(*)::bigint FROM upd",
+    )
+    .bind(run_id)
+    .bind(LEASE_SECONDS)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if renewed.0 == 0 {
+        return Err(format!(
+            "lease for {run_id} is expired or ended; renewal refused"
+        ));
+    }
     Ok(())
 }
 
-/// Renew the run's lease.
-pub async fn heartbeat(pool: &sqlx::PgPool, run_id: &str) -> Result<(), String> {
-    sqlx::query(
-        "UPDATE test_run_leases SET heartbeat_at = now() 
-         WHERE run_id = $1 AND ended_at IS NULL",
+/// ATOMICALLY claim a resource for cleanup (review 21): an unregistered
+/// resource or one whose owning run lease is EXPIRED/ended is transferred
+/// to the claiming run in a single statement, evaluated against
+/// PostgreSQL's clock; a concurrent heartbeat cannot revive an expired
+/// lease (heartbeat refuses it), so no revival can race the claim. A live
+/// owner is left untouched (zero rows -> Err).
+pub async fn claim_resource(
+    pool: &sqlx::PgPool,
+    claimant_run_id: &str,
+    kind: &str,
+    name: &str,
+    only_unregistered: bool,
+) -> Result<(), String> {
+    ensure_registry(pool).await?;
+    // Row-level lock on the existing ownership row, if any, so the read of
+    // the owner's lease state and the transfer share one serialised path.
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let current: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT x.run_id FROM test_run_resources x 
+         WHERE x.kind = $1 AND x.name = $2 
+         FOR UPDATE",
     )
-    .bind(run_id)
-    .execute(pool)
+    .bind(kind)
+    .bind(name)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    match current {
+        None => {
+            if only_unregistered {
+                // The adoption contract: only genuinely unregistered
+                // resources.
+                let inserted = sqlx::query(
+                    "INSERT INTO test_run_resources(run_id, kind, name) 
+                     VALUES ($1, $2, $3) 
+                     ON CONFLICT (kind, name) DO NOTHING",
+                )
+                .bind(claimant_run_id)
+                .bind(kind)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                tx.commit().await.map_err(|e| e.to_string())?;
+                if inserted.rows_affected() == 0 {
+                    return Err(format!(
+                        "adoption refused: {kind} {name} was registered concurrently"
+                    ));
+                }
+                return Ok(());
+            }
+            if only_unregistered {
+                return Err(format!(
+                    "adoption refused: {kind} {name} is already registered"
+                ));
+            }
+            // Unowned-but-registered? Impossible by schema; treat as owned
+            // by nobody: claim directly.
+            sqlx::query("DELETE FROM test_run_resources WHERE kind = $1 AND name = $2")
+                .bind(kind)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Some((Some(owner),)) if owner == claimant_run_id => {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Some((Some(owner),)) => {
+            let (dead,): (bool,) = sqlx::query_as(
+                "SELECT (l.ended_at IS NOT NULL OR 
+                        l.heartbeat_at < now() - make_interval(secs => $2)) 
+                 FROM test_run_leases l WHERE l.run_id = $1",
+            )
+            .bind(&owner)
+            .bind(LEASE_SECONDS)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            if !dead {
+                return Err(format!(
+                    "claim refused: {kind} {name} belongs to the live run {owner}"
+                ));
+            }
+            // Atomic claim: end the dead lease for good and transfer the
+            // resource in the same transaction.
+            let (claimed,): (i64,) = sqlx::query_as(
+                "WITH claim AS ( 
+                     UPDATE test_run_leases SET ended_at = now() 
+                     WHERE run_id = $1 
+                       AND (ended_at IS NOT NULL 
+                            OR heartbeat_at < now() - make_interval(secs => $2)) 
+                     RETURNING 1), 
+                 xfer AS ( 
+                     UPDATE test_run_resources SET run_id = $3 
+                     WHERE kind = $4 AND name = $5 
+                     RETURNING 1) 
+                 SELECT (SELECT COUNT(*) FROM claim) + (SELECT COUNT(*) FROM xfer)::bigint",
+            )
+            .bind(&owner)
+            .bind(LEASE_SECONDS)
+            .bind(claimant_run_id)
+            .bind(kind)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if claimed < 2 {
+                return Err(format!(
+                    "claim refused: {kind} {name} was revived or taken concurrently"
+                ));
+            }
+        }
+        Some((None,)) => {
+            // The registry row exists without a lease: registry corruption.
+            return Err(format!(
+                "claim refused: {kind} {name} has no owning lease row"
+            ));
+        }
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -168,64 +325,31 @@ pub async fn terminate_run(pool: &sqlx::PgPool, run_id: &str) -> Result<(), Stri
 }
 
 /// The liveness of the OWNING run of (kind, name): Some(true) live,
-/// Some(false) ended or lease-expired, None unregistered.
-async fn owner_alive(pool: &sqlx::PgPool, kind: &str, name: &str) -> Result<Option<bool>, String> {
-    let row: Option<(Option<String>, Option<Option<String>>)> = sqlx::query_as(
-        "SELECT to_char(r.heartbeat_at, 'YYYY-MM-DD HH24:MI:SS'), 
-                to_char(r.ended_at, 'YYYY-MM-DD HH24:MI:SS') 
+/// Some(false) ended or lease-expired, None unregistered (public so the
+/// CLI can report a read-only dry-run plan against real owners). The expiry is
+/// evaluated with POSTGRESQL's clock and native timestamp arithmetic
+/// (review 21): no client-side timestamp parsing, no cross-host clock
+/// assumptions; any evaluation error propagates (fail closed - the sweep
+/// keeps the resource).
+pub async fn owner_alive(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    name: &str,
+) -> Result<Option<bool>, String> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT (r.ended_at IS NOT NULL OR 
+                r.heartbeat_at < now() - make_interval(secs => $3)) 
          FROM test_run_resources x 
          JOIN test_run_leases r ON r.run_id = x.run_id 
          WHERE x.kind = $1 AND x.name = $2",
     )
     .bind(kind)
     .bind(name)
+    .bind(LEASE_SECONDS)
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((heartbeat, ended)) = row else {
-        return Ok(None);
-    };
-    if ended.is_some() {
-        return Ok(Some(false));
-    }
-    // Parse the heartbeat; a past heartbeat beyond the lease means dead.
-    let hb = heartbeat
-        .and_then(|h| {
-            // "YYYY-MM-DD HH24:MI:SS" in UTC; the registry is written by
-            // now() whose zone is UTC in our clusters - parse defensively.
-            chrono_parse_epoch(&h)
-        })
-        .unwrap_or(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    Ok(Some(now - hb <= LEASE_SECONDS))
-}
-
-fn chrono_parse_epoch(s: &str) -> Option<i64> {
-    // Minimal UTC "YYYY-MM-DD HH:MM:SS" parser (no chrono dependency).
-    let parts: Vec<&str> = s.split(['-', ' ', ':']).collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    let y: i64 = parts[0].parse().ok()?;
-    let mo: i64 = parts[1].parse().ok()?;
-    let d: i64 = parts[2].parse().ok()?;
-    let h: i64 = parts[3].parse().ok()?;
-    let mi: i64 = parts[4].parse().ok()?;
-    let sec: i64 = parts[5].parse().ok()?;
-    // Days since epoch via the civil-from-days algorithm (no chrono).
-    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = (m + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
-    }
-    Some(days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + sec)
+    Ok(row.map(|(dead,)| !dead))
 }
 
 /// Databases matching the test-fixture prefixes (the sweep's default
@@ -266,7 +390,7 @@ pub async fn list_test_roles(pool: &sqlx::PgPool) -> Result<Vec<String>, String>
     Ok(rows.into_iter().map(|(r,)| r).collect())
 }
 
-async fn db_sessions(pool: &sqlx::PgPool, name: &str) -> Result<i64, String> {
+pub async fn db_sessions(pool: &sqlx::PgPool, name: &str) -> Result<i64, String> {
     sqlx::query_scalar("SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE datname = $1")
         .bind(name)
         .fetch_one(pool)
@@ -301,6 +425,9 @@ pub async fn sweep_abandoned_test_databases_ex(
     include_all: bool,
 ) -> Result<Vec<SweepOutcome>, String> {
     ensure_registry(pool).await?;
+    // The sweep runs under its OWN live lease: it must own what it deletes
+    // (the atomic claim below), so nothing can revoke or revive under it.
+    let claimant = register_run(pool).await?;
     let mut outcomes = Vec::new();
     let mut failures = 0usize;
     for (name, _oid) in list_test_databases(pool, include_all).await? {
@@ -308,6 +435,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             Ok(q) => q,
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: name,
                     active_sessions: -1,
                     dropped: false,
@@ -322,6 +450,7 @@ pub async fn sweep_abandoned_test_databases_ex(
         match owner_alive(pool, "database", &name).await {
             Ok(Some(true)) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
                     database: name,
                     active_sessions: 0,
                     dropped: false,
@@ -335,6 +464,7 @@ pub async fn sweep_abandoned_test_databases_ex(
                 // have zero connections between operations; treating that
                 // as abandonment is exactly the race review 20 forbids.
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
                     database: name,
                     active_sessions: 0,
                     dropped: false,
@@ -345,6 +475,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             Ok(Some(false)) => {}
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: name,
                     active_sessions: -1,
                     dropped: false,
@@ -358,6 +489,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             Ok(n) => n,
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: name,
                     active_sessions: -1,
                     dropped: false,
@@ -369,11 +501,28 @@ pub async fn sweep_abandoned_test_databases_ex(
         };
         if sessions > 0 && !emergency {
             outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
                 database: name,
                 active_sessions: sessions,
                 dropped: false,
                 reason: "kept: active connections (the default sweep never terminates)".into(),
             });
+            continue;
+        }
+        // ATOMIC CLAIM (review 21): transfer the expired-lease resource to
+        // the sweep's own run in a single serialised path, evaluated
+        // against PostgreSQL's clock, BEFORE any deletion is authorised. A
+        // concurrent heartbeat would already have refused renewal, so a
+        // revival cannot race this; a claim failure keeps the resource.
+        if let Err(e) = claim_resource(pool, &claimant, "database", &name, false).await {
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Failed,
+                database: name,
+                active_sessions: sessions,
+                dropped: false,
+                reason: format!("claim failed: {e}"),
+            });
+            failures += 1;
             continue;
         }
         if emergency && sessions > 0 {
@@ -386,6 +535,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             .await;
             if term.is_err() {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: name,
                     active_sessions: sessions,
                     dropped: false,
@@ -409,6 +559,11 @@ pub async fn sweep_abandoned_test_databases_ex(
             failures += 1;
         }
         outcomes.push(SweepOutcome {
+            status: if dropped {
+                SweepStatus::Removed
+            } else {
+                SweepStatus::Failed
+            },
             database: name,
             active_sessions: sessions,
             dropped,
@@ -426,6 +581,7 @@ pub async fn sweep_abandoned_test_databases_ex(
         Ok(role_outcomes) => outcomes.extend(role_outcomes),
         Err(e) => {
             outcomes.push(SweepOutcome {
+                status: SweepStatus::Failed,
                 database: "role-sweep".into(),
                 active_sessions: -1,
                 dropped: false,
@@ -436,6 +592,9 @@ pub async fn sweep_abandoned_test_databases_ex(
     // Failures are part of the reporting contract: they ride in the
     // outcomes (dropped: false + reason) and the caller surfaces them
     // (see [sweep_failures]) rather than being swallowed.
+    // END the sweep's own lease: the claimed victims were dropped, so the
+    // claimant's lease must end with the sweep.
+    let _ = terminate_run(pool, &claimant).await;
     Ok(outcomes)
 }
 
@@ -445,7 +604,7 @@ pub async fn sweep_abandoned_test_databases_ex(
 pub fn sweep_failures(outcomes: &[SweepOutcome]) -> usize {
     outcomes
         .iter()
-        .filter(|o| o.reason.starts_with("drop failed"))
+        .filter(|o| o.status == SweepStatus::Failed)
         .count()
 }
 
@@ -460,6 +619,7 @@ async fn roles_sweep(
             Ok(q) => q,
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: format!("role:{role}"),
                     active_sessions: -1,
                     dropped: false,
@@ -474,6 +634,7 @@ async fn roles_sweep(
         match owner_alive(pool, "role", &role).await {
             Ok(Some(true)) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
                     database: format!("role:{role}"),
                     active_sessions: 0,
                     dropped: false,
@@ -483,6 +644,7 @@ async fn roles_sweep(
             }
             Ok(None) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
                     database: format!("role:{role}"),
                     active_sessions: 0,
                     dropped: false,
@@ -493,6 +655,7 @@ async fn roles_sweep(
             Ok(Some(false)) => {}
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: format!("role:{role}"),
                     active_sessions: -1,
                     dropped: false,
@@ -506,6 +669,7 @@ async fn roles_sweep(
             Ok(n) => n,
             Err(e) => {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: format!("role:{role}"),
                     active_sessions: -1,
                     dropped: false,
@@ -517,6 +681,7 @@ async fn roles_sweep(
         };
         if sessions > 0 && !emergency {
             outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
                 database: format!("role:{role}"),
                 active_sessions: sessions,
                 dropped: false,
@@ -536,6 +701,7 @@ async fn roles_sweep(
             .await;
             if term.is_err() {
                 outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
                     database: format!("role:{role}"),
                     active_sessions: sessions,
                     dropped: false,
@@ -563,6 +729,7 @@ async fn roles_sweep(
         if !dropped {
             *failures += 1;
             outcomes.push(SweepOutcome {
+                status: SweepStatus::Failed,
                 database: format!("role:{role}"),
                 active_sessions: sessions,
                 dropped: false,
@@ -571,6 +738,7 @@ async fn roles_sweep(
             continue;
         }
         outcomes.push(SweepOutcome {
+            status: SweepStatus::Removed,
             database: format!("role:{role}"),
             active_sessions: sessions,
             dropped,
@@ -594,7 +762,10 @@ pub struct CapacityReport {
     pub filesystem_reachable: bool,
 }
 
-pub async fn preflight_capacity(pool: &sqlx::PgPool) -> Result<CapacityReport, String> {
+pub async fn preflight_capacity(
+    pool: &sqlx::PgPool,
+    assert_local_server: bool,
+) -> Result<CapacityReport, String> {
     let row: (i64, Option<String>) = sqlx::query_as(
         "SELECT COALESCE((SELECT SUM(pg_database_size(datname))::bigint 
               FROM pg_database), 0), 
@@ -604,27 +775,35 @@ pub async fn preflight_capacity(pool: &sqlx::PgPool) -> Result<CapacityReport, S
     .await
     .map_err(|e| e.to_string())?;
     let (db_footprint, data_dir) = row;
-    let (free, reachable) = match data_dir {
-        Some(dir) if std::path::Path::new(&dir).is_dir() => {
-            let output = std::process::Command::new("df")
-                .arg("-B1")
-                .arg(&dir)
-                .output()
-                .map_err(|e| e.to_string());
-            match output {
-                Err(_) => (None, false),
-                Ok(o) => {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    let free = text
-                        .lines()
-                        .nth(1)
-                        .and_then(|l| l.split_whitespace().nth(3))
-                        .and_then(|v| v.parse::<u64>().ok());
-                    (free, free.is_some())
+    // Review 21: a locally existing path proves NOTHING about a remote
+    // server's disk; the filesystem measurement is authoritative ONLY when
+    // the caller has explicitly asserted the server's data directory is on
+    // this host. Otherwise capacity reports as unavailable (never guessed).
+    let (free, reachable) = if !assert_local_server {
+        (None, false)
+    } else {
+        match data_dir {
+            Some(dir) if std::path::Path::new(&dir).is_dir() => {
+                let output = std::process::Command::new("df")
+                    .arg("-B1")
+                    .arg(&dir)
+                    .output()
+                    .map_err(|e| e.to_string());
+                match output {
+                    Err(_) => (None, false),
+                    Ok(o) => {
+                        let text = String::from_utf8_lossy(&o.stdout);
+                        let free = text
+                            .lines()
+                            .nth(1)
+                            .and_then(|l| l.split_whitespace().nth(3))
+                            .and_then(|v| v.parse::<u64>().ok());
+                        (free, free.is_some())
+                    }
                 }
             }
+            _ => (None, false),
         }
-        _ => (None, false),
     };
     Ok(CapacityReport {
         db_footprint_bytes: db_footprint,
