@@ -51,6 +51,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(REPO, "examples", "private-training"))
 
+# The restricted service identity each measured operation runs under
+# (review 22): the benchmark must exercise the reference deployment's
+# privilege boundaries, and every raw observation records the identity.
+SERVICE_IDENTITIES: dict[str, str] = {
+    "reserve": "application identity",
+    "bind": "application identity",
+    "reconcile": "verification identity",
+    "receipt": "verification identity",
+    "ledger_commit": "verification identity",
+    "ledger_checkpoint": "verification identity",
+    "ledger_designate": "administrative operator (one-off designation)",
+    "register": "controlled publication identity",
+    "authorise": "authenticator identity",
+    "egress": "controlled egress identity",
+    "confirm": "controlled egress identity",
+}
+
 PROFILES: dict[str, dict] = {
     "smoke": {
         "kind": "synthetic-protocol-microbenchmark",
@@ -186,6 +203,7 @@ class Bench:
             "iteration": iteration if iteration is not None else len(
                 self.samples[name]),
             "seconds": round(seconds, 6),
+            "service_identity": SERVICE_IDENTITIES.get(name, "unrecorded"),
         })
 
     # -- process helpers ----------------------------------------------------
@@ -235,7 +253,10 @@ class Bench:
         """Reserve, operator start token, bind, worker-signed evidence whose
         `artifact` digest is settled, receipt, ledger commit, checkpoint,
         checkpoint acceptance. Returns (artifact_digest, operator_vk)."""
-        ledger_env = dict(os.environ, DATABASE_URL=self.db_url,
+        # Review 22: the ledger operations run under the verification
+        # boundary's restricted session (exactly the reference deployment's
+        # privilege split); designation is the one-off administrative step.
+        ledger_env = dict(os.environ, DATABASE_URL=urls["verify"],
                           AORVA_LEDGER_OPERATOR_SK_HEX=self.ledger_sk_hex)
         operator = Ed25519PrivateKey.generate()
         worker = Ed25519PrivateKey.generate()
@@ -360,12 +381,12 @@ class Bench:
             self.run(self.ledger_bin, ledger_env, "ledger-designate", self.db_url)
             self.designated = True
         t0 = time.perf_counter()
-        self.run(self.ledger_bin, ledger_env, "ledger-commit", self.db_url, job)
+        self.run(self.ledger_bin, ledger_env, "ledger-commit", urls["verify"], job)
         if sample:
             self.record("ledger_commit", time.perf_counter() - t0, phase=phase,
                         concurrency=concurrency, iteration=iteration)
         t0 = time.perf_counter()
-        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", self.db_url,
+        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", urls["verify"],
                  str(iat + 31))
         if sample:
             self.record("ledger_checkpoint", time.perf_counter() - t0, phase=phase,
@@ -595,10 +616,10 @@ class Bench:
             self.run(self.ledger_bin, ledger_env, "ledger-designate", self.db_url)
             self.designated = True
         t0 = time.perf_counter()
-        self.run(self.ledger_bin, ledger_env, "ledger-commit", self.db_url, job)
+        self.run(self.ledger_bin, ledger_env, "ledger-commit", urls["verify"], job)
         timings["ledger_commit"] = time.perf_counter() - t0
         t0 = time.perf_counter()
-        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", self.db_url,
+        self.run(self.ledger_bin, ledger_env, "ledger-checkpoint", urls["verify"],
                  str(iat + 31))
         timings["ledger_checkpoint"] = time.perf_counter() - t0
         settled = {
@@ -764,6 +785,7 @@ def main() -> int:
                                     ("publish", "publish"))}
     print(f"database: {bench.db_name} (credentials are not recorded)", flush=True)
     results: typing.Any = {"config": config, "environment": environment,
+                           "service_identities": SERVICE_IDENTITIES,
                            "negative_controls": [],
                            "preflight_existing_test_databases": stale}
     def domain_diagnosis() -> None:
@@ -901,9 +923,17 @@ def main() -> int:
                 "overhead_ratio_warm_median": round(
                     statistics.median(warm_prot)
                     / statistics.median(warm_base), 4),
-                "overhead_ratio_warm_median_excluding_independent_verification":
+                "overhead_ratio_warm_median_excluding_the_entire_independent_verification_subprocess":
                     round(statistics.median(warm_prot_nv)
                           / statistics.median(warm_base), 4),
+                "exclusion_scope_note":
+                    "the second ratio removes the ENTIRE independent "
+                    "verification subprocess (a fresh python process: its "
+                    "startup AND its verification work: signature checks, "
+                    "the epsilon recomputation, the receipt signing). It is "
+                    "not the expected overhead of a future resident "
+                    "verifier, which would still perform that work; it is "
+                    "the measured cost of the remaining lifecycle only.",
                 "independent_verification_seconds_median": round(
                     statistics.median(
                         [p["independent_verification_seconds"]
@@ -933,9 +963,10 @@ def main() -> int:
                 f"baseline {statistics.median(warm_base):.4f}s, protected "
                 f"{statistics.median(warm_prot):.4f}s, ratio "
                 f"{results['matched_training_experiment']['overhead_ratio_warm_median']}x; "
-                f"excluding the independent verifier's own process cost "
-                f"({results['matched_training_experiment']['independent_verification_seconds_median']:.4f}s): "
-                f"{results['matched_training_experiment']['overhead_ratio_warm_median_excluding_independent_verification']}x)",
+                f"excluding the ENTIRE independent verification subprocess "
+                f"(process + its verification work; "
+                f"{results['matched_training_experiment']['independent_verification_seconds_median']:.4f}s): "
+                f"{results['matched_training_experiment']['overhead_ratio_warm_median_excluding_the_entire_independent_verification_subprocess']}x)",
                 flush=True)
 
         print("phase: publication over artifact sizes done", flush=True)
@@ -1171,6 +1202,55 @@ def main() -> int:
                 }
         results["publication_by_artifact_mb"] = publication_by_size
 
+        # ---- environmental variation across repeated runs (review 22) -----
+        prior_path = os.path.join(args.output_dir or "", "results.json")
+        prior_summary: dict[str, dict] = {}
+        if args.output_dir and os.path.exists(prior_path):
+            try:
+                with open(prior_path) as f:
+                    prior = json.load(f)
+                for name, block in (prior.get("timings") or {}).items():
+                    prior_summary[name] = {
+                        "median": block.get("median"),
+                        "n": block.get("n"),
+                    }
+                for key, block in (prior.get("concurrency") or {}).items():
+                    prior_summary[f"concurrency_{key}"] = {
+                        "median_throughput": block.get(
+                            "settle_throughput_per_second_median"),
+                        "windows": block.get("windows"),
+                    }
+            except (OSError, ValueError):
+                prior_summary = {}
+        run_variation: dict[str, typing.Any] = {}
+        if prior_summary:
+            for name, prior_block in prior_summary.items():
+                if name.startswith("concurrency_"):
+                    current = None
+                    key = name.split("_", 1)[1]
+                    current = concurrency.get(key, {}).get(
+                        "settle_throughput_per_second_median")
+                else:
+                    current = timings.get(name, {}).get("median")
+                if current is None or prior_block.get("median") is None:
+                    continue
+                try:
+                    prev = float(prior_block["median"])
+                except (TypeError, ValueError):
+                    continue
+                delta = current - prev
+                run_variation[name] = {
+                    "prior_median": round(prev, 6),
+                    "current": round(current, 4) if name.startswith(
+                        "concurrency") else round(current, 6),
+                    "delta": round(delta, 6),
+                    "note":
+                        "cross-run comparison on the same named host; the "
+                        "spread across repeated runs is environmental "
+                        "variation, not a controlled regression experiment",
+                }
+            results["run_variation_vs_prior_commit"] = run_variation
+
         # ---- outputs (credential-free by construction, then asserted) ---------
         out_dir = args.output_dir or tempfile.mkdtemp(prefix="aorva-bench-")
         os.makedirs(out_dir, exist_ok=True)
@@ -1201,6 +1281,10 @@ def main() -> int:
         lines.append(f"- storage: {json.dumps(storage)}")
         for clients in sorted(concurrency):
             lines.append(f"- concurrency {clients}: {json.dumps(concurrency[clients])}")
+        if run_variation:
+            shown_variation = {k: v for k, v in list(run_variation.items())[:8]}
+            lines.append(f"- run variation vs the prior committed run: "
+                         f"{json.dumps(shown_variation)}")
         lines.append("\nAll samples are measured wall-clock seconds of the real "
                      "authenticated interfaces. No settled workload digest or "
                      "protected artifact was touched with administrative SQL.\n")

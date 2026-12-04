@@ -10,7 +10,7 @@ Experimental open-source privacy engineering infrastructure for trustworthy AI. 
 
 Status: design draft. Rust accounting core compiles; 5/5 local unit tests pass (rustc 1.100.1) with clippy and rustfmt clean. No implemented or validated privacy guarantees. Licence: Apache-2.0. AI-assisted planning, subject to maintainer review.
 
-Read [charter](docs/PRODUCT_CHARTER.md), [privacy protocol](specifications/PRIVACY_MODEL.md), [prior art](research/PRIOR_ART.md), [threat model](docs/THREAT_MODEL.md), [acceptance tests](specifications/ACCEPTANCE.md), the [roadmap](docs/ROADMAP_V2.md) and the [accounting completeness note](specifications/ACCOUNTING_COMPLETENESS.md).
+Read [charter](docs/PRODUCT_CHARTER.md), [privacy protocol](specifications/PRIVACY_MODEL.md), [prior art](research/PRIOR_ART.md), [threat model](docs/THREAT_MODEL.md), [acceptance tests](specifications/ACCEPTANCE.md), the [roadmap](docs/ROADMAP_V2.md), the [accounting completeness note](specifications/ACCOUNTING_COMPLETENESS.md), the [claims-to-evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) and the [reproducibility instructions](docs/REPRODUCIBILITY.md).
 
 ## Getting started
 

@@ -96,12 +96,99 @@ pub async fn ensure_registry(pool: &sqlx::PgPool) -> Result<(), String> {
              run_id text NOT NULL REFERENCES test_run_leases(run_id) ON DELETE CASCADE,  
              kind text NOT NULL,  
              name text NOT NULL,  
-             PRIMARY KEY (kind, name))",
+             PRIMARY KEY (kind, name)) 
+         ; 
+         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS oid bigint 
+         ; 
+         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS 
+             state text NOT NULL DEFAULT 'active'",
     )
     .execute(&mut *pool.acquire().await.map_err(|e| e.to_string())?)
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The process-scoped lease keeper (review 22): a daemon thread renews the
+/// fixture's lease every 60 seconds for the COMPLETE test lifecycle; the
+/// FIRST failed renewal sets [LEASE_LOST] and every subsequent resource
+/// operation refuses (heartbeat failure = loss of ownership). The thread is
+/// runtime-agnostic (psql like the exit hooks) and exits with the process.
+pub struct LeaseKeeper {
+    pub run_id: String,
+}
+
+pub static LEASE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static KEEPER: std::sync::OnceLock<LeaseKeeper> = std::sync::OnceLock::new();
+
+pub fn ensure_keeper(admin: &str, run_id: &str) -> &'static LeaseKeeper {
+    KEEPER.get_or_init(|| {
+        let keeper = LeaseKeeper {
+            run_id: run_id.to_string(),
+        };
+        let thread_run = run_id.to_string();
+        let thread_admin = admin.to_string();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let renewed = std::process::Command::new("psql")
+                .arg(&thread_admin)
+                .args(["-v", "ON_ERROR_STOP=1"])
+                .arg(format!(
+                    "UPDATE test_run_leases SET heartbeat_at = now() 
+                         WHERE run_id = '{thread_run}' 
+                           AND ended_at IS NULL 
+                           AND heartbeat_at > now() - make_interval(secs => {LEASE_SECONDS})"
+                ))
+                .output();
+            let ok = match renewed {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    stdout.trim().starts_with("UPDATE 1")
+                }
+                _ => false,
+            };
+            if !ok {
+                LEASE_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!(
+                    "aorva-test-lifecycle: lease renewal FAILED for {thread_run}; \
+                         ownership is lost and further resource use is refused"
+                );
+                return;
+            }
+        });
+        keeper
+    })
+}
+
+/// True while lease renewal still works; false after a heartbeat failure
+/// (the caller must stop creating or using resources).
+pub fn lease_lost() -> bool {
+    LEASE_LOST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Record a resource under the fixture's lease, refusing everything once
+/// lease renewal has failed (review 22: heartbeat failure = loss of
+/// ownership; further resource use stops).
+pub async fn record_resource_guarded(
+    pool: &sqlx::PgPool,
+    _admin: &str,
+    run_id: &str,
+    kind: &str,
+    name: &str,
+) -> Result<(), String> {
+    if lease_lost() {
+        return Err(format!(
+            "refusing {kind} {name}: lease renewal failed; ownership is lost"
+        ));
+    }
+    if let Err(e) = heartbeat(pool, run_id).await {
+        LEASE_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(format!(
+            "heartbeat failed for {run_id}; ownership lost, refusing {kind} {name}: {e}"
+        ));
+    }
+    record_resource(pool, run_id, kind, name).await
 }
 
 /// Register this process's test run; returns the run id.
@@ -143,8 +230,8 @@ pub async fn record_resource(
 ) -> Result<(), String> {
     ensure_registry(pool).await?;
     let inserted: (Option<String>,) = sqlx::query_as(
-        "INSERT INTO test_run_resources(run_id, kind, name) 
-         VALUES ($1, $2, $3) 
+        "INSERT INTO test_run_resources(run_id, kind, name, state) 
+         VALUES ($1, $2, $3, 'provisioning') 
          ON CONFLICT (kind, name) DO UPDATE SET run_id = test_run_resources.run_id 
          RETURNING (SELECT CASE 
              WHEN test_run_resources.run_id = $1 THEN NULL 
@@ -162,6 +249,87 @@ pub async fn record_resource(
             "conflicting ownership for {kind} {name}: belongs to {owner}"
         )),
     }
+}
+
+/// Activate a provisioning entry: bind the resource to its PostgreSQL OID
+/// (review 22) and move it to the `active` state. Called AFTER the resource
+/// exists; the OID is the immutable identity destructive cleanup later
+/// validates.
+pub async fn activate_resource(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    name: &str,
+    oid: i64,
+) -> Result<(), String> {
+    let updated = sqlx::query(
+        "UPDATE test_run_resources SET state = 'active', oid = $3 
+         WHERE kind = $1 AND name = $2",
+    )
+    .bind(kind)
+    .bind(name)
+    .bind(oid)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Err(format!(
+            "cannot activate {kind} {name}: no provisioning entry"
+        ));
+    }
+    Ok(())
+}
+
+/// The live OID of a resource right now (databases and roles both carry
+/// immutable OIDs); None when the resource does not exist.
+pub async fn current_oid(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    name: &str,
+) -> Result<Option<i64>, String> {
+    let oid: Option<Option<i64>> = if kind == "database" {
+        sqlx::query_scalar("SELECT oid::bigint FROM pg_database WHERE datname = $1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        sqlx::query_scalar("SELECT oid::bigint FROM pg_roles WHERE rolname = $1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    Ok(oid.flatten())
+}
+
+/// Activate a just-created fixture resource: bind its live OID (review 22).
+/// Panics on failure: a fixture cannot proceed with an unbound resource.
+pub async fn activate_now(pool: &sqlx::PgPool, kind: &str, name: &str) {
+    let oid = current_oid(pool, kind, name).await.unwrap_or(None);
+    activate_resource(
+        pool,
+        kind,
+        name,
+        oid.expect("fixture resource vanished before activation"),
+    )
+    .await
+    .expect("activation must succeed");
+}
+
+/// The registry's BOUND OID for a resource (None when unbound/unregistered).
+pub async fn current_registry_oid(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    name: &str,
+) -> Result<Option<i64>, String> {
+    let row: Option<(Option<i64>,)> =
+        sqlx::query_as("SELECT oid FROM test_run_resources WHERE kind = $1 AND name = $2")
+            .bind(kind)
+            .bind(name)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(row.and_then(|(o,)| o))
 }
 
 /// Renew the run's lease. Fail-closed: an EXPIRED lease cannot be revived
@@ -203,6 +371,11 @@ pub async fn claim_resource(
     only_unregistered: bool,
 ) -> Result<(), String> {
     ensure_registry(pool).await?;
+    // Bind the claim to the resource's CURRENT OID when it exists (review
+    // 22): an emergency claim of an unregistered resource must record the
+    // identity it verified, and an adoptive claim must refuse an
+    // already-registered OID mismatch.
+    let live_oid_now = current_oid(pool, kind, name).await.unwrap_or(None);
     // Row-level lock on the existing ownership row, if any, so the read of
     // the owner's lease state and the transfer share one serialised path.
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -222,13 +395,14 @@ pub async fn claim_resource(
                 // The adoption contract: only genuinely unregistered
                 // resources.
                 let inserted = sqlx::query(
-                    "INSERT INTO test_run_resources(run_id, kind, name) 
-                     VALUES ($1, $2, $3) 
+                    "INSERT INTO test_run_resources(run_id, kind, name, state, oid) 
+                     VALUES ($1, $2, $3, 'claimed', $4) 
                      ON CONFLICT (kind, name) DO NOTHING",
                 )
                 .bind(claimant_run_id)
                 .bind(kind)
                 .bind(name)
+                .bind(live_oid_now)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -245,14 +419,25 @@ pub async fn claim_resource(
                     "adoption refused: {kind} {name} is already registered"
                 ));
             }
-            // Unowned-but-registered? Impossible by schema; treat as owned
-            // by nobody: claim directly.
-            sqlx::query("DELETE FROM test_run_resources WHERE kind = $1 AND name = $2")
-                .bind(kind)
-                .bind(name)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+            // Unregistered AND not adoption: the emergency claim. Insert
+            // the ownership row bound to the CURRENT OID.
+            let inserted = sqlx::query(
+                "INSERT INTO test_run_resources(run_id, kind, name, state, oid) 
+                 VALUES ($1, $2, $3, 'claimed', $4) 
+                 ON CONFLICT (kind, name) DO NOTHING",
+            )
+            .bind(claimant_run_id)
+            .bind(kind)
+            .bind(name)
+            .bind(live_oid_now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if inserted.rows_affected() == 0 {
+                return Err(format!(
+                    "claim refused: {kind} {name} was taken concurrently"
+                ));
+            }
         }
         Some((Some(owner),)) if owner == claimant_run_id => {
             tx.commit().await.map_err(|e| e.to_string())?;
@@ -284,7 +469,8 @@ pub async fn claim_resource(
                             OR heartbeat_at < now() - make_interval(secs => $2)) 
                      RETURNING 1), 
                  xfer AS ( 
-                     UPDATE test_run_resources SET run_id = $3 
+                     UPDATE test_run_resources 
+                     SET run_id = $3, state = 'claimed' 
                      WHERE kind = $4 AND name = $5 
                      RETURNING 1) 
                  SELECT (SELECT COUNT(*) FROM claim) + (SELECT COUNT(*) FROM xfer)::bigint",
@@ -430,7 +616,76 @@ pub async fn sweep_abandoned_test_databases_ex(
     let claimant = register_run(pool).await?;
     let mut outcomes = Vec::new();
     let mut failures = 0usize;
-    for (name, _oid) in list_test_databases(pool, include_all).await? {
+    for (name, live_oid) in list_test_databases(pool, include_all).await? {
+        // RESOURCE IDENTITY (review 22): a name re-created after a drop
+        // resolves to a DIFFERENT OID; a historical entry must never destroy
+        // the current resource under a reused name. Provisioning entries
+        // carry no OID yet and are never destructive candidates.
+        match sqlx::query_as::<_, (Option<i64>, String)>(
+            "SELECT oid, state FROM test_run_resources WHERE kind = 'database' AND name = $1",
+        )
+        .bind(&name)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(None) => {
+                if !emergency {
+                    outcomes.push(SweepOutcome {
+                        status: SweepStatus::Kept,
+                        database: name,
+                        active_sessions: 0,
+                        dropped: false,
+                        reason: "kept: unregistered (unknown ownership)".into(),
+                    });
+                    continue;
+                }
+                // Emergency claims below; the OID is bound at claim time.
+            }
+            Ok(Some((Some(registered), _state))) if registered != live_oid => {
+                // NAME REUSE: the entry refers to a previous, dropped
+                // resource. Retire the stale entry; never touch the current
+                // database.
+                let _ = sqlx::query(
+                    "DELETE FROM test_run_resources WHERE kind = 'database' AND name = $1",
+                )
+                .bind(&name)
+                .execute(pool)
+                .await;
+                outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
+                    database: name,
+                    active_sessions: 0,
+                    dropped: false,
+                    reason: format!(
+                        "kept: registry referred to OID {registered}, the name now resolves to {live_oid} (stale entry removed)"
+                    ),
+                });
+                continue;
+            }
+            Ok(Some((None, state))) if !emergency => {
+                // Provisioning (or missing OID): not an active resource.
+                outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
+                    database: name,
+                    active_sessions: 0,
+                    dropped: false,
+                    reason: format!("kept: registry state '{state}' (not a bound resource)"),
+                });
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                outcomes.push(SweepOutcome {
+                    status: SweepStatus::Failed,
+                    database: name,
+                    active_sessions: -1,
+                    dropped: false,
+                    reason: format!("resource identity check failed: {e}"),
+                });
+                failures += 1;
+                continue;
+            }
+        }
         let quoted = match safe_identifier(&name) {
             Ok(q) => q,
             Err(e) => {
@@ -564,6 +819,36 @@ pub async fn sweep_abandoned_test_databases_ex(
         }
         // Ordinary mode: a plain quoted DROP, NO FORCE - the drop FAILS if
         // a connection raced in, and the failure is reported as kept.
+        // FINAL IDENTITY VALIDATION (review 22): refuse the drop when the
+        // name now resolves to a different OID (resource-name reuse).
+        let (registered_oid,): (Option<Option<i64>>,) = sqlx::query_as(
+            "SELECT oid FROM test_run_resources WHERE kind = 'database' AND name = $1",
+        )
+        .bind(&name)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if registered_oid.is_some() && registered_oid != Some(Some(live_oid)) {
+            let _ = sqlx::query(
+                "DELETE FROM test_run_resources 
+                 WHERE kind = 'database' AND name = $1 AND oid IS NOT DISTINCT FROM $2",
+            )
+            .bind(&name)
+            .bind(registered_oid)
+            .execute(pool)
+            .await;
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
+                database: name,
+                active_sessions: sessions,
+                dropped: false,
+                reason: format!(
+                    "kept: identity mismatch (registered OID {:?}, live {live_oid}); stale entry removed",
+                    registered_oid
+                ),
+            });
+            continue;
+        }
         let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
         // sqlx's raw_sql runs outside a transaction (DROP DATABASE cannot
         // run in one); the identifier is the grammar-validated quoted name
@@ -574,6 +859,16 @@ pub async fn sweep_abandoned_test_databases_ex(
         let dropped = drop.is_ok();
         if !dropped {
             failures += 1;
+        } else {
+            // ARCHIVE ON SUCCESS (review 22): the registry entry is removed
+            // with the resource, so a reused name never inherits a
+            // historical owner and the registry cannot accumulate rows for
+            // deleted resources.
+            let _ =
+                sqlx::query("DELETE FROM test_run_resources WHERE kind = 'database' AND name = $1")
+                    .bind(&name)
+                    .execute(pool)
+                    .await;
         }
         outcomes.push(SweepOutcome {
             status: if dropped {
@@ -585,7 +880,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             active_sessions: sessions,
             dropped,
             reason: if dropped {
-                "dropped".into()
+                "dropped (registry entry removed)".into()
             } else {
                 format!(
                     "drop failed: {} (kept; nothing was terminated)",
@@ -731,6 +1026,40 @@ async fn roles_sweep(
         // Ordinary mode: plain DROP OWNED in the ADMIN database (it cannot
         // revoke another run's privileges in its own databases) and DROP
         // ROLE - both without FORCE; failures are reported.
+        // RESOURCE IDENTITY (review 22): a re-created role name with a
+        // different OID is never destructible through a historical entry.
+        let live_role_oid = current_oid(pool, "role", &role).await.unwrap_or(None);
+        let registered_role_oid = current_registry_oid(pool, "role", &role)
+            .await
+            .unwrap_or(None);
+        if registered_role_oid.is_some() && registered_role_oid != live_role_oid {
+            let _ = sqlx::query("DELETE FROM test_run_resources WHERE kind = 'role' AND name = $1")
+                .bind(&role)
+                .execute(pool)
+                .await;
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
+                database: format!("role:{role}"),
+                active_sessions: sessions,
+                dropped: false,
+                reason: "kept: registry referred to a different role OID (stale entry removed)"
+                    .to_string(),
+            });
+            continue;
+        }
+        // Roles registered WITHOUT a bound OID (provisioning or legacy
+        // entries) are only destructible in emergency mode after explicit
+        // vouching: bind the current OID at the claim.
+        if registered_role_oid.is_none() && !emergency {
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
+                database: format!("role:{role}"),
+                active_sessions: sessions,
+                dropped: false,
+                reason: "kept: registry entry has no bound OID".into(),
+            });
+            continue;
+        }
         let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
         let drop_owned = sqlx::query(&format!("DROP OWNED BY {quoted} CASCADE"))
             .execute(&mut *conn)

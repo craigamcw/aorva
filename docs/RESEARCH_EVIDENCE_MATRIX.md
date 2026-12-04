@@ -1,0 +1,66 @@
+# Research claims-to-evidence matrix
+
+Status: current as of the review-22 sprint (33 published migrations, model
+state space 752,768 / 4,277,352 / 227,952, mutation battery 10/10, CI green).
+This matrix maps each research claim to the evidence the repository carries.
+Every row states the claim, the enforcement that makes it true, the tests
+that would catch a violation, the measured evidence and the residual trust
+assumptions. No row claims production-grade security assurance: Aorva is a
+research prototype, and all performance figures are exploratory
+single-workload measurements on one host (see
+[reproducibility](REPRODUCIBILITY.md) for the environment and how to
+rerun).
+
+## The properties (P1-P9)
+
+The numbering follows the accounting-completeness working note and the
+formal refinement:
+
+- **P1 safety** - accounted exposure (spent + held) never exceeds the
+  declared domain cap in any reachable state.
+- **P2 freeze closure** - once a domain freezes (an incident), it never
+  unfreezes; no new holds or charges can be created while frozen.
+- **P3 composition** - held and spent are exactly derivable from the workload
+  states (the derived bookkeeping equals the ledger log's composition).
+- **P4 ledger-account consistency** - the independent ledger counters advance
+  per transition and agree with the derived representation in every state.
+- **P5 durable obligation** - a receipt is accepted only atomically with a
+  durable delivery obligation; the outbox is delivered exactly once for
+  every receipt (E+O = 1, never two, never zero).
+- **P6 wrong-ledger refusal** - an obligation is never discharged by any
+  other ledger identity.
+- **P7 retry idempotence** - a delivery retry never re-creates the obligation.
+- **P8 release/publication safety** - no bytes leave controlled storage
+  without: a current single-use permit, an independently verified compliance
+  receipt, the trusted-config verifier root and the artifact bound to the
+  settled digest (P8a-f cover the specific bypasses: eligibility ignored,
+  stale-pass reinstatement, missing binding, repeated releases, egress after
+  revocation).
+- **P9 publication requires current eligibility** - eligibility is re-checked
+  at the egress boundary, so a historical authorisation cannot publish an
+  artifact after a revocation.
+
+## The matrix
+
+| Claim | Implementation enforcement | Tests that would catch a violation | Measured evidence | Residual trust assumptions |
+| --- | --- | --- | --- | --- |
+| Accounting is complete: no privacy-consuming execution escapes the budget | `transition_job` (SQL definer) is the only charge path; the domain lock orders every writer (A2); CHECK constraints cap the domain | `proofs/check_model.py` P1/P2 over the full reachable space; reserve/release/abort integration tests in `crates/aorva-store/tests/store.rs` | 92 green workspace tests; the model checker reproduces 752768/4277352/227952 in CI every push | PostgreSQL serialisation and crash semantics (A1); the operator decides uncertain charges (A5) |
+| Accounting survives crashes and concurrency | Authoritative SQL boundary; advisory lock ordering (maintenance -> domain -> job) everywhere; outbox exactly-once (P5-P7) | Killed-session determinism test; the outbox model assertions P5-P7; deadlock-interleaving integration test (review 18) | 10/10 mutation battery (each broken variant of the transition is caught by its named property) | The database's transactional guarantees; the operator key is trusted config, never request data |
+| Execution authorisation binds a real workload to a pre-charged reservation | Reserve -> operator-signed start token -> bind (atomic at start) -> worker-signed evidence -> verified reconcile; claims must cover the reservation | `start_rejects_claims_that_do_not_cover_the_reservation`, `signed_evidence_chain_binds_run_to_reservation`, token/adversarial tests (mismatched config, foreign job, rogue worker key, expired token) | The committed benchmark evidence carries the full chain per workload (reserve, bind, reconcile, receipt) | The operator start key and the verifier key come from trusted configuration; a malicious worker can only fail closed |
+| Privacy accounting evidence faithfully describes the actual training | Evidence derives from the ACTUAL Opacus result (steps, sample rate, accountant estimate); epsilon re-derived independently; reconciled bound <= reservation sized by a pre-authorisation recomputation | The training experiment asserts the result matches the declared configuration; `verify_evidence.py` FAIL stops the benchmark | The committed research JSON records per-run: accountant epsilon 4.152671, recomputed epsilon, epsilon_fixed 4152670905, delta 1e-5, steps 20, sample rate 0.05, verifier VERDICT: PASS | The worker environment itself (a malicious worker could still misreport steps AFTER training: detection is evidence verification, not provenance); Opacus' RDP accountant correctness |
+| Compliance receipts are independently verifiable, once | The verifier signs a structured receipt over the authenticated evidence digest; the store anchors the verifier key in configuration; replay is rejected by receipt hash | Receipt-trust-root tests; unsigned/oversigned/foreign-verifier refusals in the store suite | The training experiment consumes the verifier-emitted receipt through the same boundary | The verifier's key material; timestamp monotonicity |
+| Publication is controlled and revocable (P8, P9) | Registration (definer, bytes must hash the settled digest) -> authorisation (authenticator) -> single-use permit -> egress (egress identity) -> confirmation; every revocation re-checks current eligibility | Negative controls: substituted artifact refused (asserted reason); revoked receipt blocks egress with a specific rejection; the post-state asserted (no disclosure row, permit unconsumed) | Committed control latencies with the exact refusal reasons in `benchmarks/results/research/results.json` | The trusted services (authenticator, egress) hold their keys; disclosure durability after the service confirms delivery is reported, not witnessed (delivery acknowledgement is service-reported) |
+| Receipts are committed to a transparency ledger with signed checkpoints | Receipt -> durable obligation -> ledger append (exactly once) -> signed checkpoint (operator key from trusted config); one accepted root | The ledger integration suite (37 tests) incl. checkpoint consistency and inclusion proofs; RFC 9162-style range verification in `crates/aorva-ledger/src/proofs.rs` | The committed study runs record 1,100 committed receipt events at ~594 B/event | The ledger operator key; checkpoint witnessing by an EXTERNAL party is NOT yet implemented (external checkpoint witnessing: none) |
+| The resource-lifecycle tooling cannot destroy a live test's resources | Registry with OID binding + provisioning/claimed states; ownership precedes visibility; claims are atomic, expire on PostgreSQL's clock, cannot be revived; identity re-validated immediately before any destructive statement | `cleanup_respects_ownership_and_liveness`, `cleanup_cli_read_only_and_adopt_contract`, `expired_lease_cannot_be_revived_and_claim_is_atomic`, `resource_identity_reuse_and_concurrent_claims` drive the ACTUAL cleanup binary | The committed runs leave zero leftover test databases; the sweep reports every failure | The operator invoking emergency mode has vouched; the shared cluster's admin URL is trusted |
+| Performance: the protected protocol's overhead around real training | The full lifecycle (reserve, authorise, training, reconcile, receipt, ledger, acceptance, registration, publication) measured against identical training alone | Raw observation labels + clean-tree provenance assertion in every research run | Warm-median baseline 0.2090 s vs complete protected 5.2717 s (25.22x); excluding the ENTIRE independent verification subprocess 2.5897x; three warm pairs: EXPLORATORY, not generalisable to larger models (see the paper's limitations) | Single-host, single-database environment; the verifier subprocess cost includes a cold python/torch import (~4.7 s) |
+| Concurrency correctness | The authoritative boundary serialises writers; the model abstracts concurrent transitions | `concurrent_reservations_never_overspend`, `concurrent_receipts_cannot_supersede_decisions` | Sustained windows: 4.69/14.61/18.99 settled workloads per second at 1/4/16 clients with reported spread | The tunnel-based cluster's environmental variation dominates run-to-run differences (recorded across runs) |
+
+## What the matrix does NOT claim
+
+- No claim of execution provenance: Aorva evidence authenticates WHAT the
+  worker reported and verifies its accounting, but nothing here witnesses
+  where the computation ran.
+- No claim of production-grade security: no external audit, no hardened
+  deployment, no external checkpoint witnessing yet.
+- No claim of generalised training overhead: three warm pairs of a 20-step
+  synthetic task bound nothing about larger models.

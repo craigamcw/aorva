@@ -44,13 +44,20 @@ async fn fixture_register_database(admin: &str, name: &str) {
         sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
     {
         // ONE process-scoped run lease for the whole integration suite
-        // (review 21): it registers once on first use, stays alive with a
-        // heartbeat for the FULL test lifecycle, and is terminated only by
-        // the exit hook AFTER the tracked databases are dropped - never
-        // "ended" while the tests still run. Conflicting ownership is
-        // refused, never transferred.
+        // (review 21): it registers once on first use and is terminated
+        // only by the exit hook AFTER the tracked databases are dropped.
+        // The daemon keeper (review 22) renews the lease every 60 seconds
+        // for the FULL test lifecycle; a failed heartbeat is loss of
+        // ownership and stops all further fixture resource use.
         let run = fixture_run_lease(&admin_pool).await;
-        let _ = aorva_store::test_resources::heartbeat(&admin_pool, &run).await;
+        let keeper = aorva_store::test_resources::ensure_keeper(admin, &run);
+        let _ = keeper;
+        if aorva_store::test_resources::lease_lost() {
+            panic!("lease renewal failed: ownership is lost; refusing further resource use");
+        }
+        if let Err(e) = aorva_store::test_resources::heartbeat(&admin_pool, &run).await {
+            panic!("heartbeat failed; ownership lost (review 22): {e}");
+        }
         match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
             .await
         {
