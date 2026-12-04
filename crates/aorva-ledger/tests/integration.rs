@@ -158,16 +158,14 @@ fn fixture_run_id() -> &'static std::sync::Mutex<String> {
 /// The integration fixture's process-scoped run lease: registered ONCE per
 /// process, renewed on every record, terminated only by the exit hook.
 async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
-    use std::sync::OnceLock;
-    static RUN: OnceLock<String> = OnceLock::new();
-    if let Some(r) = RUN.get() {
-        return r.clone();
-    }
-    let run = aorva_store::test_resources::register_run(pool)
-        .await
-        .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
-    let _ = RUN.set(run.clone());
-    run
+    static RUN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    RUN.get_or_init(|| async {
+        aorva_store::test_resources::register_run(pool)
+            .await
+            .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"))
+    })
+    .await
+    .clone()
 }
 
 fn test_databases() -> &'static std::sync::Mutex<Vec<String>> {
