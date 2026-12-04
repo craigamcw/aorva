@@ -1,22 +1,22 @@
 # Aorva evaluation (smoke)
 
-- commit `dbaf775bf286`; rustc 1.100.1 (20ddd0171 2026-11-25); PostgreSQL 16.4
-- startup baseline: {"n": 12, "median": 0.003281, "min": 0.002752, "max": 0.003814, "mean": 0.003235, "p95": 0.003542, "p95_note": "exploratory: a percentile from a small within-block sample", "p99": null, "tail_note": "p99 requires n >= 20 (n=12)"}
-- **cli_startup_baseline**: {"n": 12, "median": 0.003281, "mean": 0.003235, "p95": 0.003542, "tail_note": "p99 requires n >= 20 (n=12)"}
-- **reserve**: {"n": 75, "median": 0.01562, "mean": 0.0159, "p95": 0.020997, "p99": 0.02122, "median_net_of_startup": 0.012339}
-- **bind**: {"n": 75, "median": 0.015282, "mean": 0.015655, "p95": 0.019028, "p99": 0.022508, "median_net_of_startup": 0.012001}
-- **reconcile**: {"n": 75, "median": 0.022708, "mean": 0.023492, "p95": 0.029893, "p99": 0.031692, "median_net_of_startup": 0.019427}
-- **receipt**: {"n": 75, "median": 0.017551, "mean": 0.017805, "p95": 0.021457, "p99": 0.02582, "median_net_of_startup": 0.01427}
-- **ledger_commit**: {"n": 75, "median": 0.026446, "mean": 0.02741, "p95": 0.03378, "p99": 0.039557, "median_net_of_startup": 0.023165}
-- **ledger_checkpoint**: {"n": 75, "median": 0.017846, "mean": 0.018492, "p95": 0.023559, "p99": 0.027788, "median_net_of_startup": 0.014565}
-- **accounting_chain_e2e**: {"n": 8, "median": 0.13891, "mean": 0.149607, "p95": 0.181713, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.135629}
-- **register**: {"n": 8, "median": 0.208798, "mean": 0.165916, "p95": 0.232635, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.205517}
-- **authorise**: {"n": 8, "median": 0.035, "mean": 0.035316, "p95": 0.04354, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.031719}
-- **egress**: {"n": 8, "median": 0.044975, "mean": 0.040969, "p95": 0.051969, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.041694}
-- **confirm**: {"n": 8, "median": 0.013387, "mean": 0.013556, "p95": 0.015794, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.010106}
-- control: {"case": "substituted artifact registration", "refused": true, "seconds": 0.015452, "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE", "asserted": true}
-- control: {"case": "revoked receipt blocks egress", "refused": true, "asserted": true, "asserted_reason": "receipt CHANGED since the permit was issued", "seconds": 0.014335, "reason_tail": "aorva_ledger_cli error: Sql(\"error returned from database: disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued\")", "disclosure_records": 0, "permit_state": "consumed=false"}
-- storage: {"ledger_events": 131072, "ledger_checkpoints": 106496, "ledger_outbox": 32768, "committed_receipts": 80, "ledger_events_row_bytes_total": 47224, "bytes_per_receipt": 590.3}
-- concurrency 1: {"clients": 1, "window_seconds": 4, "windows": [7.6351, 7.328], "settle_throughput_per_second_median": 7.4816, "throughput_variability_per_second": {"min": 7.328, "max": 7.6351}, "completed": 61, "errors": 0}
+- commit `03f0815e16cb`; rustc 1.100.1 (20ddd0171 2026-11-25); PostgreSQL 16.4
+- startup baseline: {"n": 12, "median": 0.005451, "min": 0.004819, "max": 0.007125, "mean": 0.005626, "p95": 0.0064, "p95_note": "exploratory: a percentile from a small within-block sample", "p99": null, "tail_note": "p99 requires n >= 20 (n=12)"}
+- **cli_startup_baseline**: {"n": 12, "median": 0.005451, "mean": 0.005626, "p95": 0.0064, "tail_note": "p99 requires n >= 20 (n=12)"}
+- **reserve**: {"n": 52, "median": 0.025773, "mean": 0.026047, "p95": 0.031175, "p99": 0.033394, "median_net_of_startup": 0.020322}
+- **bind**: {"n": 52, "median": 0.026248, "mean": 0.026068, "p95": 0.031147, "p99": 0.034827, "median_net_of_startup": 0.020797}
+- **reconcile**: {"n": 52, "median": 0.038107, "mean": 0.038194, "p95": 0.044956, "p99": 0.047751, "median_net_of_startup": 0.032656}
+- **receipt**: {"n": 52, "median": 0.028969, "mean": 0.030033, "p95": 0.036418, "p99": 0.03882, "median_net_of_startup": 0.023518}
+- **ledger_commit**: {"n": 52, "median": 0.045013, "mean": 0.045903, "p95": 0.054317, "p99": 0.062776, "median_net_of_startup": 0.039562}
+- **ledger_checkpoint**: {"n": 52, "median": 0.030001, "mean": 0.029843, "p95": 0.034144, "p99": 0.038519, "median_net_of_startup": 0.02455}
+- **accounting_chain_e2e**: {"n": 8, "median": 0.23655, "mean": 0.235199, "p95": 0.266176, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.231099}
+- **register**: {"n": 8, "median": 0.361166, "mean": 0.291689, "p95": 0.434307, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.355715}
+- **authorise**: {"n": 8, "median": 0.060683, "mean": 0.062337, "p95": 0.079404, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.055232}
+- **egress**: {"n": 8, "median": 0.070735, "mean": 0.068872, "p95": 0.096934, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.065284}
+- **confirm**: {"n": 8, "median": 0.023679, "mean": 0.023382, "p95": 0.027172, "tail_note": "p99 requires n >= 20 (n=8)", "median_net_of_startup": 0.018228}
+- control: {"case": "substituted artifact registration", "refused": true, "seconds": 0.028314, "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE", "asserted": true}
+- control: {"case": "revoked receipt blocks egress", "refused": true, "asserted": true, "asserted_reason": "receipt CHANGED since the permit was issued", "seconds": 0.022793, "reason_tail": "aorva_ledger_cli error: Sql(\"error returned from database: disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued\")", "disclosure_records": 0, "permit_state": "consumed=false"}
+- storage: {"ledger_events": 114688, "ledger_checkpoints": 90112, "ledger_outbox": 32768, "committed_receipts": 57, "ledger_events_row_bytes_total": 33516, "bytes_per_receipt": 588.0}
+- concurrency 1: {"clients": 1, "window_seconds": 4, "windows": [4.5994, 4.5287], "settle_throughput_per_second_median": 4.564, "throughput_variability_per_second": {"min": 4.5287, "max": 4.5994}, "completed": 38, "errors": 0}
 
 All samples are measured wall-clock seconds of the real authenticated interfaces. No settled workload digest or protected artifact was touched with administrative SQL.
