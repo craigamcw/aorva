@@ -28,9 +28,9 @@
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "postgresql": "psql (PostgreSQL) 18.6",
-    "git_commit_sha": "03f0815e16cb763348d678d2d15664b4cce6a963",
+    "git_commit_sha": "076ee9aee4e6816a2e9e96f027e0a04c296752f8",
     "source_snapshot": {
-      "git_commit_sha": "03f0815e16cb763348d678d2d15664b4cce6a963"
+      "git_commit_sha": "076ee9aee4e6816a2e9e96f027e0a04c296752f8"
     },
     "postgresql_server_version": "16.4",
     "postgresql_settings": {
@@ -39,11 +39,24 @@
       "fsync": "on"
     }
   },
+  "service_identities": {
+    "reserve": "application identity",
+    "bind": "application identity",
+    "reconcile": "verification identity",
+    "receipt": "verification identity",
+    "ledger_commit": "verification identity",
+    "ledger_checkpoint": "verification identity",
+    "ledger_designate": "administrative operator (one-off designation)",
+    "register": "controlled publication identity",
+    "authorise": "authenticator identity",
+    "egress": "controlled egress identity",
+    "confirm": "controlled egress identity"
+  },
   "negative_controls": [
     {
       "case": "substituted artifact registration",
       "refused": true,
-      "seconds": 0.028314,
+      "seconds": 0.029264,
       "reason_tail": "registration refused: the submitted bytes do NOT hash to the authoritative workload artifact digest (unbound artifact)\nCONTEXT:  PL/pgSQL function register_model_checkpoint(text,text) line 17 at RAISE",
       "asserted": true
     },
@@ -52,13 +65,13 @@
       "refused": true,
       "asserted": true,
       "asserted_reason": "receipt CHANGED since the permit was issued",
-      "seconds": 0.022793,
+      "seconds": 0.026942,
       "reason_tail": "aorva_ledger_cli error: Sql(\"error returned from database: disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued\")",
       "disclosure_records": 0,
       "permit_state": "consumed=false"
     }
   ],
-  "preflight_existing_test_databases": "432",
+  "preflight_existing_test_databases": "34",
   "matched_training_experiment": {
     "kind": "actual-opacus-training-comparison",
     "definition": "protected = reservation + authorisation + THE TRAINING ITSELF + reconciliation + receipt + ledger commit + checkpoint + acceptance + registration + authorisation + egress + confirmation; baseline = the identical training alone",
@@ -66,24 +79,25 @@
     "pairs": [
       {
         "cold_start": true,
-        "baseline_seconds": 4.186469,
-        "protected_seconds": 8.519205,
-        "independent_verification_seconds": 7.648681,
+        "baseline_seconds": 4.823615,
+        "protected_seconds": 8.512866,
+        "independent_verification_seconds": 7.583662,
         "artifact_bytes": 2653
       },
       {
         "cold_start": false,
-        "baseline_seconds": 0.270758,
-        "protected_seconds": 8.290684,
-        "independent_verification_seconds": 7.475891,
+        "baseline_seconds": 0.23875,
+        "protected_seconds": 8.228926,
+        "independent_verification_seconds": 7.504345,
         "artifact_bytes": 2653
       }
     ],
-    "warm_baseline_seconds_median": 0.270758,
-    "warm_protected_seconds_median": 8.290684,
-    "overhead_ratio_warm_median": 30.6203,
-    "overhead_ratio_warm_median_excluding_independent_verification": 3.0093,
-    "independent_verification_seconds_median": 7.475891,
+    "warm_baseline_seconds_median": 0.23875,
+    "warm_protected_seconds_median": 8.228926,
+    "overhead_ratio_warm_median": 34.4667,
+    "overhead_ratio_warm_median_excluding_the_entire_independent_verification_subprocess": 3.0349,
+    "exclusion_scope_note": "the second ratio removes the ENTIRE independent verification subprocess (a fresh python process: its startup AND its verification work: signature checks, the epsilon recomputation, the receipt signing). It is not the expected overhead of a future resident verifier, which would still perform that work; it is the measured cost of the remaining lifecycle only.",
+    "independent_verification_seconds_median": 7.504345,
     "evidence_fidelity": {
       "accounting_source": "the signed evidence and the reconciled bounds derive from the ACTUAL Opacus training result (the accountant's estimate and an independent recomputed epsilon); no accounting figure is hardcoded",
       "independent_verifier_report": [
@@ -101,18 +115,18 @@
           "delta_fixed": 10000000000000,
           "independent_verifier": "verify_evidence.py",
           "independent_verdict": "VERDICT: PASS",
-          "training_seconds": 0.225414,
-          "independent_verification_seconds": 7.648681,
+          "training_seconds": 0.300637,
+          "independent_verification_seconds": 7.583662,
           "component_timings_seconds": {
-            "reserve": 0.02711,
-            "bind": 0.021194,
-            "reconcile": 0.038372,
-            "receipt": 0.035199,
-            "ledger_commit": 0.048358,
-            "ledger_checkpoint": 0.031662
+            "reserve": 0.023796,
+            "bind": 0.026853,
+            "reconcile": 0.030475,
+            "receipt": 0.032693,
+            "ledger_commit": 0.046944,
+            "ledger_checkpoint": 0.025561
           },
-          "baseline_seconds": 4.186469,
-          "protected_lifecycle_seconds": 8.519205,
+          "baseline_seconds": 4.823615,
+          "protected_lifecycle_seconds": 8.512866,
           "cold_start": true
         },
         {
@@ -129,18 +143,18 @@
           "delta_fixed": 10000000000000,
           "independent_verifier": "verify_evidence.py",
           "independent_verdict": "VERDICT: PASS",
-          "training_seconds": 0.267956,
-          "independent_verification_seconds": 7.475891,
+          "training_seconds": 0.226623,
+          "independent_verification_seconds": 7.504345,
           "component_timings_seconds": {
-            "reserve": 0.029506,
-            "bind": 0.028704,
-            "reconcile": 0.047169,
-            "receipt": 0.035177,
-            "ledger_commit": 0.045778,
-            "ledger_checkpoint": 0.026012
+            "reserve": 0.023208,
+            "bind": 0.024619,
+            "reconcile": 0.03704,
+            "receipt": 0.029699,
+            "ledger_commit": 0.046005,
+            "ledger_checkpoint": 0.030034
           },
-          "baseline_seconds": 0.270758,
-          "protected_lifecycle_seconds": 8.290684,
+          "baseline_seconds": 0.23875,
+          "protected_lifecycle_seconds": 8.228926,
           "cold_start": false
         }
       ]
@@ -148,12 +162,12 @@
     "uncertainty": {
       "warm_pairs_n": 1,
       "baseline_spread_seconds": [
-        0.270758,
-        0.270758
+        0.23875,
+        0.23875
       ],
       "protected_spread_seconds": [
-        8.290684,
-        8.290684
+        8.228926,
+        8.228926
       ]
     },
     "sample_size_note": "three warm pairs: an exploratory result (useful for the protocol-scale comparison; NOT generalisable to larger models or longer training runs)"
@@ -163,15 +177,15 @@
       "clients": 1,
       "window_seconds": 4,
       "windows": [
-        4.5994,
-        4.5287
+        4.5554,
+        4.4095
       ],
-      "settle_throughput_per_second_median": 4.564,
+      "settle_throughput_per_second_median": 4.4825,
       "throughput_variability_per_second": {
-        "min": 4.5287,
-        "max": 4.5994
+        "min": 4.4095,
+        "max": 4.5554
       },
-      "completed": 38,
+      "completed": 37,
       "errors": 0
     }
   },
@@ -179,162 +193,162 @@
     "ledger_events": 114688,
     "ledger_checkpoints": 90112,
     "ledger_outbox": 32768,
-    "committed_receipts": 57,
-    "ledger_events_row_bytes_total": 33516,
-    "bytes_per_receipt": 588.0
+    "committed_receipts": 56,
+    "ledger_events_row_bytes_total": 32920,
+    "bytes_per_receipt": 587.9
   },
   "timings": {
     "cli_startup_baseline": {
       "n": 12,
-      "median": 0.005451,
-      "min": 0.004819,
-      "max": 0.007125,
-      "mean": 0.005626,
-      "p95": 0.0064,
+      "median": 0.006507,
+      "min": 0.00546,
+      "max": 0.007695,
+      "mean": 0.006541,
+      "p95": 0.007574,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=12)"
     },
     "reserve": {
-      "n": 52,
-      "median": 0.025773,
-      "min": 0.020662,
-      "max": 0.034263,
-      "mean": 0.026047,
-      "p95": 0.031175,
+      "n": 51,
+      "median": 0.026148,
+      "min": 0.018502,
+      "max": 0.032646,
+      "mean": 0.025947,
+      "p95": 0.02918,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.033394,
+      "p99": 0.032646,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.020322
+      "median_net_of_startup": 0.019641
     },
     "bind": {
-      "n": 52,
-      "median": 0.026248,
-      "min": 0.020663,
-      "max": 0.034887,
-      "mean": 0.026068,
-      "p95": 0.031147,
+      "n": 51,
+      "median": 0.026325,
+      "min": 0.018515,
+      "max": 0.03119,
+      "mean": 0.026438,
+      "p95": 0.031091,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.034827,
+      "p99": 0.03119,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.020797
+      "median_net_of_startup": 0.019818
     },
     "reconcile": {
-      "n": 52,
-      "median": 0.038107,
-      "min": 0.027254,
-      "max": 0.049776,
-      "mean": 0.038194,
-      "p95": 0.044956,
+      "n": 51,
+      "median": 0.039301,
+      "min": 0.032705,
+      "max": 0.045136,
+      "mean": 0.039407,
+      "p95": 0.044583,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.047751,
+      "p99": 0.045136,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.032656
+      "median_net_of_startup": 0.032794
     },
     "receipt": {
-      "n": 52,
-      "median": 0.028969,
-      "min": 0.021712,
-      "max": 0.041054,
-      "mean": 0.030033,
-      "p95": 0.036418,
+      "n": 51,
+      "median": 0.029617,
+      "min": 0.023288,
+      "max": 0.037175,
+      "mean": 0.029961,
+      "p95": 0.035245,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.03882,
+      "p99": 0.037175,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.023518
+      "median_net_of_startup": 0.02311
     },
     "ledger_commit": {
-      "n": 52,
-      "median": 0.045013,
-      "min": 0.036816,
-      "max": 0.069407,
-      "mean": 0.045903,
-      "p95": 0.054317,
+      "n": 51,
+      "median": 0.045451,
+      "min": 0.032749,
+      "max": 0.054507,
+      "mean": 0.045089,
+      "p95": 0.051456,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.062776,
+      "p99": 0.054507,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.039562
+      "median_net_of_startup": 0.038944
     },
     "ledger_checkpoint": {
-      "n": 52,
-      "median": 0.030001,
-      "min": 0.024589,
-      "max": 0.040983,
-      "mean": 0.029843,
-      "p95": 0.034144,
+      "n": 51,
+      "median": 0.030255,
+      "min": 0.01913,
+      "max": 0.035141,
+      "mean": 0.02986,
+      "p95": 0.034076,
       "p95_note": "exploratory: a percentile from a small within-block sample",
-      "p99": 0.038519,
+      "p99": 0.035141,
       "p99_note": "exploratory: a p99 from this many observations is highly variable across reruns",
-      "median_net_of_startup": 0.02455
+      "median_net_of_startup": 0.023748
     },
     "accounting_chain_e2e": {
       "n": 8,
-      "median": 0.23655,
-      "min": 0.20569,
-      "max": 0.266176,
-      "mean": 0.235199,
-      "p95": 0.266176,
+      "median": 0.224629,
+      "min": 0.192201,
+      "max": 0.246113,
+      "mean": 0.21945,
+      "p95": 0.246113,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=8)",
-      "median_net_of_startup": 0.231099
+      "median_net_of_startup": 0.218122
     },
     "register": {
       "n": 8,
-      "median": 0.361166,
-      "min": 0.024975,
-      "max": 0.434307,
-      "mean": 0.291689,
-      "p95": 0.434307,
+      "median": 0.360158,
+      "min": 0.02669,
+      "max": 0.412777,
+      "mean": 0.285993,
+      "p95": 0.412777,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=8)",
-      "median_net_of_startup": 0.355715
+      "median_net_of_startup": 0.353651
     },
     "authorise": {
       "n": 8,
-      "median": 0.060683,
-      "min": 0.049562,
-      "max": 0.079404,
-      "mean": 0.062337,
-      "p95": 0.079404,
+      "median": 0.062698,
+      "min": 0.052426,
+      "max": 0.07599,
+      "mean": 0.062898,
+      "p95": 0.07599,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=8)",
-      "median_net_of_startup": 0.055232
+      "median_net_of_startup": 0.056191
     },
     "egress": {
       "n": 8,
-      "median": 0.070735,
-      "min": 0.03337,
-      "max": 0.096934,
-      "mean": 0.068872,
-      "p95": 0.096934,
+      "median": 0.081071,
+      "min": 0.031629,
+      "max": 0.103643,
+      "mean": 0.074112,
+      "p95": 0.103643,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=8)",
-      "median_net_of_startup": 0.065284
+      "median_net_of_startup": 0.074564
     },
     "confirm": {
       "n": 8,
-      "median": 0.023679,
-      "min": 0.019556,
-      "max": 0.027172,
-      "mean": 0.023382,
-      "p95": 0.027172,
+      "median": 0.02392,
+      "min": 0.018611,
+      "max": 0.02745,
+      "mean": 0.023773,
+      "p95": 0.02745,
       "p95_note": "exploratory: a percentile from a small within-block sample",
       "p99": null,
       "tail_note": "p99 requires n >= 20 (n=8)",
-      "median_net_of_startup": 0.018228
+      "median_net_of_startup": 0.017413
     }
   },
   "cli_startup_baseline": {
     "n": 12,
-    "median": 0.005451,
-    "min": 0.004819,
-    "max": 0.007125,
-    "mean": 0.005626,
-    "p95": 0.0064,
+    "median": 0.006507,
+    "min": 0.00546,
+    "max": 0.007695,
+    "mean": 0.006541,
+    "p95": 0.007574,
     "p95_note": "exploratory: a percentile from a small within-block sample",
     "p99": null,
     "tail_note": "p99 requires n >= 20 (n=12)"
@@ -346,7 +360,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.031175
+      "seconds": 0.025622,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -354,7 +369,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.031147
+      "seconds": 0.027581,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -362,7 +378,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.046976
+      "seconds": 0.037232,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -370,7 +387,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.036343
+      "seconds": 0.0351,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -378,7 +396,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.054317
+      "seconds": 0.045503,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -386,7 +405,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.034201
+      "seconds": 0.030094,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -394,7 +414,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.033394
+      "seconds": 0.02918,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -402,7 +423,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.028671
+      "seconds": 0.024751,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -410,7 +432,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.049776
+      "seconds": 0.036155,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -418,7 +441,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.033491
+      "seconds": 0.026753,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -426,7 +450,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.051001
+      "seconds": 0.032749,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -434,7 +459,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.032236
+      "seconds": 0.020587,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -442,7 +468,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.030261
+      "seconds": 0.022109,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -450,7 +477,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.028647
+      "seconds": 0.018515,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -458,7 +486,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.042462
+      "seconds": 0.035247,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -466,7 +495,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.031223
+      "seconds": 0.024512,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -474,7 +504,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.052708
+      "seconds": 0.039,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -482,7 +513,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.030559
+      "seconds": 0.029611,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -490,7 +522,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.025572
+      "seconds": 0.023086,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -498,7 +531,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.029183
+      "seconds": 0.028582,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -506,7 +540,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.041534
+      "seconds": 0.03556,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -514,7 +549,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.032653
+      "seconds": 0.02782,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -522,7 +558,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.05209
+      "seconds": 0.041638,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -530,7 +567,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.03045
+      "seconds": 0.028732,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -538,7 +576,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.025686
+      "seconds": 0.022302,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -546,7 +585,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.02708
+      "seconds": 0.024096,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -554,7 +594,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.036406
+      "seconds": 0.041899,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -562,7 +603,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.031225
+      "seconds": 0.029533,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -570,7 +612,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.047933
+      "seconds": 0.051265,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -578,7 +621,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.02968
+      "seconds": 0.034076,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -586,7 +630,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.025829
+      "seconds": 0.028019,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -594,7 +639,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.024073
+      "seconds": 0.030334,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -602,7 +648,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.034774
+      "seconds": 0.040133,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -610,7 +657,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.029575
+      "seconds": 0.026144,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -618,7 +666,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.040037
+      "seconds": 0.045743,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -626,7 +675,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.024903
+      "seconds": 0.02687,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -634,7 +684,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.026429
+      "seconds": 0.028139,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -642,7 +693,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.021291
+      "seconds": 0.022903,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -650,7 +702,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.034305
+      "seconds": 0.038633,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -658,7 +711,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.029944
+      "seconds": 0.024837,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -666,7 +720,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.044251
+      "seconds": 0.048023,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -674,7 +729,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.032052
+      "seconds": 0.034515,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -682,7 +738,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.026882
+      "seconds": 0.029594,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -690,7 +747,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.025683
+      "seconds": 0.029963,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -698,7 +756,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.040987
+      "seconds": 0.039629,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -706,7 +765,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.035283
+      "seconds": 0.037175,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -714,7 +774,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.048101
+      "seconds": 0.04844,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -722,7 +783,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.030068
+      "seconds": 0.031858,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -730,7 +792,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.029886
+      "seconds": 0.027421,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -738,7 +801,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.025332
+      "seconds": 0.027931,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -746,7 +810,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.042382
+      "seconds": 0.041919,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -754,7 +819,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.028679
+      "seconds": 0.035804,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -762,7 +828,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.046579
+      "seconds": 0.049717,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -770,7 +837,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.030312
+      "seconds": 0.035141,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -778,7 +846,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.342806
+      "seconds": 0.412777,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -786,7 +855,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.059671
+      "seconds": 0.069175,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -794,7 +864,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.072089
+      "seconds": 0.094868,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -802,7 +873,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.023088
+      "seconds": 0.027133,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -810,7 +882,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.02894
+      "seconds": 0.032646,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -818,7 +891,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.028456
+      "seconds": 0.03119,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -826,7 +900,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.03766
+      "seconds": 0.044583,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -834,7 +909,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.028386
+      "seconds": 0.034951,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -842,7 +918,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.045157
+      "seconds": 0.046361,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -850,7 +927,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.028046
+      "seconds": 0.01913,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -858,7 +936,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.370233
+      "seconds": 0.351845,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -866,7 +945,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.061309
+      "seconds": 0.07599,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -874,7 +954,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.06938
+      "seconds": 0.088308,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -882,7 +963,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.01965
+      "seconds": 0.025917,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -890,7 +972,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.022067
+      "seconds": 0.025031,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -898,7 +981,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.02432
+      "seconds": 0.025712,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -906,7 +990,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.038177
+      "seconds": 0.045129,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -914,7 +999,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.028804
+      "seconds": 0.029754,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -922,7 +1008,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.040271
+      "seconds": 0.050765,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -930,7 +1017,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.025997
+      "seconds": 0.033447,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -938,7 +1026,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.381992
+      "seconds": 0.386118,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -946,7 +1035,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.060058
+      "seconds": 0.065769,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -954,7 +1044,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.069177
+      "seconds": 0.081235,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -962,7 +1053,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.026205
+      "seconds": 0.026736,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -970,7 +1062,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.025875
+      "seconds": 0.027596,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -978,7 +1071,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.027592
+      "seconds": 0.030508,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -986,7 +1080,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.039529
+      "seconds": 0.044447,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -994,7 +1089,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.028044
+      "seconds": 0.033301,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1002,7 +1098,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.04726
+      "seconds": 0.054507,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1010,7 +1107,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.02995
+      "seconds": 0.032714,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -1018,7 +1116,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.352099
+      "seconds": 0.387408,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -1026,7 +1125,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.069235
+      "seconds": 0.072644,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -1034,7 +1134,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.092397
+      "seconds": 0.103643,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -1042,7 +1143,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.027172
+      "seconds": 0.021923,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -1050,7 +1152,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.029595
+      "seconds": 0.025637,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1058,7 +1161,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.034827
+      "seconds": 0.025573,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1066,7 +1170,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.044956
+      "seconds": 0.04169,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1074,7 +1179,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.041054
+      "seconds": 0.027396,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1082,7 +1188,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.059984
+      "seconds": 0.043582,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1090,7 +1197,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.038519
+      "seconds": 0.02722,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -1098,7 +1206,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.434307
+      "seconds": 0.324301,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -1106,7 +1215,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.065785
+      "seconds": 0.054433,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -1114,7 +1224,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.096934
+      "seconds": 0.080907,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -1122,7 +1233,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.025436
+      "seconds": 0.02745,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -1130,7 +1242,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.026008
+      "seconds": 0.026318,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1138,7 +1251,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.025531
+      "seconds": 0.028465,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1146,7 +1260,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.037847
+      "seconds": 0.03514,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1154,7 +1269,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.032405
+      "seconds": 0.030848,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1162,7 +1278,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.041714
+      "seconds": 0.042202,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1170,7 +1287,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.032914
+      "seconds": 0.031227,
+      "service_identity": "verification identity"
     },
     {
       "operation": "register",
@@ -1178,7 +1296,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.396282
+      "seconds": 0.368471,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -1186,7 +1305,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.079404
+      "seconds": 0.059628,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -1194,7 +1314,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.081266
+      "seconds": 0.073768,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -1202,7 +1323,8 @@
       "artifact_mb": 1.0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.021682
+      "seconds": 0.021335,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "register",
@@ -1210,7 +1332,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.030818
+      "seconds": 0.030335,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -1218,7 +1341,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.053674
+      "seconds": 0.053117,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -1226,7 +1350,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.036359
+      "seconds": 0.031629,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -1234,7 +1359,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 0,
-      "seconds": 0.02427
+      "seconds": 0.021083,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "register",
@@ -1242,7 +1368,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.024975
+      "seconds": 0.02669,
+      "service_identity": "controlled publication identity"
     },
     {
       "operation": "authorise",
@@ -1250,7 +1377,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.049562
+      "seconds": 0.052426,
+      "service_identity": "authenticator identity"
     },
     {
       "operation": "egress",
@@ -1258,7 +1386,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.03337
+      "seconds": 0.038537,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "confirm",
@@ -1266,7 +1395,8 @@
       "artifact_mb": 0.003,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.019556
+      "seconds": 0.018611,
+      "service_identity": "controlled egress identity"
     },
     {
       "operation": "reserve",
@@ -1274,7 +1404,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.025391
+      "seconds": 0.02663,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1282,7 +1413,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.020663
+      "seconds": 0.024449,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1290,7 +1422,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.035329
+      "seconds": 0.037828,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1298,7 +1431,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.027732
+      "seconds": 0.031747,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1306,7 +1440,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.044381
+      "seconds": 0.042945,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1314,7 +1449,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.028855
+      "seconds": 0.031298,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1322,7 +1458,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.025535
+      "seconds": 0.020959,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1330,7 +1467,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.028498
+      "seconds": 0.02779,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1338,7 +1476,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.038934
+      "seconds": 0.039598,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1346,7 +1485,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.027031
+      "seconds": 0.024037,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1354,7 +1494,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.044191
+      "seconds": 0.041843,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1362,7 +1503,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.027934
+      "seconds": 0.026325,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1370,7 +1512,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.026157
+      "seconds": 0.021599,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1378,7 +1521,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.027246
+      "seconds": 0.024498,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1386,7 +1530,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.03363
+      "seconds": 0.036114,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1394,7 +1539,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.027912
+      "seconds": 0.025028,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1402,7 +1548,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.045923
+      "seconds": 0.041892,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1410,7 +1557,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.030414
+      "seconds": 0.029422,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1418,7 +1566,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.026727
+      "seconds": 0.029071,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1426,7 +1575,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.026349
+      "seconds": 0.031091,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1434,7 +1584,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.036327
+      "seconds": 0.039301,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1442,7 +1593,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.028914
+      "seconds": 0.026629,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1450,7 +1602,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.046717
+      "seconds": 0.044608,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1458,7 +1611,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.029455
+      "seconds": 0.031295,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1466,7 +1620,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.027762
+      "seconds": 0.023846,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1474,7 +1629,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.025529
+      "seconds": 0.02141,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1482,7 +1638,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.032962
+      "seconds": 0.03956,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1490,7 +1647,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.026413
+      "seconds": 0.029401,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1498,7 +1656,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.041601
+      "seconds": 0.045922,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1506,7 +1665,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.027434
+      "seconds": 0.028634,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1514,7 +1674,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.021791
+      "seconds": 0.027597,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1522,7 +1683,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.021748
+      "seconds": 0.025272,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1530,7 +1692,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.035359
+      "seconds": 0.036295,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1538,7 +1701,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.02734
+      "seconds": 0.026347,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1546,7 +1710,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.045374
+      "seconds": 0.046449,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1554,7 +1719,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.026721
+      "seconds": 0.028428,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1562,7 +1728,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.023162
+      "seconds": 0.023741,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1570,7 +1737,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.029555
+      "seconds": 0.025298,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1578,7 +1746,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.034362
+      "seconds": 0.035562,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1586,7 +1755,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.031573
+      "seconds": 0.03244,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1594,7 +1764,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.052348
+      "seconds": 0.052834,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1602,7 +1773,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.034144
+      "seconds": 0.029425,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1610,7 +1782,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.029876
+      "seconds": 0.02633,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1618,7 +1791,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.026751
+      "seconds": 0.029242,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1626,7 +1800,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.039698
+      "seconds": 0.042046,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1634,7 +1809,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.036418
+      "seconds": 0.029481,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1642,7 +1818,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.045256
+      "seconds": 0.046517,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1650,7 +1827,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.033697
+      "seconds": 0.024127,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1658,7 +1836,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.025845
+      "seconds": 0.028271,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1666,7 +1845,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.027161
+      "seconds": 0.027935,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1674,7 +1854,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.033789
+      "seconds": 0.038888,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1682,7 +1863,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.022621
+      "seconds": 0.028901,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1690,7 +1872,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.038636
+      "seconds": 0.046496,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1698,7 +1881,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.026457
+      "seconds": 0.030409,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1706,7 +1890,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.023699
+      "seconds": 0.024891,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1714,7 +1899,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.022208
+      "seconds": 0.025203,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1722,7 +1908,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.040861
+      "seconds": 0.042839,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1730,7 +1917,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.024953
+      "seconds": 0.030095,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1738,7 +1926,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.045124
+      "seconds": 0.036071,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1746,7 +1935,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.032609
+      "seconds": 0.032169,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1754,7 +1944,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.028263
+      "seconds": 0.028763,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1762,7 +1953,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.026314
+      "seconds": 0.024645,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1770,7 +1962,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.036105
+      "seconds": 0.038677,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1778,7 +1971,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.026734
+      "seconds": 0.027819,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1786,7 +1980,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.041809
+      "seconds": 0.045872,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1794,7 +1989,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.027824
+      "seconds": 0.031947,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1802,7 +1998,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.028674
+      "seconds": 0.018502,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1810,7 +2007,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.023793
+      "seconds": 0.020293,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1818,7 +2016,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.0415
+      "seconds": 0.037622,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1826,7 +2025,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.029024
+      "seconds": 0.02889,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1834,7 +2034,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.045646
+      "seconds": 0.045451,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1842,7 +2043,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.024954
+      "seconds": 0.025786,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1850,7 +2052,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.024438
+      "seconds": 0.025024,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1858,7 +2061,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.02156
+      "seconds": 0.02562,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1866,7 +2070,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.03284
+      "seconds": 0.03429,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1874,7 +2079,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.028625
+      "seconds": 0.027905,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1882,7 +2088,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.039324
+      "seconds": 0.035165,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1890,7 +2097,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.024589
+      "seconds": 0.027516,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1898,7 +2106,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.022611
+      "seconds": 0.027472,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1906,7 +2115,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.022449
+      "seconds": 0.030026,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1914,7 +2124,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.030823
+      "seconds": 0.038464,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1922,7 +2133,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.02673
+      "seconds": 0.028248,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1930,7 +2142,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.036816
+      "seconds": 0.042566,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1938,7 +2151,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.030521
+      "seconds": 0.033188,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1946,7 +2160,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.024677
+      "seconds": 0.026351,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -1954,7 +2169,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.020786
+      "seconds": 0.027782,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -1962,7 +2178,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.027254
+      "seconds": 0.040189,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -1970,7 +2187,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.028876
+      "seconds": 0.028471,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -1978,7 +2196,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.038363
+      "seconds": 0.045758,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -1986,7 +2205,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.024679
+      "seconds": 0.028208,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -1994,7 +2214,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.021966
+      "seconds": 0.025801,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2002,7 +2223,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.022334
+      "seconds": 0.02641,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2010,7 +2232,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.038173
+      "seconds": 0.039284,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2018,7 +2241,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.029708
+      "seconds": 0.033194,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2026,7 +2250,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.04678
+      "seconds": 0.043801,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2034,7 +2259,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.029915
+      "seconds": 0.029034,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2042,7 +2268,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.022734
+      "seconds": 0.024241,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2050,7 +2277,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.026878
+      "seconds": 0.026923,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2058,7 +2286,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.034324
+      "seconds": 0.039834,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2066,7 +2295,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.028503
+      "seconds": 0.027402,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2074,7 +2304,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.048774
+      "seconds": 0.042378,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2082,7 +2313,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.02599
+      "seconds": 0.026838,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2090,7 +2322,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.024637
+      "seconds": 0.027563,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2098,7 +2331,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.02805
+      "seconds": 0.025526,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2106,7 +2340,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.047751
+      "seconds": 0.040416,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2114,7 +2349,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.036286
+      "seconds": 0.032076,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2122,7 +2358,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.069407
+      "seconds": 0.051031,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2130,7 +2367,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.040983
+      "seconds": 0.031142,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2138,7 +2376,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.031589
+      "seconds": 0.023608,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2146,7 +2385,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.032491
+      "seconds": 0.026862,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2154,7 +2394,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.039695
+      "seconds": 0.039803,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2162,7 +2403,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.033152
+      "seconds": 0.030251,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2170,7 +2412,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.048677
+      "seconds": 0.043686,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2178,7 +2421,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 19,
-      "seconds": 0.030231
+      "seconds": 0.030726,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2186,7 +2430,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.024892
+      "seconds": 0.026103,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2194,7 +2439,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.023427
+      "seconds": 0.026058,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2202,7 +2448,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.032108
+      "seconds": 0.042223,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2210,7 +2457,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.025952
+      "seconds": 0.023288,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2218,7 +2466,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.04185
+      "seconds": 0.043449,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2226,7 +2475,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 1,
-      "seconds": 0.029465
+      "seconds": 0.032869,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2234,7 +2484,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.023286
+      "seconds": 0.026148,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2242,7 +2493,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.027753
+      "seconds": 0.025174,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2250,7 +2502,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.042688
+      "seconds": 0.036267,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2258,7 +2511,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.031909
+      "seconds": 0.028657,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2266,7 +2520,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.047861
+      "seconds": 0.041584,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2274,7 +2529,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 2,
-      "seconds": 0.031883
+      "seconds": 0.029756,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2282,7 +2538,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.026833
+      "seconds": 0.028745,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2290,7 +2547,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.024582
+      "seconds": 0.031119,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2298,7 +2556,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.043777
+      "seconds": 0.039248,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2306,7 +2565,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.032294
+      "seconds": 0.027174,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2314,7 +2574,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.041935
+      "seconds": 0.045578,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2322,7 +2583,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 3,
-      "seconds": 0.024979
+      "seconds": 0.032471,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2330,7 +2592,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.021725
+      "seconds": 0.024263,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2338,7 +2601,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.024503
+      "seconds": 0.028186,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2346,7 +2610,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.044819
+      "seconds": 0.043124,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2354,7 +2619,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.03882
+      "seconds": 0.029105,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2362,7 +2628,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.062776
+      "seconds": 0.045565,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2370,7 +2637,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 4,
-      "seconds": 0.032089
+      "seconds": 0.026053,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2378,7 +2646,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.034263
+      "seconds": 0.025442,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2386,7 +2655,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.034887
+      "seconds": 0.025271,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2394,7 +2664,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.041722
+      "seconds": 0.033975,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2402,7 +2673,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.032498
+      "seconds": 0.030674,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2410,7 +2682,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.052381
+      "seconds": 0.044844,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2418,7 +2691,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 5,
-      "seconds": 0.030052
+      "seconds": 0.029918,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2426,7 +2700,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.027898
+      "seconds": 0.026501,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2434,7 +2709,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.026444
+      "seconds": 0.023095,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2442,7 +2718,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.039201
+      "seconds": 0.036329,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2450,7 +2727,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.030167
+      "seconds": 0.030596,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2458,7 +2736,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.044901
+      "seconds": 0.039498,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2466,7 +2745,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 6,
-      "seconds": 0.030979
+      "seconds": 0.029451,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2474,7 +2754,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.027579
+      "seconds": 0.024436,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2482,7 +2763,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.028763
+      "seconds": 0.021831,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2490,7 +2772,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.033467
+      "seconds": 0.036551,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2498,7 +2781,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.026325
+      "seconds": 0.029688,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2506,7 +2790,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.041837
+      "seconds": 0.042511,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2514,7 +2799,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 7,
-      "seconds": 0.029485
+      "seconds": 0.029021,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2522,7 +2808,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.024092
+      "seconds": 0.025642,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2530,7 +2817,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.022631
+      "seconds": 0.026288,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2538,7 +2826,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.039496
+      "seconds": 0.032705,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2546,7 +2835,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.031571
+      "seconds": 0.033586,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2554,7 +2844,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.04331
+      "seconds": 0.048629,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2562,7 +2853,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 8,
-      "seconds": 0.026585
+      "seconds": 0.030821,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2570,7 +2862,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.021716
+      "seconds": 0.023601,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2578,7 +2871,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.024989
+      "seconds": 0.024616,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2586,7 +2880,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.034866
+      "seconds": 0.037734,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2594,7 +2889,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.021712
+      "seconds": 0.033788,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2602,7 +2898,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.041865
+      "seconds": 0.045406,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2610,7 +2907,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 9,
-      "seconds": 0.032411
+      "seconds": 0.033938,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2618,7 +2916,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.020662
+      "seconds": 0.023653,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2626,7 +2925,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.021253
+      "seconds": 0.027775,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2634,7 +2934,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.037417
+      "seconds": 0.043791,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2642,7 +2943,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.030786
+      "seconds": 0.034575,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2650,7 +2952,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.047963
+      "seconds": 0.046869,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2658,7 +2961,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 10,
-      "seconds": 0.030415
+      "seconds": 0.030263,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2666,7 +2970,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.026177
+      "seconds": 0.024916,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2674,7 +2979,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.026555
+      "seconds": 0.026325,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2682,7 +2988,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.040936
+      "seconds": 0.040866,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2690,7 +2997,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.030285
+      "seconds": 0.029617,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2698,7 +3006,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.041656
+      "seconds": 0.045319,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2706,7 +3015,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 11,
-      "seconds": 0.027569
+      "seconds": 0.032913,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2714,7 +3024,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.022767
+      "seconds": 0.024757,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2722,7 +3033,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.026181
+      "seconds": 0.02747,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2730,7 +3042,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.042446
+      "seconds": 0.042694,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2738,7 +3051,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.038158
+      "seconds": 0.032864,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2746,7 +3060,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.04378
+      "seconds": 0.050026,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2754,7 +3069,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 12,
-      "seconds": 0.028014
+      "seconds": 0.025947,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2762,7 +3078,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.021666
+      "seconds": 0.027805,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2770,7 +3087,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.025523
+      "seconds": 0.02473,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2778,7 +3096,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.035444
+      "seconds": 0.045136,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2786,7 +3105,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.028473
+      "seconds": 0.029068,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2794,7 +3114,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.040457
+      "seconds": 0.051456,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2802,7 +3123,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 13,
-      "seconds": 0.030545
+      "seconds": 0.033651,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2810,7 +3132,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.021483
+      "seconds": 0.027081,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2818,7 +3141,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.027417
+      "seconds": 0.027438,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2826,7 +3150,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.033292
+      "seconds": 0.039124,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2834,7 +3159,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.027443
+      "seconds": 0.035245,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2842,7 +3168,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.038672
+      "seconds": 0.04386,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2850,7 +3177,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 14,
-      "seconds": 0.029367
+      "seconds": 0.032229,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2858,7 +3186,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.025716
+      "seconds": 0.027744,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2866,7 +3195,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.021291
+      "seconds": 0.029303,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2874,7 +3204,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.029209
+      "seconds": 0.04239,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2882,7 +3213,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.025171
+      "seconds": 0.029738,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2890,7 +3222,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.043806
+      "seconds": 0.044602,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2898,7 +3231,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 15,
-      "seconds": 0.030412
+      "seconds": 0.03277,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2906,7 +3240,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.025382
+      "seconds": 0.026367,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2914,7 +3249,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.024986
+      "seconds": 0.03036,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2922,7 +3258,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.03804
+      "seconds": 0.042473,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2930,7 +3267,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.023701
+      "seconds": 0.034233,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2938,7 +3276,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.043989
+      "seconds": 0.050858,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2946,7 +3285,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 16,
-      "seconds": 0.032312
+      "seconds": 0.027319,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -2954,7 +3294,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.029931
+      "seconds": 0.028013,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -2962,7 +3303,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.02895
+      "seconds": 0.023104,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -2970,7 +3312,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.035448
+      "seconds": 0.038663,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -2978,7 +3321,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.028591
+      "seconds": 0.032443,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -2986,7 +3330,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.042163
+      "seconds": 0.040993,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -2994,7 +3339,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 17,
-      "seconds": 0.028053
+      "seconds": 0.030255,
+      "service_identity": "verification identity"
     },
     {
       "operation": "reserve",
@@ -3002,7 +3348,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.024959
+      "seconds": 0.029108,
+      "service_identity": "application identity"
     },
     {
       "operation": "bind",
@@ -3010,7 +3357,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.024338
+      "seconds": 0.027834,
+      "service_identity": "application identity"
     },
     {
       "operation": "reconcile",
@@ -3018,7 +3366,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.044653
+      "seconds": 0.042454,
+      "service_identity": "verification identity"
     },
     {
       "operation": "receipt",
@@ -3026,7 +3375,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.033622
+      "seconds": 0.031404,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_commit",
@@ -3034,7 +3384,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.042685
+      "seconds": 0.047706,
+      "service_identity": "verification identity"
     },
     {
       "operation": "ledger_checkpoint",
@@ -3042,55 +3393,8 @@
       "artifact_mb": 0,
       "concurrency": 1,
       "iteration": 18,
-      "seconds": 0.03237
-    },
-    {
-      "operation": "reserve",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.030302
-    },
-    {
-      "operation": "bind",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.028855
-    },
-    {
-      "operation": "reconcile",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.039551
-    },
-    {
-      "operation": "receipt",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.028568
-    },
-    {
-      "operation": "ledger_commit",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.046523
-    },
-    {
-      "operation": "ledger_checkpoint",
-      "phase": "measured",
-      "artifact_mb": 0,
-      "concurrency": 1,
-      "iteration": 19,
-      "seconds": 0.02754
+      "seconds": 0.032097,
+      "service_identity": "verification identity"
     }
   ],
   "experiment_kind": "synthetic-protocol-microbenchmark",
@@ -3098,44 +3402,118 @@
     "1": {
       "register": {
         "n": 6,
-        "median": 0.376112,
-        "min": 0.342806,
-        "max": 0.434307,
-        "mean": 0.37962,
+        "median": 0.377294,
+        "min": 0.324301,
+        "max": 0.412777,
+        "mean": 0.37182,
         "p95": null,
         "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
         "p99": null
       },
       "authorise": {
         "n": 6,
-        "median": 0.063547,
-        "min": 0.059671,
-        "max": 0.079404,
-        "mean": 0.06591,
+        "median": 0.067472,
+        "min": 0.054433,
+        "max": 0.07599,
+        "mean": 0.066273,
         "p95": null,
         "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
         "p99": null
       },
       "egress": {
         "n": 6,
-        "median": 0.076678,
-        "min": 0.069177,
-        "max": 0.096934,
-        "mean": 0.080207,
+        "median": 0.084771,
+        "min": 0.073768,
+        "max": 0.103643,
+        "mean": 0.087122,
         "p95": null,
         "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
         "p99": null
       },
       "confirm": {
         "n": 6,
-        "median": 0.024262,
-        "min": 0.01965,
-        "max": 0.027172,
-        "mean": 0.023872,
+        "median": 0.026326,
+        "min": 0.021335,
+        "max": 0.02745,
+        "mean": 0.025082,
         "p95": null,
         "tail_note": "n < 8: percentile estimates not reported p99 requires n >= 20 (n=6)",
         "p99": null
       }
+    }
+  },
+  "run_variation_vs_prior_commit": {
+    "cli_startup_baseline": {
+      "prior_median": 0.005451,
+      "current": 0.006507,
+      "delta": 0.001056,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "reserve": {
+      "prior_median": 0.025773,
+      "current": 0.026148,
+      "delta": 0.000375,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "bind": {
+      "prior_median": 0.026248,
+      "current": 0.026325,
+      "delta": 7.7e-05,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "reconcile": {
+      "prior_median": 0.038107,
+      "current": 0.039301,
+      "delta": 0.001194,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "receipt": {
+      "prior_median": 0.028969,
+      "current": 0.029617,
+      "delta": 0.000648,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "ledger_commit": {
+      "prior_median": 0.045013,
+      "current": 0.045451,
+      "delta": 0.000438,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "ledger_checkpoint": {
+      "prior_median": 0.030001,
+      "current": 0.030255,
+      "delta": 0.000254,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "accounting_chain_e2e": {
+      "prior_median": 0.23655,
+      "current": 0.224629,
+      "delta": -0.011921,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "register": {
+      "prior_median": 0.361166,
+      "current": 0.360158,
+      "delta": -0.001008,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "authorise": {
+      "prior_median": 0.060683,
+      "current": 0.062698,
+      "delta": 0.002015,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "egress": {
+      "prior_median": 0.070735,
+      "current": 0.081071,
+      "delta": 0.010336,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
+    },
+    "confirm": {
+      "prior_median": 0.023679,
+      "current": 0.02392,
+      "delta": 0.000241,
+      "note": "cross-run comparison on the same named host; the spread across repeated runs is environmental variation, not a controlled regression experiment"
     }
   }
 }

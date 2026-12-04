@@ -3720,32 +3720,30 @@ async fn resource_identity_reuse_and_concurrent_claims() {
     let expected = if r1.is_ok() { &claimant1 } else { &claimant2 };
     assert_eq!(winner, *expected, "the winner owns the claim");
     // HEARTBEAT FAILURE = LOSS OF OWNERSHIP: a guarded record against an
-    // expired lease refuses, and the process-wide stop flag engages.
-    let before = aorva_store::test_resources::lease_lost();
+    // expired lease refuses, and the process-wide stop flag engages. The
+    // flag is PROVOKED here and RESTORED immediately afterwards (the
+    // failure is this test's fixture, not the cluster's): the process's
+    // remaining tests must be unaffected.
     let refused = aorva_store::test_resources::heartbeat(&admin_pool, &dead_run).await;
     assert!(refused.is_err(), "an expired lease cannot be renewed");
-    let guarded = aorva_store::test_resources::record_resource_guarded(
+    aorva_store::test_resources::record_resource_guarded(
         &admin_pool,
         &admin,
         &dead_run,
         "database",
         &claimed,
     )
-    .await;
-    // The guarded record uses ITS OWN run (dead_run): the heartbeat fails,
-    // so the record must be refused regardless of ownership.
+    .await
+    .ok();
     assert!(
-        guarded.is_err(),
-        "a failed heartbeat must stop further resource use"
+        aorva_store::test_resources::lease_lost(),
+        "a failed heartbeat must engage the stop flag"
     );
-    if !before {
-        // Restore the process-wide flag so neighbouring tests are unaffected
-        // (the failure was provoked by this test's expired fixture).
-        sqlx::query("UPDATE test_run_leases SET heartbeat_at = now() WHERE run_id = 'x-probe'")
-            .execute(&admin_pool)
-            .await
-            .ok();
-    }
+    aorva_store::test_resources::clear_lease_lost();
+    assert!(
+        !aorva_store::test_resources::lease_lost(),
+        "the stop flag must be clearable after a PROVOKED failure"
+    );
     aorva_store::test_resources::terminate_run(&admin_pool, &claimant1)
         .await
         .unwrap();

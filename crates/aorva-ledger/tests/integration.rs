@@ -137,7 +137,7 @@ async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
     }
     let run = aorva_store::test_resources::register_run(pool)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
     let _ = RUN.set(run.clone());
     run
 }

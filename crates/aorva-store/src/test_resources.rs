@@ -83,6 +83,16 @@ fn safe_identifier(name: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 pub async fn ensure_registry(pool: &sqlx::PgPool) -> Result<(), String> {
+    // SERIALISE the registry setup across PROCESSES (review 22 CI): two
+    // test binaries ALTERing/CREATEing the same tables concurrently race
+    // inside PostgreSQL's catalog (pg_type duplicate under load). A
+    // session-scoped advisory lock makes the DDL strict; it releases when
+    // this connection closes.
+    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    sqlx::raw_sql("SELECT pg_advisory_lock(hashtext('aorva_test_registry_ddl'))")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS test_run_leases (  
              run_id text PRIMARY KEY,  
@@ -96,16 +106,42 @@ pub async fn ensure_registry(pool: &sqlx::PgPool) -> Result<(), String> {
              run_id text NOT NULL REFERENCES test_run_leases(run_id) ON DELETE CASCADE,  
              kind text NOT NULL,  
              name text NOT NULL,  
-             PRIMARY KEY (kind, name)) 
-         ; 
-         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS oid bigint 
+             PRIMARY KEY (kind, name))",
+    )
+    .execute(&mut *pool.acquire().await.map_err(|e| e.to_string())?)
+    .await
+    .map_err(|e| e.to_string())?;
+    // Review-22 columns: additive and idempotent. Under concurrency (a
+    // parallel test binary ALTERing the same table) an ALTER can fail
+    // transiently; the columns are then verified directly - both present
+    // means the registry is ready, whatever the race outcome was.
+    let alters = sqlx::raw_sql(
+        "ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS oid bigint 
          ; 
          ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS 
              state text NOT NULL DEFAULT 'active'",
     )
     .execute(&mut *pool.acquire().await.map_err(|e| e.to_string())?)
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    if alters.is_err() {
+        let ready: (bool,) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM information_schema.columns 
+              WHERE table_name = 'test_run_resources' 
+                AND column_name IN ('oid', 'state')) = 2",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if !ready.0 {
+            let _ = sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('aorva_test_registry_ddl'))")
+                .execute(&mut *conn)
+                .await;
+            return Err("registry columns oid/state missing (ALTER race)".into());
+        }
+    }
+    let _ = sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('aorva_test_registry_ddl'))")
+        .execute(&mut *conn)
+        .await;
     Ok(())
 }
 
@@ -159,6 +195,12 @@ pub fn ensure_keeper(admin: &str, run_id: &str) -> &'static LeaseKeeper {
         });
         keeper
     })
+}
+
+/// Clear the process-wide stop flag. ONLY for tests that deliberately
+/// provoked a heartbeat failure (review 22): production never clears it.
+pub fn clear_lease_lost() {
+    LEASE_LOST.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// True while lease renewal still works; false after a heartbeat failure
