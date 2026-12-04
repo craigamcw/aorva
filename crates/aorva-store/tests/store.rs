@@ -265,40 +265,24 @@ fn fresh_name() -> String {
 }
 
 async fn cleanup(admin: &str, name: &str) {
-    // The ONE destructive teardown interface (review 24): the fixture path
-    // and the recovery utility share the same claim / identity-validated /
-    // archive-on-success implementation. The claimant is the test process's
-    // own run lease; resources whose drop FAILS keep their ownership
-    // metadata.
-    let ours: Vec<String> = fixture_runs().lock().unwrap().clone();
-    let claimant = ours
-        .first()
-        .cloned()
-        .unwrap_or_else(|| format!("cleanup-{}", std::process::id()));
-    let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
-        &aorva_store::test_admin_base(admin),
-        &claimant,
-        name,
+    let ours = fixture_runs().lock().unwrap().clone();
+    let base = aorva_store::test_admin_base(admin);
+    let pool = sqlx::PgPool::connect(&base).await.unwrap();
+    let owner: String = sqlx::query_scalar(
+        "SELECT run_id FROM test_run_resources WHERE kind = 'database' AND name = $1",
+    )
+    .bind(name)
+    .fetch_one(&pool)
+    .await
+    .expect("fixture ownership must exist");
+    assert!(ours.contains(&owner), "fixture must own its database");
+    let outcome =
+        aorva_store::test_resources::tear_down_tracked_database_blocking(&base, &owner, name);
+    assert_eq!(
+        outcome.status,
+        aorva_store::test_resources::TearDownStatus::Removed,
+        "teardown failed for {name}: {outcome:?}"
     );
-    if outcome.status == aorva_store::test_resources::TearDownStatus::Failed {
-        panic!("teardown failed for {name}: {}", outcome.reason);
-    }
-    // The run leases created by THIS test binary end here: their resources
-    // are either gone (archived) or preserved with metadata intact.
-    if let Ok(pool) = sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await {
-        for run in ours {
-            let alone: Option<(i64,)> =
-                sqlx::query_as("SELECT COUNT(*)::bigint FROM test_run_resources WHERE run_id = $1")
-                    .bind(&run)
-                    .fetch_one(&pool)
-                    .await
-                    .ok();
-            if alone.map(|(n,)| n == 0).unwrap_or(false) {
-                let _ = aorva_store::test_resources::terminate_run(&pool, &run).await;
-            }
-        }
-        let _ = pool.close().await;
-    }
 }
 
 /// The run leases created by THIS test binary's fixture.
@@ -324,10 +308,17 @@ async fn fixture_register_database(admin: &str, name: &str) {
     let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str())
         .await
         .unwrap_or_else(|e| panic!("the fixture could not reach the registry (fail-closed): {e}"));
-    let run = aorva_store::test_resources::register_run(&admin_pool)
+    static RUN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let run = RUN
+        .get_or_init(|| async {
+            let run = aorva_store::test_resources::register_run(&admin_pool)
+                .await
+                .expect("register fixture lease");
+            fixture_runs().lock().unwrap().push(run.clone());
+            run
+        })
         .await
-        .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
-    fixture_runs().lock().unwrap().push(run.clone());
+        .clone();
     // The daemon keeper renews for the WHOLE lifecycle; a failed heartbeat
     // (here or in the daemon) sets the stop flag.
     let keeper = aorva_store::test_resources::ensure_keeper(admin, &run);
@@ -3843,80 +3834,55 @@ async fn completed_run_teardown_preserves_parallel_runs() {
         .await
         .unwrap();
     aorva_store::test_resources::activate_now(&admin_pool, "database", &a_db).await;
-    // A's teardown executes the CURRENT-RUN-ONLY lease termination: the
-    // historical global DELETE would have cascaded away B's ownership
-    // record too.
-    sqlx::query("DELETE FROM test_run_leases WHERE run_id = $1")
-        .bind(&a_run)
+    let base = aorva_store::test_admin_base(&admin);
+    // Make DROP DATABASE fail at PostgreSQL's actual DDL boundary.
+    // A template database cannot be dropped until its template flag is cleared.
+    sqlx::raw_sql(&format!("ALTER DATABASE {a_db} IS_TEMPLATE true"))
         .execute(&admin_pool)
         .await
         .unwrap();
-    // B's lease is INTACT.
-    let (b_alive,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM test_run_leases WHERE run_id = $1 AND ended_at IS NULL",
+    let failed = aorva_store::test_resources::tear_down_tracked_database_blocking(
+        &base, &a_run, &a_db,
+    );
+    aorva_store::test_resources::terminate_own_run_blocking(&base, &a_run).unwrap();
+    let preserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM test_run_resources r JOIN test_run_leases l
+         ON l.run_id = r.run_id JOIN pg_database d ON d.datname = r.name
+         AND d.oid::bigint = r.oid WHERE r.run_id = $1 AND r.name = $2
+         AND l.ended_at IS NOT NULL)",
     )
-    .bind(&b_run)
+    .bind(&a_run)
+    .bind(&a_db)
     .fetch_one(&admin_pool)
     .await
     .unwrap();
-    assert_eq!(b_alive, 1, "the live run's lease must survive A's teardown");
-    let (b_owned,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM test_run_resources WHERE run_id = $1 AND name = $2")
-            .bind(&b_run)
-            .bind(&b_db)
-            .fetch_one(&admin_pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        b_owned, 1,
-        "the live run's ownership record must survive A's teardown"
-    );
-    // And B's database is STILL protected: a sweep keeps it (a live owner).
-    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+    let b_owned = aorva_store::test_resources::owner_alive(&admin_pool, "database", &b_db)
         .await
         .unwrap();
-    assert!(
-        outcomes.iter().any(|o| o.database == b_db && !o.dropped),
-        "the live neighbour's database must be kept: {outcomes:?}"
+    let refused = aorva_store::test_resources::tear_down_tracked_database_blocking(
+        &base, &b_run, &a_db,
     );
-    // A's ownership row went with its deleted lease (CASCADE) - so A's
-    // database correctly reports UNREGISTERED (the operator adoption path
-    // owns it from here) and is never dropped by the DEFAULT sweep.
-    assert!(
-        outcomes.iter().any(|o| o.database == a_db && !o.dropped),
-        "unregistered leftovers are untouched by the default sweep: {outcomes:?}"
-    );
-    // Now the ACTUAL SHARED TEARDOWN function (the one destructive
-    // interface, review 24): A's resource was already removed when the
-    // hook's lease ended; B's stays with a live owner (kept), so we end
-    // B's lease first, then the shared teardown removes BOTH databases and
-    // archives both ownership rows - the regression cleans up after
-    // itself.
-    aorva_store::test_resources::terminate_run(&admin_pool, &b_run)
+    // The same DDL failure must preserve the resource after a recovery claim.
+    sqlx::raw_sql(&format!("ALTER DATABASE {a_db} IS_TEMPLATE false"))
+        .execute(&admin_pool)
         .await
         .unwrap();
-    // B's resource is claimed and torn down through the shared interface;
-    // A's was left UNREGISTERED by the CASCADE simulation - the adoption
-    // contract (an explicitly selected, genuinely unregistered resource,
-    // owned by the test's own claimant) brings it back under ownership, and
-    // the same shared interface then destroys it.
-    for (db, adopt) in [(&b_db, false), (&a_db, true)] {
-        if adopt {
-            aorva_store::test_resources::claim_resource(&admin_pool, &b_run, "database", db, true)
-                .await
-                .expect("the regression's own leftover must be adoptable");
-        }
+    for db in [&a_db, &b_db] {
         let outcome = aorva_store::test_resources::tear_down_tracked_database_blocking(
-            &aorva_store::test_admin_base(&admin),
-            &b_run,
-            db,
+            &base, &b_run, db,
         );
         assert_eq!(
             outcome.status,
             aorva_store::test_resources::TearDownStatus::Removed,
-            "both databases must be torn down through the shared interface: {outcome:?}"
+            "regression cleanup: {outcome:?}"
         );
     }
+    aorva_store::test_resources::terminate_own_run_blocking(&base, &b_run).unwrap();
+    assert_eq!(failed.status, aorva_store::test_resources::TearDownStatus::Failed);
+    assert!(failed.reason.contains("drop failed"), "{failed:?}");
+    assert!(preserved, "failed drop must remain registered after run termination");
+    assert_eq!(b_owned, Some(true), "parallel run must remain live");
+    assert_eq!(refused.status, aorva_store::test_resources::TearDownStatus::Failed);
     let (left,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM pg_database WHERE datname = $1 OR datname = $2")
             .bind(&a_db)
