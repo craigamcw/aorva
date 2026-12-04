@@ -165,158 +165,145 @@ pub fn tear_down_tracked_database_blocking(
     claimant_run_id: &str,
     name: &str,
 ) -> TearDownOutcome {
-    // The identifier comes from our own tracked registry and is still
-    // grammar-checked before any interpolation (the review-19 rule).
-    if !name.starts_with("aorva_") || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return TearDownOutcome {
-            database: name.into(),
-            status: TearDownStatus::Failed,
-            reason: "safety check failed: identifier grammar".into(),
-        };
-    }
-    let q = |sql: &str| -> Result<String, String> {
-        let out = std::process::Command::new("psql")
-            .arg(admin)
-            .args(["-v", "ON_ERROR_STOP=1", "-tAc", sql])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let registry = q(&format!(
-        "SELECT COALESCE(run_id, '') || '|' || COALESCE(state, '') || '|' || 
-             COALESCE(oid::text, '') FROM test_run_resources 
-         WHERE kind = 'database' AND name = '{name}'"
-    ));
-    let registry = match registry {
-        Ok(r) if !r.is_empty() => r,
-        Ok(_) => {
-            return TearDownOutcome {
-                database: name.into(),
-                status: TearDownStatus::Kept,
-                reason: "unregistered (unknown ownership)".into(),
-            }
-        }
-        Err(e) => {
-            return TearDownOutcome {
-                database: name.into(),
-                status: TearDownStatus::Failed,
-                reason: format!("registry read failed: {e}"),
-            }
-        }
-    };
-    let mut parts = registry.split('|');
-    let owner = parts.next().unwrap_or("").to_string();
-    let _state = parts.next().unwrap_or("").to_string();
-    let bound_oid = parts.next().unwrap_or("").to_string();
-    let live_now = q(&format!(
-        "SELECT oid::text FROM pg_database WHERE datname = '{name}'"
-    ));
-    let live_now = match live_now {
-        Ok(v) if !v.is_empty() => Some(v),
-        _ => None,
-    };
-    // Identity: a drifted OID (dropped and re-created) retires the stale
-    // entry and NEVER destroys the current resource.
-    if !bound_oid.is_empty() && Some(&bound_oid) != live_now.as_ref() {
-        let _ = q(&format!(
-            "DELETE FROM test_run_resources WHERE kind = 'database' AND name = '{name}'"
-        ));
-        return TearDownOutcome {
-            database: name.into(),
-            status: TearDownStatus::Kept,
-            reason: format!(
-                "kept: identity drifted (registry {bound_oid}, current {live_now:?}); stale entry removed"
-            ),
-        };
-    }
-    // Liveness of the owner (the keeper's own lease or any other): a LIVE
-    // owner is never destroyed.
-    if !owner.is_empty() && owner != claimant_run_id {
-        let dead = q(&format!(
-            "SELECT (l.ended_at IS NOT NULL OR l.heartbeat_at < now() - make_interval(secs => {LEASE_SECONDS}))::text 
-             FROM test_run_leases l WHERE l.run_id = '{owner}'"
-        ));
-        match dead {
-            Ok(v) if v == "false" => {
-                return TearDownOutcome {
-                    database: name.into(),
-                    status: TearDownStatus::Kept,
-                    reason: format!("kept: owned by the live run {owner}"),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return TearDownOutcome {
-                    database: name.into(),
-                    status: TearDownStatus::Failed,
-                    reason: format!("liveness check failed: {e}"),
-                }
-            }
-        }
-    }
-    // Atomic claim: only a resource whose lease is already dead (or no
-    // lease row at all) transfers here.
-    let claim = q(&format!(
-        "WITH xfer AS (
-             UPDATE test_run_resources SET run_id = '{claimant_run_id}', state = 'claimed'
-             WHERE kind = 'database' AND name = '{name}' RETURNING 1)
-         SELECT COUNT(*)::text FROM xfer"
-    ));
-    if claim.as_deref() != Ok("1") {
-        return TearDownOutcome {
-            database: name.into(),
-            status: TearDownStatus::Kept,
-            reason: "kept: the claim was refused (owner lives or raced)".into(),
-        };
-    }
-    // The claim gives THIS caller the right to destroy: the resource's OWN
-    // sessions (the fixture's residual pools) are terminated first - a
-    // targeted pg_terminate_backend bound to the validated database name,
-    // never other resources' sessions, never FORCE.
-    let _ = q(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity 
-         WHERE datname = '{name}' AND pid <> pg_backend_pid()"
-    ));
-    // A plain DROP (no FORCE).
-    let drop = q(&format!("DROP DATABASE IF EXISTS {name}"));
-    match drop {
-        Ok(_) => {
-            let _ = q(&format!(
-                "DELETE FROM test_run_resources WHERE kind = 'database' AND name = '{name}'"
-            ));
-            TearDownOutcome {
-                database: name.into(),
-                status: TearDownStatus::Removed,
-                reason: "dropped (ownership archived)".into(),
-            }
-        }
-        Err(e) => TearDownOutcome {
-            database: name.into(),
-            status: TearDownStatus::Failed,
-            reason: format!("drop failed: {e} (ownership metadata PRESERVED)"),
-        },
-    }
+    // Exit hooks and async integration tests share the existing SQLx claim
+    // implementation. A separate thread avoids nesting a Tokio runtime.
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(4)
+                        .connect(&crate::test_admin_base(admin))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tear_down_tracked_database(&pool, claimant_run_id, name).await
+                })
+            })
+            .join()
+            .map_err(|_| "teardown worker panicked".to_string())?
+    });
+    result.unwrap_or_else(|reason| TearDownOutcome {
+        database: name.into(),
+        status: TearDownStatus::Failed,
+        reason,
+    })
 }
 
-/// Terminate THIS run's lease (blocking psql): the exit-hook primitive.
-/// Ownership rows of OTHER runs are never touched.
-pub fn terminate_own_run_blocking(admin: &str, run_id: &str) -> Result<(), String> {
-    let out = std::process::Command::new("psql")
-        .arg(admin)
-        .args(["-v", "ON_ERROR_STOP=1", "-c"])
-        .arg(format!(
-            "DELETE FROM test_run_leases WHERE run_id = '{run_id}'"
-        ))
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+async fn tear_down_tracked_database(
+    pool: &sqlx::PgPool,
+    claimant_run_id: &str,
+    name: &str,
+) -> Result<TearDownOutcome, String> {
+    let outcome = |status, reason: &str| TearDownOutcome {
+        database: name.into(),
+        status,
+        reason: reason.into(),
+    };
+    let quoted = safe_identifier(name)?;
+    if !TEST_DB_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+        return Err("not a fixture database".into());
     }
+    // A live claimant prevents transfer to a competing cleanup run.
+    heartbeat(pool, claimant_run_id).await?;
+    let registered: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT run_id, oid FROM test_run_resources WHERE kind = 'database' AND name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((owner, Some(oid))) = registered else {
+        return Ok(outcome(TearDownStatus::Kept, "unregistered or unbound resource"));
+    };
+    if current_oid(pool, "database", name).await? != Some(oid) {
+        return Ok(outcome(TearDownStatus::Kept, "catalog identity mismatch"));
+    }
+    if owner != claimant_run_id && owner_alive(pool, "database", name).await? != Some(false) {
+        return Ok(outcome(TearDownStatus::Kept, "owned by a live or unknown run"));
+    }
+    claim_resource(pool, claimant_run_id, "database", name, false).await?;
+    // Serialize competing calls by the same claimant. Use a dedicated
+    // connection so the session lock cannot leak into a connection pool.
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect_with(pool.connect_options().as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('aorva_fixture_teardown'), hashtext($1))",
+    )
+    .bind(name)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !locked {
+        return Ok(outcome(TearDownStatus::Kept, "another teardown is in progress"));
+    }
+    heartbeat(pool, claimant_run_id).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM test_run_resources r JOIN pg_database d
+         ON d.datname = r.name AND d.oid::bigint = r.oid
+         WHERE r.kind = 'database' AND r.name = $1 AND r.run_id = $2 AND r.oid = $3)",
+    )
+    .bind(name)
+    .bind(claimant_run_id)
+    .bind(oid)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !valid {
+        return Ok(outcome(TearDownStatus::Kept, "ownership or identity changed"));
+    }
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datid::bigint = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(oid)
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if current_oid(pool, "database", name).await? != Some(oid) {
+        return Ok(outcome(TearDownStatus::Kept, "catalog identity changed before drop"));
+    }
+    sqlx::raw_sql(&format!("DROP DATABASE {quoted}"))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| format!("drop failed: {e} (ownership metadata preserved)"))?;
+    sqlx::query(
+        "DELETE FROM test_run_resources
+         WHERE kind = 'database' AND name = $1 AND run_id = $2 AND oid = $3",
+    )
+    .bind(name)
+    .bind(claimant_run_id)
+    .bind(oid)
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(outcome(TearDownStatus::Removed, "dropped (ownership archived)"))
+}
+
+/// End only this run; retain ownership records for recovery.
+pub fn terminate_own_run_blocking(admin: &str, run_id: &str) -> Result<(), String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let pool = sqlx::PgPool::connect(&crate::test_admin_base(admin))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    terminate_run(&pool, run_id).await
+                })
+            })
+            .join()
+            .map_err(|_| "lease termination worker panicked".to_string())?
+    })
 }
 
 /// One REAL subprocess renewal of the keeper's lease (review 23): the
@@ -586,7 +573,7 @@ pub async fn claim_resource(
     // 22): an emergency claim of an unregistered resource must record the
     // identity it verified, and an adoptive claim must refuse an
     // already-registered OID mismatch.
-    let live_oid_now = current_oid(pool, kind, name).await.unwrap_or(None);
+    let live_oid_now = current_oid(pool, kind, name).await?;
     // Row-level lock on the existing ownership row, if any, so the read of
     // the owner's lease state and the transfer share one serialised path.
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -662,7 +649,7 @@ pub async fn claim_resource(
             )
             .bind(&owner)
             .bind(LEASE_SECONDS)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
             if !dead {
