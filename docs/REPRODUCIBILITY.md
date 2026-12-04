@@ -1,7 +1,13 @@
 # Reproducibility instructions
 
-Everything needed to reproduce Aorva's results is in this repository. No
-external services are required beyond a disposable PostgreSQL 16 cluster.
+The repository contains Aorva's implementation and its experimental
+harness. External dependencies and infrastructure remain the researcher's
+responsibility: a disposable PostgreSQL 16 cluster (reached through a tunnel
+in our measurements), Rust and a Python environment with torch/opacus. The
+measured figures in `benchmarks/results/` were recorded on a SHARED-USE
+laptop (everyday workloads running alongside) against PostgreSQL through a
+tunnel: treat them as feasibility observations, not controlled capacity
+figures, and expect your environment to differ.
 
 ## Prerequisites
 

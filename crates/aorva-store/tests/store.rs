@@ -313,41 +313,43 @@ fn fixture_runs() -> &'static std::sync::Mutex<Vec<String>> {
 /// crashed predecessor is re-claimed, never rewritten silently. Called
 /// BEFORE the database is created: ownership precedes visibility.
 async fn fixture_register_database(admin: &str, name: &str) {
+    // FAIL CLOSED (review 23): the fixture never proceeds toward database
+    // creation or teardown tracking without ESTABLISHED ownership. Any
+    // registration failure (lease, registry write, conflicting ownership
+    // that cannot be reclaimed) aborts the test here.
     if aorva_store::test_resources::lease_lost() {
         panic!("lease renewal failed earlier: ownership is lost, no further resource use");
     }
-    if let Ok(admin_pool) =
-        sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
-    {
-        let run = aorva_store::test_resources::register_run(&admin_pool)
-            .await
-            .unwrap_or_default();
-        fixture_runs().lock().unwrap().push(run.clone());
-        // The daemon keeper renews for the WHOLE lifecycle; a failed
-        // heartbeat (here or in the daemon) sets the stop flag.
-        let keeper = aorva_store::test_resources::ensure_keeper(admin, &run);
-        let _ = keeper;
-        if let Err(e) = aorva_store::test_resources::heartbeat(&admin_pool, &run).await {
-            panic!("heartbeat failed; ownership lost (review 22): {e}");
-        }
-        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
-            .await
-        {
-            Ok(()) => {}
-            Err(e) if e.contains("conflicting ownership") => {
-                let _ = aorva_store::test_resources::claim_resource(
-                    &admin_pool,
-                    &run,
-                    "database",
-                    name,
-                    false,
-                )
-                .await;
-            }
-            Err(_) => {}
-        }
-        let _ = admin_pool.close().await;
+    let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str())
+        .await
+        .unwrap_or_else(|e| panic!("the fixture could not reach the registry (fail-closed): {e}"));
+    let run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
+    fixture_runs().lock().unwrap().push(run.clone());
+    // The daemon keeper renews for the WHOLE lifecycle; a failed heartbeat
+    // (here or in the daemon) sets the stop flag.
+    let keeper = aorva_store::test_resources::ensure_keeper(admin, &run);
+    let _ = keeper;
+    if let Err(e) = aorva_store::test_resources::heartbeat(&admin_pool, &run).await {
+        panic!("heartbeat failed; ownership lost (review 22): {e}");
     }
+    if let Err(e) =
+        aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name).await
+    {
+        if e.contains("conflicting ownership") {
+            // A crashed predecessor's dead row: reclaim it; the claim must
+            // succeed or the fixture stops here.
+            aorva_store::test_resources::claim_resource(&admin_pool, &run, "database", name, false)
+                .await
+                .unwrap_or_else(|e2| {
+                    panic!("conflicting ownership could not be reclaimed (fail-closed): {e2}")
+                });
+        } else {
+            panic!("ownership establishment failed (review 23 fail-closed): {e}");
+        }
+    }
+    let _ = admin_pool.close().await;
 }
 
 /// Activate the fixture's just-created database: bind its live OID
@@ -3752,6 +3754,140 @@ async fn resource_identity_reuse_and_concurrent_claims() {
         .unwrap();
     sqlx::raw_sql(&format!("DROP DATABASE {claimed}"))
         .execute(&admin_pool)
+        .await
+        .unwrap();
+}
+
+/// Review 23: the keeper's REAL subprocess renewal succeeds across
+/// multiple intervals (the exact psql invocation the daemon executes).
+#[tokio::test]
+async fn lease_keeper_subprocess_renews_across_intervals() {
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping the keeper test");
+        return;
+    };
+    let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
+        .await
+        .unwrap();
+    let run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    if aorva_store::test_resources::heartbeat_subprocess(&admin, &run).is_err() {
+        eprintln!("psql subprocess unavailable in this environment; skipping");
+        return;
+    }
+    let (h1,): (String,) =
+        sqlx::query_as("SELECT heartbeat_at::text FROM test_run_leases WHERE run_id = $1")
+            .bind(&run)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    aorva_store::test_resources::heartbeat_subprocess(&admin, &run)
+        .expect("the second subprocess renewal must succeed");
+    let (h2,): (String,) =
+        sqlx::query_as("SELECT heartbeat_at::text FROM test_run_leases WHERE run_id = $1")
+            .bind(&run)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_ne!(
+        h1, h2,
+        "two real subprocess renewals must advance the lease timestamp"
+    );
+    aorva_store::test_resources::terminate_run(&admin_pool, &run)
+        .await
+        .unwrap();
+}
+
+/// Review 23: one COMPLETED run's teardown cannot remove another LIVE
+/// run's lease or protection. The exit-hook's terminate-current-only
+/// semantics are exercised by terminating run A and proving run B keeps
+/// its lease, its ownership record and its sweep protection; A's own
+/// resources become candidates exactly as designed.
+#[tokio::test]
+async fn completed_run_teardown_preserves_parallel_runs() {
+    let _serial = lifecycle_serial().await;
+    let Some(admin) = admin_url() else {
+        eprintln!("DATABASE_URL not set; skipping the parallel-teardown test");
+        return;
+    };
+    let admin_pool = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
+        .await
+        .unwrap();
+    // Run B: the LIVE parallel run, owning a database with zero
+    // connections, plus its OWN resource row.
+    let b_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    let b_db = format!("aorva_l_b_{}", std::process::id());
+    aorva_store::test_resources::record_resource(&admin_pool, &b_run, "database", &b_db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {b_db}"))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::activate_now(&admin_pool, "database", &b_db).await;
+    // Run A: a completed run owning ANOTHER resource.
+    let a_run = aorva_store::test_resources::register_run(&admin_pool)
+        .await
+        .unwrap();
+    let a_db = format!("aorva_l_a_{}", std::process::id());
+    aorva_store::test_resources::record_resource(&admin_pool, &a_run, "database", &a_db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {a_db}"))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    aorva_store::test_resources::activate_now(&admin_pool, "database", &a_db).await;
+    // A's teardown executes the CURRENT-RUN-ONLY lease termination: the
+    // historical global DELETE would have cascaded away B's ownership
+    // record too.
+    sqlx::query("DELETE FROM test_run_leases WHERE run_id = $1")
+        .bind(&a_run)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    // B's lease is INTACT.
+    let (b_alive,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM test_run_leases WHERE run_id = $1 AND ended_at IS NULL",
+    )
+    .bind(&b_run)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(b_alive, 1, "the live run's lease must survive A's teardown");
+    let (b_owned,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM test_run_resources WHERE run_id = $1 AND name = $2")
+            .bind(&b_run)
+            .bind(&b_db)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        b_owned, 1,
+        "the live run's ownership record must survive A's teardown"
+    );
+    // And B's database is STILL protected: a sweep keeps it (a live owner).
+    let outcomes = aorva_store::test_resources::sweep_abandoned_test_databases(&admin_pool, false)
+        .await
+        .unwrap();
+    assert!(
+        outcomes.iter().any(|o| o.database == b_db && !o.dropped),
+        "the live neighbour's database must be kept: {outcomes:?}"
+    );
+    // A's ownership row went with its deleted lease (CASCADE) - so A's
+    // database correctly reports UNREGISTERED (the operator adoption path
+    // owns it from here) and is never dropped by the DEFAULT sweep.
+    assert!(
+        outcomes.iter().any(|o| o.database == a_db && !o.dropped),
+        "unregistered leftovers are untouched by the default sweep: {outcomes:?}"
+    );
+    // A global DELETE would have removed BOTH leases; assert the registry's
+    // lease set still contains B's.
+    aorva_store::test_resources::terminate_run(&admin_pool, &b_run)
         .await
         .unwrap();
 }

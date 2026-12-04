@@ -39,7 +39,13 @@ fn admin_base(admin: &str) -> String {
 /// record, terminated only by the exit hook) recording each database's
 /// ownership, called BEFORE the database becomes visible.
 async fn fixture_register_database(admin: &str, name: &str) {
-    test_databases().lock().unwrap().push(name.to_string());
+    // FAIL CLOSED (review 23): ownership is established BEFORE the resource
+    // is tracked, and any failure to establish it aborts the fixture - a
+    // resource that is destructibly torn down later must never have been
+    // created without an established, validated owner.
+    if aorva_store::test_resources::lease_lost() {
+        panic!("lease renewal failed: ownership is lost; refusing further resource use");
+    }
     if let Ok(admin_pool) =
         sqlx::PgPool::connect(aorva_store::test_admin_base(admin).as_str()).await
     {
@@ -47,36 +53,48 @@ async fn fixture_register_database(admin: &str, name: &str) {
         // (review 21): it registers once on first use and is terminated
         // only by the exit hook AFTER the tracked databases are dropped.
         // The daemon keeper (review 22) renews the lease every 60 seconds
-        // for the FULL test lifecycle; a failed heartbeat is loss of
-        // ownership and stops all further fixture resource use.
+        // for the FULL test lifecycle.
         let run = fixture_run_lease(&admin_pool).await;
+        *fixture_run_id().lock().unwrap_or_else(|p| p.into_inner()) = run.clone();
         let keeper = aorva_store::test_resources::ensure_keeper(admin, &run);
         let _ = keeper;
-        if aorva_store::test_resources::lease_lost() {
-            panic!("lease renewal failed: ownership is lost; refusing further resource use");
-        }
         if let Err(e) = aorva_store::test_resources::heartbeat(&admin_pool, &run).await {
             panic!("heartbeat failed; ownership lost (review 22): {e}");
         }
-        match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
-            .await
-        {
-            Ok(()) => {}
-            Err(e) if e.contains("conflicting ownership") => {
-                // Pre-existing registry rows from a crashed earlier run of
-                // this binary: reclaim the dead owner's resource.
-                let _ = aorva_store::test_resources::claim_resource(
-                    &admin_pool,
-                    &run,
-                    "database",
-                    name,
-                    false,
-                )
-                .await;
+        let established =
+            match aorva_store::test_resources::record_resource(&admin_pool, &run, "database", name)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) if e.contains("conflicting ownership") => {
+                    // Pre-existing registry rows from a crashed earlier run of
+                    // this binary: reclaim the dead owner's resource; the
+                    // claim itself must succeed or the fixture stops here.
+                    aorva_store::test_resources::claim_resource(
+                        &admin_pool,
+                        &run,
+                        "database",
+                        name,
+                        false,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+        match established {
+            Ok(()) => {
+                let _ = admin_pool.close().await;
+                // Track ONLY after ownership is established (review 23):
+                // the teardown list then refers to a validated resource.
+                test_databases().lock().unwrap().push(name.to_string());
             }
-            Err(_) => {}
+            Err(e) => {
+                let _ = admin_pool.close().await;
+                panic!(
+                    "ownership could not be established for database {name} (review 23 fail-closed): {e}"
+                );
+            }
         }
-        let _ = admin_pool.close().await;
     }
 }
 
@@ -120,11 +138,25 @@ extern "C" fn drop_all_tracked_at_exit() {
         let _ = out;
     }
     // The run lease terminates here - AFTER every tracked database is
-    // gone (review 21): the lease covers the full test lifecycle.
-    let _ = std::process::Command::new("psql")
-        .arg(&admin)
-        .args(["-tAc", "DELETE FROM test_run_leases"])
-        .output();
+    // gone (review 21): the lease covers the full test lifecycle. ONLY the
+    // current run's lease is terminated (review 23): a global DELETE would
+    // cascade away OTHER live runs' ownership records through the
+    // registry's foreign key and strip their protection mid-run.
+    let mine = {
+        let guard = fixture_run_id().lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
+    };
+    if !mine.is_empty() {
+        let _ = std::process::Command::new("psql")
+            .arg(&admin)
+            .args([
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                &format!("SELECT aorva_test_ensure_leases(); DELETE FROM test_run_leases WHERE run_id = '{mine}'"),
+            ])
+            .output();
+    }
 }
 
 /// The integration fixture's process-scoped run lease: registered ONCE per
@@ -140,6 +172,13 @@ async fn fixture_run_lease(pool: &sqlx::PgPool) -> String {
         .unwrap_or_else(|e| panic!("the fixture could not register its run lease: {e}"));
     let _ = RUN.set(run.clone());
     run
+}
+
+/// THIS process's own run lease id (set when the fixture first registers)
+/// so the exit hook can terminate ONLY its own lease (review 23).
+fn fixture_run_id() -> &'static std::sync::Mutex<String> {
+    static RUN: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
 fn test_databases() -> &'static std::sync::Mutex<Vec<String>> {

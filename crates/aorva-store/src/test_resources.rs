@@ -83,14 +83,17 @@ fn safe_identifier(name: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 pub async fn ensure_registry(pool: &sqlx::PgPool) -> Result<(), String> {
-    // SERIALISE the registry setup across PROCESSES (review 22 CI): two
-    // test binaries ALTERing/CREATEing the same tables concurrently race
-    // inside PostgreSQL's catalog (pg_type duplicate under load). A
-    // session-scoped advisory lock makes the DDL strict; it releases when
-    // this connection closes.
+    // SERIALISE the registry setup across PROCESSES (review 22 CI) on ONE
+    // connection with a TRANSACTION-scoped advisory lock (review 23): the
+    // lock releases with the transaction whatever the error path, and a
+    // single-connection pool can never self-deadlock waiting on its own
+    // session lock.
     let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    sqlx::raw_sql("SELECT pg_advisory_lock(hashtext('aorva_test_registry_ddl'))")
-        .execute(&mut *conn)
+    let mut tx = sqlx::Acquire::begin(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('aorva_test_registry_ddl'))")
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
     sqlx::raw_sql(
@@ -106,42 +109,17 @@ pub async fn ensure_registry(pool: &sqlx::PgPool) -> Result<(), String> {
              run_id text NOT NULL REFERENCES test_run_leases(run_id) ON DELETE CASCADE,  
              kind text NOT NULL,  
              name text NOT NULL,  
-             PRIMARY KEY (kind, name))",
-    )
-    .execute(&mut *pool.acquire().await.map_err(|e| e.to_string())?)
-    .await
-    .map_err(|e| e.to_string())?;
-    // Review-22 columns: additive and idempotent. Under concurrency (a
-    // parallel test binary ALTERing the same table) an ALTER can fail
-    // transiently; the columns are then verified directly - both present
-    // means the registry is ready, whatever the race outcome was.
-    let alters = sqlx::raw_sql(
-        "ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS oid bigint 
-         ; 
-         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS 
+             PRIMARY KEY (kind, name))  
+         ;  
+         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS oid bigint  
+         ;  
+         ALTER TABLE test_run_resources ADD COLUMN IF NOT EXISTS  
              state text NOT NULL DEFAULT 'active'",
     )
-    .execute(&mut *pool.acquire().await.map_err(|e| e.to_string())?)
-    .await;
-    if alters.is_err() {
-        let ready: (bool,) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM information_schema.columns 
-              WHERE table_name = 'test_run_resources' 
-                AND column_name IN ('oid', 'state')) = 2",
-        )
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if !ready.0 {
-            let _ = sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('aorva_test_registry_ddl'))")
-                .execute(&mut *conn)
-                .await;
-            return Err("registry columns oid/state missing (ALTER race)".into());
-        }
-    }
-    let _ = sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('aorva_test_registry_ddl'))")
-        .execute(&mut *conn)
-        .await;
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -158,6 +136,32 @@ pub static LEASE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 static KEEPER: std::sync::OnceLock<LeaseKeeper> = std::sync::OnceLock::new();
 
+/// One REAL subprocess renewal of the keeper's lease (review 23): the
+/// exact statement path the daemon thread executes, exposed so tests can
+/// prove successful renewal across multiple intervals.
+pub fn heartbeat_subprocess(admin: &str, run_id: &str) -> Result<(), String> {
+    let out = std::process::Command::new("psql")
+        .arg(admin)
+        .args(["-v", "ON_ERROR_STOP=1", "-c"])
+        .arg(format!(
+            "UPDATE test_run_leases SET heartbeat_at = now() 
+             WHERE run_id = '{run_id}' 
+               AND ended_at IS NULL 
+               AND heartbeat_at > now() - make_interval(secs => {LEASE_SECONDS})"
+        ))
+        .output()
+        .map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && stdout.trim().starts_with("UPDATE 1") {
+        Ok(())
+    } else {
+        Err(format!(
+            "subprocess renewal failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
 pub fn ensure_keeper(admin: &str, run_id: &str) -> &'static LeaseKeeper {
     KEEPER.get_or_init(|| {
         let keeper = LeaseKeeper {
@@ -167,28 +171,11 @@ pub fn ensure_keeper(admin: &str, run_id: &str) -> &'static LeaseKeeper {
         let thread_admin = admin.to_string();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            let renewed = std::process::Command::new("psql")
-                .arg(&thread_admin)
-                .args(["-v", "ON_ERROR_STOP=1"])
-                .arg(format!(
-                    "UPDATE test_run_leases SET heartbeat_at = now() 
-                         WHERE run_id = '{thread_run}' 
-                           AND ended_at IS NULL 
-                           AND heartbeat_at > now() - make_interval(secs => {LEASE_SECONDS})"
-                ))
-                .output();
-            let ok = match renewed {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    stdout.trim().starts_with("UPDATE 1")
-                }
-                _ => false,
-            };
-            if !ok {
+            if heartbeat_subprocess(&thread_admin, &thread_run).is_err() {
                 LEASE_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
                 eprintln!(
                     "aorva-test-lifecycle: lease renewal FAILED for {thread_run}; \
-                         ownership is lost and further resource use is refused"
+                     ownership is lost and further resource use is refused"
                 );
                 return;
             }
@@ -840,6 +827,21 @@ pub async fn sweep_abandoned_test_databases_ex(
             continue;
         }
         if emergency && sessions > 0 {
+            // IDENTITY BEFORE TERMINATION (review 23): never terminate
+            // sessions of a resource whose OID has drifted since the claim.
+            let live_term = current_oid(pool, "database", &name).await.unwrap_or(None);
+            if live_term != Some(live_oid) {
+                outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
+                    database: name,
+                    active_sessions: sessions,
+                    dropped: false,
+                    reason: format!(
+                        "kept: identity drifted before termination (now {live_term:?})"
+                    ),
+                });
+                continue;
+            }
             let term = sqlx::query(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity 
                  WHERE datname = $1 AND pid <> pg_backend_pid()",
@@ -861,8 +863,32 @@ pub async fn sweep_abandoned_test_databases_ex(
         }
         // Ordinary mode: a plain quoted DROP, NO FORCE - the drop FAILS if
         // a connection raced in, and the failure is reported as kept.
-        // FINAL IDENTITY VALIDATION (review 22): refuse the drop when the
-        // name now resolves to a different OID (resource-name reuse).
+        // FINAL IDENTITY VALIDATION (review 23): the inventory's OID is a
+        // SNAPSHOT; the CURRENT catalog OID is re-read HERE, immediately
+        // before destructive use, and the identity check applies to IT.
+        let live_now = current_oid(pool, "database", &name).await.unwrap_or(None);
+        if live_now != Some(live_oid) {
+            // The resource changed identity (dropped and re-created) since
+            // the inventory: retire the stale entry and never destroy the
+            // current resource in this pass.
+            let _ = sqlx::query(
+                "UPDATE test_run_resources SET state = 'claimed' 
+                 WHERE kind = 'database' AND name = $1",
+            )
+            .bind(&name)
+            .execute(pool)
+            .await;
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Kept,
+                database: name,
+                active_sessions: -1,
+                dropped: false,
+                reason: format!(
+                    "kept: inventory OID {live_oid} != current catalog OID {live_now:?}; re-inventoried"
+                ),
+            });
+            continue;
+        }
         let (registered_oid,): (Option<Option<i64>>,) = sqlx::query_as(
             "SELECT oid FROM test_run_resources WHERE kind = 'database' AND name = $1",
         )
@@ -931,7 +957,7 @@ pub async fn sweep_abandoned_test_databases_ex(
             },
         });
     }
-    match roles_sweep(pool, emergency, &mut failures).await {
+    match roles_sweep(pool, emergency, &claimant, &mut failures).await {
         Ok(role_outcomes) => outcomes.extend(role_outcomes),
         Err(e) => {
             outcomes.push(SweepOutcome {
@@ -965,6 +991,7 @@ pub fn sweep_failures(outcomes: &[SweepOutcome]) -> usize {
 async fn roles_sweep(
     pool: &sqlx::PgPool,
     emergency: bool,
+    sweep_claimant: &str,
     failures: &mut usize,
 ) -> Result<Vec<SweepOutcome>, String> {
     let mut outcomes = Vec::new();
@@ -1045,7 +1072,36 @@ async fn roles_sweep(
             });
             continue;
         }
+        // ATOMIC CLAIM (review 23): roles follow the SAME claim-and-validate
+        // lifecycle as databases - the sweep's own run takes ownership of
+        // the expired/unregistered role in a single serialised path BEFORE
+        // any destructive statement, and live owners are always refused.
+        if let Err(e) = claim_resource(pool, sweep_claimant, "role", &role, false).await {
+            outcomes.push(SweepOutcome {
+                status: SweepStatus::Failed,
+                database: format!("role:{role}"),
+                active_sessions: sessions,
+                dropped: false,
+                reason: format!("claim failed: {e}"),
+            });
+            *failures += 1;
+            continue;
+        }
         if emergency && sessions > 0 {
+            // IDENTITY BEFORE TERMINATION (review 23): a role whose OID has
+            // drifted since the inventory is never terminated in this pass.
+            let live_term = current_oid(pool, "role", &role).await.unwrap_or(None);
+            if live_term.is_none() {
+                outcomes.push(SweepOutcome {
+                    status: SweepStatus::Kept,
+                    database: format!("role:{role}"),
+                    active_sessions: sessions,
+                    dropped: false,
+                    reason: "kept: role identity drifted before termination".into(),
+                });
+                *failures += 1;
+                continue;
+            }
             let term = sqlx::query(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity 
                  WHERE usename = $1",

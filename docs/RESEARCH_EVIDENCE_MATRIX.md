@@ -44,15 +44,15 @@ formal refinement:
 
 | Claim | Implementation enforcement | Tests that would catch a violation | Measured evidence | Residual trust assumptions |
 | --- | --- | --- | --- | --- |
-| Accounting is complete: no privacy-consuming execution escapes the budget | `transition_job` (SQL definer) is the only charge path; the domain lock orders every writer (A2); CHECK constraints cap the domain | `proofs/check_model.py` P1/P2 over the full reachable space; reserve/release/abort integration tests in `crates/aorva-store/tests/store.rs` | 92 green workspace tests; the model checker reproduces 752768/4277352/227952 in CI every push | PostgreSQL serialisation and crash semantics (A1); the operator decides uncertain charges (A5) |
+| Accounted workloads cannot exceed the declared privacy budget under the stated trust assumptions (completeness is relative to what the accounting boundary can see) | `transition_job` (SQL definer) is the only charge path; the domain lock orders every writer (A2); CHECK constraints cap the domain | `proofs/check_model.py` P1/P2 over the full reachable space; reserve/release/abort integration tests in `crates/aorva-store/tests/store.rs` | 92 green workspace tests; the model checker reproduces 752768/4277352/227952 in CI every push | PostgreSQL serialisation and crash semantics (A1); the operator decides uncertain charges (A5) |
 | Accounting survives crashes and concurrency | Authoritative SQL boundary; advisory lock ordering (maintenance -> domain -> job) everywhere; outbox exactly-once (P5-P7) | Killed-session determinism test; the outbox model assertions P5-P7; deadlock-interleaving integration test (review 18) | 10/10 mutation battery (each broken variant of the transition is caught by its named property) | The database's transactional guarantees; the operator key is trusted config, never request data |
-| Execution authorisation binds a real workload to a pre-charged reservation | Reserve -> operator-signed start token -> bind (atomic at start) -> worker-signed evidence -> verified reconcile; claims must cover the reservation | `start_rejects_claims_that_do_not_cover_the_reservation`, `signed_evidence_chain_binds_run_to_reservation`, token/adversarial tests (mismatched config, foreign job, rogue worker key, expired token) | The committed benchmark evidence carries the full chain per workload (reserve, bind, reconcile, receipt) | The operator start key and the verifier key come from trusted configuration; a malicious worker can only fail closed |
+| Execution is authorised against a RESERVED privacy budget; the actual charge is settled afterwards from independently verified evidence | Reserve -> operator-signed start token -> bind (atomic at start) -> worker-signed evidence -> verified reconcile; claims must cover the reservation | `start_rejects_claims_that_do_not_cover_the_reservation`, `signed_evidence_chain_binds_run_to_reservation`, token/adversarial tests (mismatched config, foreign job, rogue worker key, expired token) | The committed benchmark evidence carries the full chain per workload (reserve, bind, reconcile, receipt) | The operator start key and the verifier key come from trusted configuration; authenticated evidence prevents forged authorisation, but does not prevent a malicious worker from misreporting the execution after training (detection is evidence verification, not provenance) |
 | Privacy accounting evidence faithfully describes the actual training | Evidence derives from the ACTUAL Opacus result (steps, sample rate, accountant estimate); epsilon re-derived independently; reconciled bound <= reservation sized by a pre-authorisation recomputation | The training experiment asserts the result matches the declared configuration; `verify_evidence.py` FAIL stops the benchmark | The committed research JSON records per-run: accountant epsilon 4.152671, recomputed epsilon, epsilon_fixed 4152670905, delta 1e-5, steps 20, sample rate 0.05, verifier VERDICT: PASS | The worker environment itself (a malicious worker could still misreport steps AFTER training: detection is evidence verification, not provenance); Opacus' RDP accountant correctness |
 | Compliance receipts are independently verifiable, once | The verifier signs a structured receipt over the authenticated evidence digest; the store anchors the verifier key in configuration; replay is rejected by receipt hash | Receipt-trust-root tests; unsigned/oversigned/foreign-verifier refusals in the store suite | The training experiment consumes the verifier-emitted receipt through the same boundary | The verifier's key material; timestamp monotonicity |
 | Publication is controlled and revocable (P8, P9) | Registration (definer, bytes must hash the settled digest) -> authorisation (authenticator) -> single-use permit -> egress (egress identity) -> confirmation; every revocation re-checks current eligibility | Negative controls: substituted artifact refused (asserted reason); revoked receipt blocks egress with a specific rejection; the post-state asserted (no disclosure row, permit unconsumed) | Committed control latencies with the exact refusal reasons in `benchmarks/results/research/results.json` | The trusted services (authenticator, egress) hold their keys; disclosure durability after the service confirms delivery is reported, not witnessed (delivery acknowledgement is service-reported) |
 | Receipts are committed to a transparency ledger with signed checkpoints | Receipt -> durable obligation -> ledger append (exactly once) -> signed checkpoint (operator key from trusted config); one accepted root | The ledger integration suite (37 tests) incl. checkpoint consistency and inclusion proofs; RFC 9162-style range verification in `crates/aorva-ledger/src/proofs.rs` | The committed study runs record 1,100 committed receipt events at ~594 B/event | The ledger operator key; checkpoint witnessing by an EXTERNAL party is NOT yet implemented (external checkpoint witnessing: none) |
-| The resource-lifecycle tooling cannot destroy a live test's resources | Registry with OID binding + provisioning/claimed states; ownership precedes visibility; claims are atomic, expire on PostgreSQL's clock, cannot be revived; identity re-validated immediately before any destructive statement | `cleanup_respects_ownership_and_liveness`, `cleanup_cli_read_only_and_adopt_contract`, `expired_lease_cannot_be_revived_and_claim_is_atomic`, `resource_identity_reuse_and_concurrent_claims` drive the ACTUAL cleanup binary | The committed runs leave zero leftover test databases; the sweep reports every failure | The operator invoking emergency mode has vouched; the shared cluster's admin URL is trusted |
-| Performance: the protected protocol's overhead around real training | The full lifecycle (reserve, authorise, training, reconcile, receipt, ledger, acceptance, registration, publication) measured against identical training alone | Raw observation labels + clean-tree provenance assertion in every research run | Warm-median baseline 0.2090 s vs complete protected 5.2717 s (25.22x); excluding the ENTIRE independent verification subprocess 2.5897x; three warm pairs: EXPLORATORY, not generalisable to larger models (see the paper's limitations) | Single-host, single-database environment; the verifier subprocess cost includes a cold python/torch import (~4.7 s) |
+| The resource-lifecycle tooling is DESIGNED to protect live resources (OID-bound identity, ownership-first registration, unrevivable leases), subject to its own correctness and lease-window assumptions | Registry with OID binding + provisioning/claimed states; ownership precedes visibility; claims are atomic, expire on PostgreSQL's clock, cannot be revived; identity re-validated immediately before any destructive statement | `cleanup_respects_ownership_and_liveness`, `cleanup_cli_read_only_and_adopt_contract`, `expired_lease_cannot_be_revived_and_claim_is_atomic`, `resource_identity_reuse_and_concurrent_claims` drive the ACTUAL cleanup binary | The committed runs leave zero leftover test databases; the sweep reports every failure | The operator invoking emergency mode has vouched; the shared cluster's admin URL is trusted |
+| Performance: an observational measurement of the protected protocol around real training | The full lifecycle (reserve, authorise, training, reconcile, receipt, ledger, acceptance, registration, publication) measured against identical training alone | Raw observation labels + clean-tree provenance assertion in every research run | Warm-median baseline 0.2090 s vs complete protected 5.2717 s (25.22x); excluding the ENTIRE independent verification subprocess 2.5897x; three warm pairs: EXPLORATORY, not generalisable to larger models (see the paper's limitations) | A shared-use development laptop (everyday workloads alongside) with PostgreSQL reached through a tunnel: FEASIBILITY measurements. Run-to-run differences are observational, not demonstrated regressions and not a stable capacity figure; the verifier subprocess cost includes a cold python/torch import (~7 s measured) |
 | Concurrency correctness | The authoritative boundary serialises writers; the model abstracts concurrent transitions | `concurrent_reservations_never_overspend`, `concurrent_receipts_cannot_supersede_decisions` | Sustained windows: 4.69/14.61/18.99 settled workloads per second at 1/4/16 clients with reported spread | The tunnel-based cluster's environmental variation dominates run-to-run differences (recorded across runs) |
 
 ## What the matrix does NOT claim
@@ -64,3 +64,38 @@ formal refinement:
   deployment, no external checkpoint witnessing yet.
 - No claim of generalised training overhead: three warm pairs of a 20-step
   synthetic task bound nothing about larger models.
+
+
+## Where each measured claim lives
+
+Exact committed artifacts (do not cite these numbers without the commit):
+
+- **Training evidence and fidelity, matched training, verifier PASS,
+  negative controls, publication and throughput medians, ledger storage**:
+  `benchmarks/results/research/results.json` and `summary.md`, committed at
+  `076ee9a` (research generation of the review-23 cycle; measured at a clean
+  tree recorded in their `environment.source_snapshot`). The smoke
+  counterpart is `benchmarks/results/smoke/*` at `16d6d66`'s parent
+  `9e05989`.
+- **Run-to-run environmental variation**: the
+  `run_variation_vs_prior_commit` block of the same research artifact
+  (comparing against the review-22 generation at `b42377f`-era commits).
+- **Formal model (P1-P4 and the P5-P8 mutation battery)**: the CI run of
+  commit `16d6d66` (GitHub Actions run 47318174252; job `model` reproduces
+  `proofs/check_model.py`: 752,768 states / 4,277,352 transitions / 227,952
+  frozen, 10/10 mutants). Locally: `python3 proofs/check_model.py`.
+- **Release/publication-safety tests (P8, P9)**:
+  `crates/aorva-store/tests/store.rs` (release-gate matrix and the
+  receipt/release adversarial set) and the ledger integration suite
+  `crates/aorva-ledger/tests/integration.rs` (37 tests), both at `16d6d66`.
+- **Resource-lifecycle regressions (reviews 19-23)**:
+  `crates/aorva-store/tests/store.rs::cleanup_respects_ownership_and_liveness`,
+  `::cleanup_cli_read_only_and_adopt_contract`,
+  `::expired_lease_cannot_be_revived_and_claim_is_atomic`,
+  `::resource_identity_reuse_and_concurrent_claims`,
+  `::lease_keeper_subprocess_renews_across_intervals`,
+  `::completed_run_teardown_preserves_parallel_runs`, plus
+  `crates/aorva-store/tests/test_resources.rs` helpers - driven with the
+  ACTUAL `aorva_test_cleanup` binary where marked.
+- **The full gate battery**: `docs/REPRODUCIBILITY.md` section "The gate
+  battery"; every push runs it (see the repo's Actions history).
