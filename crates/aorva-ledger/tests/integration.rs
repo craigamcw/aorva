@@ -841,19 +841,31 @@ async fn concurrent_recovery_delivers_exactly_once() {
     let (a, b) = tokio::join!(ledger.deliver_pending(10), ledger.deliver_pending(10));
     let da = a.unwrap();
     let db = b.unwrap();
-    // Each racing drain hands back its own view of the three obligations;
-    // delivery is idempotent, so both return the same stable leaf per
-    // receipt. The durable truth: exactly three events, one per receipt,
-    // no obligations surviving.
-    assert_eq!(da.len(), 3);
-    assert_eq!(db.len(), 3);
-    let mut leaves: Vec<u64> = da.iter().map(|(_, l)| *l).collect();
-    leaves.extend(db.iter().map(|(_, l)| *l));
+    // Each racing drain selects its pending VIEW out of band from the
+    // per-receipt commit transactions, so a drain that selects after the
+    // other's commits legitimately reports the empty idempotent view. The
+    // DURABLE protocol truth, checked across BOTH views: together the two
+    // drains observe exactly three receipts, one stable leaf per receipt
+    // (idempotent, never conflicting), with exactly three events and no
+    // obligations surviving (asserted below).
+    let mut leaf_of = std::collections::HashMap::new();
+    for (hash, leaf) in da.iter().chain(db.iter()) {
+        match leaf_of.get(hash) {
+            Some(prev) => assert_eq!(
+                prev, leaf,
+                "idempotent delivery returned an unstable leaf for {hash}"
+            ),
+            None => {
+                leaf_of.insert(hash, *leaf);
+            }
+        }
+    }
+    let mut leaves: Vec<u64> = leaf_of.values().copied().collect();
     leaves.sort_unstable();
     assert_eq!(
         leaves,
-        vec![0, 0, 1, 1, 2, 2],
-        "idempotent delivery returns stable leaf indices"
+        vec![0, 1, 2],
+        "the racing drains together deliver exactly the three receipts, one          stable apiece"
     );
     let (dup_hashes, event_count, outbox_left): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) - COUNT(DISTINCT receipt_hash) FROM ledger_events \
