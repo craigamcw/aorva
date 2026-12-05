@@ -3903,171 +3903,362 @@ fn deadlock_message_ledger(outcome: &Result<String, LedgerError>) -> Option<Stri
 // The receiver is a separate python3 process over loopback TCP with
 // deterministic barriers (piped READY line, per-chunk ACK reads and the
 // final RECV line; no timing sleeps). Machine-readable rows are written
-// to benchmarks/publication_boundary/results.json.
+// only to an explicitly requested, fresh external run directory.
 
 pub mod pubex {
-    // (json re-exported publicly below for the scenarios)
-
     pub use serde_json::json;
     use serde_json::{Map, Value};
-    use std::io::{Read, Write};
-
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::PathBuf;
     use std::process::{Child, Stdio};
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
-    /// The committed results sink. Rows are keyed by scenario id; a subset
-    /// rerun preserves the other scenarios' rows of the generation.
-    pub struct Sink {
-        pub path: std::path::PathBuf,
-        pub rows: std::sync::Mutex<Map<String, Value>>,
+    pub const REVOKED: &str = "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued";
+    pub const CONSUMED: &str = "disclosure refused: the permit is already consumed (single-use)";
+    pub const POLICY: &str = "publication refused: the release policy does not authorise this workload at the authorisation point";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const SCENARIOS: [&str; 9] = [
+        "F11-A", "F11-B", "F11-C", "F12-A", "F12-B", "F12-C", "F13-A", "F13-B", "F13-C",
+    ];
+
+    struct Sink {
+        output: Option<PathBuf>,
+        revision: String,
+        dirty: bool,
+        rows: Map<String, Value>,
+    }
+    static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
+
+    pub fn git(first: &str, second: &str) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([first, second])
+            .output()
+            .expect("git invocation");
+        assert!(out.status.success(), "git provenance command failed");
+        String::from_utf8(out.stdout)
+            .expect("git stdout UTF-8")
+            .trim()
+            .to_owned()
     }
 
-    pub fn sink() -> &'static Sink {
-        static SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
-        SINK.get_or_init(|| {
-            let path = std::path::PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../benchmarks/publication_boundary/results.json"
-            ));
-            let rows = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|b| serde_json::from_str::<Value>(&b).ok())
-                .and_then(|v| v.get("scenarios").cloned())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            Sink {
-                path,
-                rows: std::sync::Mutex::new(rows),
-            }
-        })
+    pub fn harness_hash() -> String {
+        format!("{:x}", Sha256::digest(include_bytes!("integration.rs")))
+    }
+
+    /// A short deterministic role-name suffix derived from the fresh
+    /// database name: PostgreSQL identifiers are capped at 63 bytes and the
+    /// generated test database names exceed any readable truncation.
+    pub fn short_tag(s: &str) -> String {
+        format!("{:x}", Sha256::digest(s.as_bytes()))[..8].to_string()
+    }
+
+    pub fn begin(revision: &str) {
+        let dirty = !git("status", "--porcelain").is_empty();
+        let output = std::env::var_os("AORVA_PUBEX_OUTPUT").map(|value| {
+            let path = PathBuf::from(value);
+            assert!(
+                path.is_absolute(),
+                "output must be an absolute, new directory"
+            );
+            let parent = path
+                .parent()
+                .expect("output parent")
+                .canonicalize()
+                .expect("existing output parent");
+            let root = PathBuf::from(git("rev-parse", "--show-toplevel"))
+                .canonicalize()
+                .expect("checkout root");
+            assert!(
+                !parent.starts_with(root),
+                "research results must be written outside the checkout"
+            );
+            assert!(!dirty, "archived experiment runs require a clean tree");
+            assert_eq!(
+                std::fs::read(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration.rs")
+                )
+                .expect("source file")
+                .as_slice(),
+                &include_bytes!("integration.rs")[..],
+                "compiled harness differs from source"
+            );
+            let target = parent.join(path.file_name().expect("output directory name"));
+            std::fs::create_dir(&target).expect("refusing existing output directory");
+            target
+        });
+        assert!(
+            SINK.set(Mutex::new(Sink {
+                output,
+                revision: revision.to_owned(),
+                dirty,
+                rows: Map::new()
+            }))
+            .is_ok(),
+            "experiment initialized twice"
+        );
+        flush(false, false);
+    }
+
+    fn flush(complete: bool, success: bool) {
+        let sink = SINK
+            .get()
+            .expect("experiment not initialized")
+            .lock()
+            .unwrap();
+        let Some(output) = &sink.output else {
+            return;
+        };
+        let doc = json!({
+            "experiment": "publication-boundary failure injection (F11-F13)",
+            "harness_revision": "pubex-harness-v2",
+            "harness_sha256": harness_hash(),
+            "source_commit": sink.revision,
+            "authoritative_baseline": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+            "tree_dirty": sink.dirty,
+            "complete": complete,
+            "all_assertions_passed": success,
+            "expected_scenarios": SCENARIOS,
+            "fixture_disclosure": "administratively seeded committed synthetic workload; controlled publication semantics only",
+            "interruption_kind": "explicit transaction rollback or controlled socket interruption, not process crash",
+            "scenarios": sink.rows,
+        });
+        let tmp = output.join("results.json.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .expect("new result staging file");
+        file.write_all(&serde_json::to_vec_pretty(&doc).unwrap())
+            .expect("write results");
+        file.sync_all().expect("sync results");
+        drop(file);
+        std::fs::rename(&tmp, output.join("results.json")).expect("publish results atomically");
+        std::fs::File::open(output)
+            .expect("open result directory")
+            .sync_all()
+            .expect("sync result directory");
     }
 
     pub fn put(id: &str, row: Value) {
-        let sink = sink();
-        sink.rows.lock().unwrap().insert(id.to_string(), row);
-        flush();
+        assert!(SCENARIOS.contains(&id), "unknown experiment ID");
+        let mut sink = SINK.get().unwrap().lock().unwrap();
+        assert!(
+            sink.rows.insert(id.to_string(), row).is_none(),
+            "duplicate scenario row"
+        );
+        drop(sink);
+        flush(false, false);
     }
 
-    pub fn flush() {
-        let sink = sink();
-        let rows = sink.rows.lock().unwrap().clone();
-        let doc = json!({
-            "experiment": "publication-boundary failure injection (F11-F13)",
-            "harness_revision": "pubex-harness-v1",
-            "harness_source": "crates/aorva-ledger/tests/integration.rs (fn publication_boundary_experiments)",
-            "written_by": "cargo test -p aorva-ledger --test integration publication_boundary_experiments (AORVA_REQUIRE_DB=1)",
-            "fixture_disclosure": "committed workloads are seeded administratively; the experiments isolate PUBLICATION SEMANTICS and do not validate the complete authenticated training lifecycle",
-            "scenarios": rows,
-        });
-        let _ = std::fs::create_dir_all(sink.path.parent().unwrap());
-        let _ = std::fs::write(&sink.path, serde_json::to_vec_pretty(&doc).unwrap());
+    pub fn finish(success: bool) {
+        let sink = SINK.get().unwrap().lock().unwrap();
+        assert!(
+            SCENARIOS.iter().all(|id| sink.rows.contains_key(*id)),
+            "incomplete experiment"
+        );
+        assert_eq!(sink.rows.len(), SCENARIOS.len());
+        drop(sink);
+        flush(true, success);
     }
 
-    /// The receiver subprocess (a separate PROCESS over loopback TCP): reads
-    /// length-prefixed frames (u64 LE length + payload; a zero-length frame
-    /// ends the transfer), appends payloads to its output file, ACKs each
-    /// frame with "ACK <total bytes>", and on EOF prints "RECV <bytes>
-    /// <sha256>". All synchronisation is blocking pipe/socket reads.
+    const SCRIPT: &str = r#"
+import socket,sys,os,struct,hashlib
+out=sys.argv[1]
+with socket.socket() as srv:
+    srv.settimeout(30)
+    srv.bind(('127.0.0.1',0))
+    srv.listen(1)
+    print('READY',srv.getsockname()[1],flush=True)
+    conn,_=srv.accept()
+    with conn,open(os.path.join(out,'received.bin'),'xb') as f:
+        conn.settimeout(30)
+        n=0
+        h=hashlib.sha256()
+        def take(size):
+            data=bytearray()
+            while len(data)<size:
+                part=conn.recv(size-len(data))
+                if not part: break
+                data.extend(part)
+            return bytes(data)
+        while True:
+            header=take(8)
+            if not header: break
+            if len(header)!=8: raise RuntimeError('partial frame header')
+            length=struct.unpack('<Q',header)[0]
+            if length==0: break
+            if length>32: raise RuntimeError('oversized synthetic frame')
+            data=take(length)
+            n+=len(data)
+            h.update(data)
+            f.write(data)
+            f.flush()
+            if len(data)!=length: break
+            conn.sendall(('ACK '+str(n)+'\n').encode())
+        f.flush()
+        os.fsync(f.fileno())
+    print('RECV',n,h.hexdigest(),flush=True)
+"#;
+
     pub struct Receiver {
-        pub child: Child,
+        child: Child,
+        lines: mpsc::Receiver<Result<String, String>>,
+        dir: PathBuf,
+        cleaned: bool,
         pub port: u16,
     }
 
     impl Receiver {
-        pub fn spawn(dir: &std::path::Path) -> Receiver {
-            let script = "import socket,sys,os,struct,hashlib\nout=sys.argv[1]\nsrv=socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\nsrv.bind(('127.0.0.1',0))\nsrv.listen(1)\nsys.stdout.write('READY '+str(srv.getsockname()[1])+'\\n')\nsys.stdout.flush()\nconn,_=srv.accept()\nn=0\nh=hashlib.sha256()\nf=open(os.path.join(out,'received.bin'),'wb')\nwhile True:\n    hdr=b''\n    while len(hdr)<8:\n        c=conn.recv(8-len(hdr))\n        if not c:\n            break\n        hdr+=c\n    if len(hdr)<8:\n        break\n    ln=struct.unpack('<Q',hdr)[0]\n    if ln==0:\n        break\n    got=b''\n    while len(got)<ln:\n        c=conn.recv(min(65536,ln-len(got)))\n        if not c:\n            break\n        got+=c\n    n+=len(got)\n    h.update(got)\n    f.write(got)\n    f.flush()\n    conn.sendall(b'ACK '+str(n).encode()+b'\\n')\nf.close()\nsys.stdout.write('RECV '+str(n)+' '+h.hexdigest()+'\\n')\nsys.stdout.flush()\n";
-            let child = std::process::Command::new("python3")
+        pub fn spawn(dir: PathBuf) -> Self {
+            let mut child = std::process::Command::new("python3")
                 .arg("-c")
-                .arg(script)
-                .arg(dir)
+                .arg(SCRIPT)
+                .arg(&dir)
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("spawn python3 receiver");
-            Receiver { child, port: 0 }
-        }
-
-        /// Deterministic start barrier: blocking read of the READY line.
-        pub fn ready(&mut self) {
-            let mut buf = [0u8; 64];
-            let n = self
-                .child
-                .stdout
-                .as_mut()
-                .unwrap()
-                .read(&mut buf)
-                .expect("receiver READY line");
-            let line = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(line.starts_with("READY "), "receiver not ready: {line}");
-            self.port = line
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .expect("receiver port");
-        }
-
-        /// Deterministic completion barrier: read the receiver stdout to EOF
-        /// (the receiver exits when the adapter drops the TCP stream) and
-        /// return the final RECV line.
-        pub fn final_line(&mut self) -> String {
-            let mut all = String::new();
-            self.child
-                .stdout
-                .as_mut()
-                .unwrap()
-                .read_to_string(&mut all)
-                .ok();
-            let _ = self.child.wait();
-            for line in all.lines().rev() {
-                if line.starts_with("RECV ") {
-                    return line.to_string();
+            let stdout = child.stdout.take().expect("receiver stdout");
+            let (tx, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    if tx.send(line.map_err(|e| e.to_string())).is_err() {
+                        break;
+                    }
                 }
+            });
+            Self {
+                child,
+                lines,
+                dir,
+                cleaned: false,
+                port: 0,
             }
-            format!("RECV missing ({all})")
+        }
+
+        fn next_line(&self) -> String {
+            self.lines
+                .recv_timeout(TIMEOUT)
+                .expect("receiver deadline or closed pipe")
+                .expect("receiver pipe read")
+        }
+
+        pub fn ready(&mut self) {
+            let line = self.next_line();
+            let mut parts = line.split_whitespace();
+            assert_eq!(parts.next(), Some("READY"));
+            self.port = parts.next().expect("port").parse().expect("valid port");
+            assert!(self.port != 0 && parts.next().is_none());
+        }
+
+        pub fn final_line(&mut self) -> String {
+            let line = self.next_line();
+            assert!(line.starts_with("RECV "), "unexpected receiver output");
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Some(status) = self.child.try_wait().expect("receiver wait") {
+                    assert!(status.success(), "receiver failed");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "receiver exit deadline");
+                // Only polling process termination; no experiment ordering relies on sleep.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let retained = self.retained_bytes();
+            assert_eq!(
+                line,
+                format!("RECV {} {:x}", retained.len(), Sha256::digest(&retained))
+            );
+            line
+        }
+
+        pub fn retained_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.dir.join("received.bin")).expect("receiver retained artifact")
+        }
+
+        pub fn cleanup(&mut self) {
+            std::fs::remove_dir_all(&self.dir).expect("remove receiver scratch");
+            self.cleaned = true;
         }
     }
 
-    /// The adapter's framed sender: u64 LE length + payload; a zero-length
-    /// frame ends the transfer; every non-empty frame is ACKed with the
-    /// cumulative byte count (an explicit barrier; no sleeps for ordering).
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                if let Err(e) = self.child.kill() {
+                    eprintln!("receiver kill failed: {e}");
+                }
+                if let Err(e) = self.child.wait() {
+                    eprintln!("receiver reap failed: {e}");
+                }
+            }
+            if !self.cleaned {
+                if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+                    eprintln!("receiver scratch cleanup failed: {e}");
+                }
+            }
+        }
+    }
+
     pub struct Sender {
-        pub conn: std::net::TcpStream,
+        conn: BufReader<TcpStream>,
+        sent: usize,
     }
 
     impl Sender {
-        pub fn connect(port: u16) -> Sender {
-            let conn = std::net::TcpStream::connect(("127.0.0.1", port)).expect("receiver connect");
-            Sender { conn }
+        pub fn connect(port: u16) -> Self {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let conn = TcpStream::connect_timeout(&addr, TIMEOUT).expect("receiver connect");
+            conn.set_read_timeout(Some(TIMEOUT)).expect("read deadline");
+            conn.set_write_timeout(Some(TIMEOUT))
+                .expect("write deadline");
+            Self {
+                conn: BufReader::new(conn),
+                sent: 0,
+            }
         }
 
-        /// Send one frame; returns the receiver's cumulative byte count
-        /// after the frame, or None when the pipe broke.
         pub fn frame(&mut self, payload: &[u8]) -> Option<usize> {
-            let mut buf = Vec::with_capacity(8 + payload.len());
-            buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-            buf.extend_from_slice(payload);
-            self.conn.write_all(&buf).ok()?;
+            self.conn
+                .get_mut()
+                .write_all(&(payload.len() as u64).to_le_bytes())
+                .expect("frame length");
+            self.conn
+                .get_mut()
+                .write_all(payload)
+                .expect("frame payload");
             if payload.is_empty() {
                 return Some(0);
             }
-            let mut ack = [0u8; 48];
-            let n = self.conn.read(&mut ack).ok()?;
-            let line = String::from_utf8_lossy(&ack[..n]).to_string();
-            line.split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<usize>().ok())
+            self.sent += payload.len();
+            let mut ack = String::new();
+            self.conn
+                .read_line(&mut ack)
+                .expect("receiver ACK deadline");
+            assert_eq!(
+                ack,
+                format!("ACK {}\n", self.sent),
+                "invalid cumulative ACK"
+            );
+            Some(self.sent)
         }
 
-        /// A deterministic interruption point: the stream is dropped without
-        /// the END frame (the receiver observes the truncated stream).
         pub fn interrupt(self) {
-            drop(self.conn);
+            drop(self);
         }
     }
 
     pub fn unhex(s: &str) -> Vec<u8> {
+        assert!(
+            s.is_ascii() && (s.len() & 1) == 0,
+            "invalid artifact encoding"
+        );
         (0..s.len())
             .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex bytes"))
             .collect()
     }
 }
@@ -4123,34 +4314,124 @@ struct PubexFixture {
     model_bytes: String,
 }
 
-impl Drop for PubexFixture {
-    fn drop(&mut self) {
-        // Reverse the four restricted sessions. Drop is synchronous, so the
-        // REVOKE+DROP is executed through one psql subprocess per session
-        // (no nested async runtime); a synchronous fallback is required
-        // because a scenario panics before its explicit cleanup.
-        let sql = "REVOKE CONNECT ON DATABASE {db} FROM {role}; DROP ROLE IF EXISTS {role};";
+impl PubexFixture {
+    async fn cleanup(&self) -> Result<(), String> {
+        use aorva_store::test_resources as tr;
+        let pool = sqlx::PgPool::connect(&admin_base(&self.admin))
+            .await
+            .map_err(|e| e.to_string())?;
+        let run = fixture_run_id().lock().unwrap().clone();
+        let mut errors = Vec::new();
         for role in [&self.roles.0, &self.roles.1, &self.roles.2] {
-            let url = admin_base(&self.admin);
-            let _ = std::process::Command::new("psql")
-                .arg(&url)
-                .arg("-c")
-                .arg(sql.replace("{db}", &self.db_name).replace("{role}", role))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let outcome: Result<(), String> = async {
+                tr::heartbeat(&pool, &run).await?;
+                let registered: (String, Option<i64>) = sqlx::query_as(
+                    "SELECT run_id, oid FROM test_run_resources WHERE kind='role' AND name=$1"
+                ).bind(role).fetch_one(&pool).await.map_err(|e| e.to_string())?;
+                if registered.0 != run || registered.1.is_none() || tr::current_oid(&pool, "role", role).await? != registered.1 {
+                    return Err("role ownership or identity mismatch".into());
+                }
+                // All identifiers are generated locally from a fixed prefix and numeric suffix.
+                sqlx::raw_sql(&format!("REVOKE CONNECT ON DATABASE {} FROM {}; DROP ROLE {};", self.db_name, role, role))
+                    .execute(&pool).await.map_err(|e| e.to_string())?;
+                if tr::current_oid(&pool, "role", role).await?.is_some() {
+                    return Err("role still exists after DROP".into());
+                }
+                let deleted = sqlx::query("DELETE FROM test_run_resources WHERE kind='role' AND name=$1 AND run_id=$2 AND oid=$3")
+                    .bind(role).bind(&run).bind(registered.1).execute(&pool).await.map_err(|e| e.to_string())?;
+                if deleted.rows_affected() != 1 { return Err("role registry archival failed".into()); }
+                Ok(())
+            }.await;
+            if let Err(e) = outcome {
+                errors.push(format!("{role}: {e}"));
+            }
+        }
+        pool.close().await;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
+}
+
+async fn pubex_role(admin: &str, db: &str, role: &str, group: &str) -> String {
+    use aorva_store::test_resources as tr;
+    let pool = sqlx::PgPool::connect(&admin_base(admin)).await.unwrap();
+    let run = fixture_run_id().lock().unwrap().clone();
+    tr::record_resource_guarded(&pool, admin, &run, "role", role)
+        .await
+        .unwrap();
+    assert!(
+        tr::current_oid(&pool, "role", role)
+            .await
+            .unwrap()
+            .is_none(),
+        "refusing existing role"
+    );
+    // A synthetic disposable-cluster credential, unique to this generated role.
+    // Never printed or included in result files.
+    let base = admin_base(admin);
+    let password = format!("session-{role}");
+    assert!(
+        role.len() <= 63
+            && role
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    assert!(
+        db.len() <= 63
+            && db
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    assert!(matches!(
+        group,
+        "aorva_authenticator" | "aorva_publish" | "aorva_egress"
+    ));
+    sqlx::raw_sql(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'; GRANT {group} TO {role}; GRANT CONNECT ON DATABASE {db} TO {role};"))
+        .execute(&pool).await.unwrap();
+    let authority = base.rsplit_once('/').unwrap().0;
+    let url = format!("{authority}/{db}?user={role}&password={password}");
+    tr::activate_now(&pool, "role", role).await;
+    pool.close().await;
+    url
 }
 
 async fn pubex_fixture(tag: &str) -> PubexFixture {
     let store_pair = connect_fresh().await;
     let store = store_pair.0;
     let admin = required_admin().unwrap();
+    // Bind THIS experiment database's live OID in the registry (the shared
+    // fixture's own lifecycle code is unchanged): the process-exit hook can
+    // then tear the database down through the ONE destructive interface,
+    // leaving no new residual resources behind the experiments.
+    {
+        let registry = sqlx::PgPool::connect(aorva_store::test_admin_base(&admin).as_str())
+            .await
+            .unwrap();
+        let run = fixture_run_id()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        aorva_store::test_resources::heartbeat(&registry, &run)
+            .await
+            .expect("fixture lease healthy");
+        let owned_db: (String,) = sqlx::query_as("SELECT current_database()")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+        aorva_store::test_resources::activate_now(&registry, "database", &owned_db.0).await;
+        registry.close().await;
+    }
     let (db_name,): (String,) = sqlx::query_as("SELECT current_database()")
         .fetch_one(store.pool_ref())
         .await
         .unwrap();
+    // PostgreSQL identifiers are capped at 63 bytes: derive a short,
+    // deterministic suffix from the fresh database name (unique per run)
+    // instead of embedding its over-long registry ids.
+    let short_suffix = pubex::short_tag(&db_name);
     let authority = PublicationAuthority::connect(&store);
     let ledger_operator = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
     let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
@@ -4166,7 +4447,6 @@ async fn pubex_fixture(tag: &str) -> PubexFixture {
     .execute(store.pool_ref())
     .await
     .unwrap();
-    store.designate_ledger("aorva-main").await.unwrap();
     store.designate_ledger("aorva-main").await.unwrap();
     let seq = record_receipt(
         &store,
@@ -4201,15 +4481,10 @@ async fn pubex_fixture(tag: &str) -> PubexFixture {
         .unwrap();
     let (size, root) = root_size_of(&store, "aorva-main").await;
     // The AUTHENTICATOR restricted session accepts the checkpoint.
-    let auth_role = format!("aorva_it_pbxk_{tag}_{}", std::process::id());
-    let auth_url = create_restricted_session(
-        &admin_base(&admin),
-        &db_name,
-        &auth_role,
-        "aorva_authenticator",
-    )
-    .await;
+    let auth_role = format!("aorva_it_pbxk_{tag}_{short_suffix}");
+    let auth_url = pubex_role(&admin, &db_name, &auth_role, "aorva_authenticator").await;
     let mut auth_conn = sqlx::PgConnection::connect(&auth_url).await.unwrap();
+    pubex_assert_identity(&mut auth_conn, "aorva_authenticator").await;
     sqlx::query(
         "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
     )
@@ -4218,27 +4493,22 @@ async fn pubex_fixture(tag: &str) -> PubexFixture {
     .execute(&mut auth_conn)
     .await
     .unwrap();
+    auth_conn.close().await.unwrap();
     // The PUBLISH restricted session mints the permit.
-    let publish_role = format!("aorva_it_pbxp_{tag}_{}", std::process::id());
-    let publish_url = create_restricted_session(
-        &admin_base(&admin),
-        &db_name,
-        &publish_role,
-        "aorva_publish",
-    )
-    .await;
+    let publish_role = format!("aorva_it_pbxp_{tag}_{short_suffix}");
+    let publish_url = pubex_role(&admin, &db_name, &publish_role, "aorva_publish").await;
     let mut publish_conn = sqlx::PgConnection::connect(&publish_url).await.unwrap();
+    pubex_assert_identity(&mut publish_conn, "aorva_publish").await;
     let (permit,): (String,) = sqlx::query_as("SELECT request_model_publication('job1', $1)")
         .bind(&model_digest)
         .fetch_one(&mut publish_conn)
         .await
         .unwrap();
+    publish_conn.close().await.unwrap();
     // The EGRESS restricted session owns the byte path AND the
     // confirmation (migration 033's isolated grant matrix).
-    let egress_role = format!("aorva_it_pbxe_{tag}_{}", std::process::id());
-    let egress_url =
-        create_restricted_session(&admin_base(&admin), &db_name, &egress_role, "aorva_egress")
-            .await;
+    let egress_role = format!("aorva_it_pbxe_{tag}_{short_suffix}");
+    let egress_url = pubex_role(&admin, &db_name, &egress_role, "aorva_egress").await;
     PubexFixture {
         store,
         db_name,
@@ -4251,6 +4521,16 @@ async fn pubex_fixture(tag: &str) -> PubexFixture {
     }
 }
 
+async fn pubex_assert_identity(conn: &mut sqlx::PgConnection, group: &str) {
+    let (name, member, superuser): (String, bool, bool) = sqlx::query_as(
+        "SELECT session_user::text, pg_has_role(session_user, $1::name, 'MEMBER'), rolsuper FROM pg_roles WHERE rolname=session_user"
+    ).bind(group).fetch_one(conn).await.unwrap();
+    assert!(
+        name.starts_with("aorva_it_pbx") && member && !superuser,
+        "unexpected service identity"
+    );
+}
+
 impl PubexFixture {
     /// The read-only durable post-state snapshot.
     async fn state(&self) -> serde_json::Value {
@@ -4258,6 +4538,16 @@ impl PubexFixture {
         let (disc,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM publication_disclosure WHERE permit_token = $1")
                 .bind(&self.permit)
+                .fetch_one(s.pool_ref())
+                .await
+                .unwrap();
+        let workload_disc: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM publication_disclosure WHERE job='job1'")
+                .fetch_one(s.pool_ref())
+                .await
+                .unwrap();
+        let workload_permits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM publication_permits WHERE job='job1'")
                 .fetch_one(s.pool_ref())
                 .await
                 .unwrap();
@@ -4303,7 +4593,9 @@ impl PubexFixture {
         json!({
             "disclosure_record_count": disc,
             "egress_lifecycle_state": egress.map(|e| e.0).unwrap_or_else(|| "absent".into()),
-            "permit_consumed_state": permit_row.unwrap_or((false,)).0,
+            "permit_consumed_state": permit_row.map(|(consumed,)| consumed),
+            "workload_disclosure_count": workload_disc,
+            "workload_permit_count": workload_permits,
             "accounting_held_spent": {
                 "held_e": held_e, "held_d": held_d,
                 "spent_e": spent_e, "spent_d": spent_d,
@@ -4314,9 +4606,11 @@ impl PubexFixture {
 
     /// A fresh autocommit EGRESS-identity connection.
     async fn egress_conn(&self) -> sqlx::PgConnection {
-        sqlx::PgConnection::connect(&self.egress_url)
+        let mut conn = sqlx::PgConnection::connect(&self.egress_url)
             .await
-            .expect("egress session")
+            .expect("egress session");
+        pubex_assert_identity(&mut conn, "aorva_egress").await;
+        conn
     }
 
     /// Confirm. The confirmation reporter is the EGRESS service identity:
@@ -4368,9 +4662,7 @@ impl PubexFixture {
     /// back afterwards).
     async fn attempt_egress_tx(&self) -> Result<(String,), sqlx::Error> {
         use sqlx::Connection as _;
-        let mut conn = sqlx::PgConnection::connect(&self.egress_url)
-            .await
-            .expect("egress session");
+        let mut conn = self.egress_conn().await;
         let mut tx = conn.begin().await.expect("egress transaction");
         let outcome = sqlx::query_as::<_, (String,)>(
             "SELECT record_model_disclosure('job1', $1, 'egress-service')",
@@ -4378,14 +4670,15 @@ impl PubexFixture {
         .bind(&self.permit)
         .fetch_one(&mut *tx)
         .await;
-        let _ = tx.rollback().await;
+        tx.rollback()
+            .await
+            .expect("rollback refused egress transaction");
         outcome
     }
 
     fn scratch(&self, stage: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("aorva_pubex_{}_{}", stage, std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("aorva_pubex_{}_{}", stage, self.db_name));
+        std::fs::create_dir(&dir).expect("fresh receiver scratch directory");
         dir
     }
 }
@@ -4420,7 +4713,8 @@ async fn pubex_record_verdict(
 /// Per-scenario metadata common to every row.
 fn pubex_metadata(row: &mut PubexRow, sha: &str, postgre_version: &str) {
     row.set("source_commit", json!(sha));
-    row.set("harness_revision", json!("pubex-harness-v1"));
+    row.set("harness_revision", json!("pubex-harness-v2"));
+    row.set("harness_sha256", json!(pubex::harness_hash()));
     row.set("postgres_version", json!(postgre_version));
     row.set("fixture_seeded_administratively", json!(true));
     row.set("service_identities", json!({
@@ -4457,8 +4751,58 @@ use pubex::json; // (macro re-export)
 
 /// Archive a row and register failures.
 fn pubex_archive(row: PubexRow, failures: &mut Vec<String>) {
+    let mut row = row;
+    let before = row.0["state_before"].clone();
+    let after = row.0["state_after"].clone();
+    row.check(
+        "accounting exposure unchanged (all scenarios)",
+        before["accounting_held_spent"] == after["accounting_held_spent"],
+        "accounting snapshot changed",
+    );
+    row.check(
+        "original permit exists before and after",
+        before["permit_consumed_state"] == false && after["permit_consumed_state"].is_boolean(),
+        "permit absent or initially consumed",
+    );
+    row.check(
+        "no additional workload disclosure",
+        after["workload_disclosure_count"] == after["disclosure_record_count"],
+        "unexpected additional disclosure",
+    );
+    row.check(
+        "exactly one workload permit before and after",
+        before["workload_permit_count"] == 1 && after["workload_permit_count"] == 1,
+        "unexpected permit count",
+    );
+    let no_egress = matches!(
+        row.0["scenario_id"].as_str().unwrap(),
+        "F11-A" | "F11-B" | "F12-A" | "F13-A"
+    );
+    if no_egress {
+        row.check(
+            "no durable egress lifecycle on rollback/refusal",
+            after["egress_lifecycle_state"] == "absent"
+                && after["disclosure_record_count"] == 0
+                && after["permit_consumed_state"] == false,
+            "unexpected durable egress state",
+        );
+    }
+    let expected_verdict = if row.0["scenario_id"].as_str().unwrap().starts_with("F13") {
+        "revoked"
+    } else {
+        "pass"
+    };
+    row.check(
+        "effective receipt verdict",
+        after["effective_receipt_verdict"] == expected_verdict,
+        "unexpected final verdict",
+    );
     let mut value = row.0;
+    value["actual_outcome"] = json!({"receiver_bytes": value["receiver_byte_count"], "receiver_digest": value["received_artifact_digest"], "durable_state": after, "rejection_reason": value["rejection_reason"]});
     value["assertion_result"] = if row.1 { json!("FAIL") } else { json!("PASS") };
+    if row.1 {
+        value["classification"] = json!("FAIL");
+    }
     let id = value["scenario_id"].as_str().unwrap_or("?").to_string();
     if row.1 {
         failures.push(id.clone());
@@ -4466,18 +4810,14 @@ fn pubex_archive(row: PubexRow, failures: &mut Vec<String>) {
     pubex::put(&id, value);
 }
 
-/// The deterministic driver for F11–F13. One database per scenario; every
-/// row is archived regardless of assertion outcomes; the test fails at the
-/// END if any assertion failed, so the results file always carries the
-/// complete observations.
+/// Deterministic driver for F11–F13. One database per scenario. Explicit
+/// rollbacks and socket closes simulate interruptions, not killed processes.
+/// A panic can leave an incomplete run; only a complete marker plus nine
+/// new successful rows counts as a completed experimental generation.
 #[tokio::test]
 async fn publication_boundary_experiments() {
-    let git_sha = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "git-unavailable".to_string());
+    let git_sha = pubex::git("rev-parse", "HEAD");
+    pubex::begin(&git_sha);
     let Some(admin_url) = required_admin() else {
         // Fail closed: this suite must never silently skip on a missing
         // database. A running cluster is part of the experiment contract
@@ -4493,7 +4833,7 @@ async fn publication_boundary_experiments() {
                 .unwrap(),
         )
         .await
-        .unwrap_or_else(|_| "pg-version-unavailable".to_string());
+        .expect("PostgreSQL server version");
     let sha = git_sha.clone();
     let mut failures: Vec<String> = Vec::new();
 
@@ -4517,9 +4857,11 @@ async fn publication_boundary_experiments() {
             ),
         );
         let expected_digest = sha256_hex(&fixture.model_bytes);
-        let payload = pubex::unhex(&fixture.model_bytes);
-        row.set("expected_artifact_size", json!(payload.len()));
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f11a"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f11a"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
@@ -4531,6 +4873,9 @@ async fn publication_boundary_experiments() {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        let payload = pubex::unhex(&bytes);
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         assert_eq!(
             bytes, fixture.model_bytes,
             "the disclosure returns the registered bytes"
@@ -4546,7 +4891,7 @@ async fn publication_boundary_experiments() {
         let mut sender = pubex::Sender::connect(receiver.port);
         let acked =
             sender.frame(&payload[..16]).is_some() && sender.frame(&payload[16..]).is_some();
-        let _ = sender.frame(&[]); // END frame
+        assert_eq!(sender.frame(&[]), Some(0)); // END frame
         let final_line = receiver.final_line();
         drop(sender);
         let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
@@ -4580,6 +4925,19 @@ async fn publication_boundary_experiments() {
             after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values differ across the rollback",
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4600,18 +4958,24 @@ async fn publication_boundary_experiments() {
             "transaction_ordering",
             json!("BEGIN; record_model_disclosure (bytes buffered internally); ROLLBACK; no forwarding"),
         );
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f11b"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f11b"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
         let mut eg = fixture.egress_conn().await;
         let mut tx = eg.begin().await.unwrap();
-        let _bytes: (String,) =
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         row.set(
             "commit_or_rollback_outcome",
             json!("ROLLED BACK before any forwarding"),
@@ -4655,6 +5019,19 @@ async fn publication_boundary_experiments() {
             after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values differ across the rollback",
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4676,9 +5053,11 @@ async fn publication_boundary_experiments() {
             json!("BEGIN; record_model_disclosure; COMMIT; FORWARD frames+END; receiver ACK; confirm_egress after acknowledgement"),
         );
         let expected_digest = sha256_hex(&fixture.model_bytes);
-        let payload = pubex::unhex(&fixture.model_bytes);
-        row.set("expected_artifact_size", json!(payload.len()));
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f11c"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f11c"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
@@ -4690,6 +5069,9 @@ async fn publication_boundary_experiments() {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        let payload = pubex::unhex(&bytes);
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         tx.commit().await.unwrap();
         row.set(
             "commit_or_rollback_outcome",
@@ -4705,7 +5087,7 @@ async fn publication_boundary_experiments() {
         let mut sender = pubex::Sender::connect(receiver.port);
         let acked =
             sender.frame(&payload[..16]).is_some() && sender.frame(&payload[16..]).is_some();
-        let _ = sender.frame(&[]); // END frame
+        assert_eq!(sender.frame(&[]), Some(0)); // END frame
         let final_line = receiver.final_line();
         let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
         assert_eq!(
@@ -4713,6 +5095,10 @@ async fn publication_boundary_experiments() {
             "the disclosure returns the registered bytes"
         );
         // Confirmation only AFTER the receiver completed (final RECV read).
+        assert!(
+            acked && rec_bytes == payload.len() && rec_digest == expected_digest,
+            "receiver did not acknowledge complete matching artifact"
+        );
         let confirmed = fixture.confirm().await;
         let after = fixture.state().await;
         row.set("state_after", after.clone());
@@ -4742,6 +5128,19 @@ async fn publication_boundary_experiments() {
                 after["egress_lifecycle_state"]
             ),
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4759,20 +5158,26 @@ async fn publication_boundary_experiments() {
         pubex_metadata(&mut row, &sha, &pg_version);
         row.set(
             "transaction_ordering",
-            json!("BEGIN; record_model_disclosure (bytes buffered); adapter interrupted: ROLLBACK, no forwarding"),
+            json!("BEGIN; record_model_disclosure (bytes buffered); simulated interruption: ROLLBACK, no forwarding"),
         );
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f12a"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f12a"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
         let mut eg = fixture.egress_conn().await;
         let mut tx = eg.begin().await.unwrap();
-        let _bytes: (String,) =
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         // The deterministic interruption point: the adapter drops the
         // transaction without commit and never forwards.
         tx.rollback().await.unwrap();
@@ -4817,6 +5222,19 @@ async fn publication_boundary_experiments() {
             after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values differ across the interruption",
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4834,27 +5252,33 @@ async fn publication_boundary_experiments() {
         pubex_metadata(&mut row, &sha, &pg_version);
         row.set(
             "transaction_ordering",
-            json!("BEGIN; record_model_disclosure; COMMIT; adapter interrupted: no forwarding"),
+            json!("BEGIN; record_model_disclosure; COMMIT; simulated interruption: no forwarding"),
         );
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f12b"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f12b"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
         let mut eg = fixture.egress_conn().await;
         let mut tx = eg.begin().await.unwrap();
-        let (_bytes,): (String,) =
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         tx.commit().await.unwrap();
         row.set(
             "commit_or_rollback_outcome",
             json!("COMMITTED; transfer interrupted before any byte"),
         );
 
-        row.set("actual_outcome", json!("zero external bytes; the durable state conservatively marks the artifact potentially disclosed (transfer_started) until verification or reconciliation")); // The adapter dies before contacting the receiver.
+        row.set("actual_outcome", json!("zero external bytes; the durable state conservatively marks the artifact potentially disclosed (transfer_started) until verification or reconciliation")); // Simulated interruption: no payload is forwarded.
         pubex::Sender::connect(receiver.port).interrupt();
         let final_line = receiver.final_line();
         let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
@@ -4889,6 +5313,19 @@ async fn publication_boundary_experiments() {
             after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values differ across the interruption",
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4909,20 +5346,25 @@ async fn publication_boundary_experiments() {
             "transaction_ordering",
             json!("BEGIN; record_model_disclosure; COMMIT; FORWARD prefix frame; ACK; INTERRUPT mid-transfer"),
         );
-        let payload = pubex::unhex(&fixture.model_bytes);
-        row.set("expected_artifact_size", json!(payload.len()));
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f12c"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f12c"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
         let mut eg = fixture.egress_conn().await;
         let mut tx = eg.begin().await.unwrap();
-        let (_bytes,): (String,) =
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        let payload = pubex::unhex(&bytes);
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         tx.commit().await.unwrap();
         row.set(
             "commit_or_rollback_outcome",
@@ -4974,6 +5416,19 @@ async fn publication_boundary_experiments() {
                 after["accounting_held_spent"] != before["accounting_held_spent"]
             ),
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -4995,7 +5450,11 @@ async fn publication_boundary_experiments() {
             "transaction_ordering",
             json!("permit issued; newer authenticated adverse receipt COMMITTED; egress attempted (autocommit) and refused; second attempt inside an explicit transaction also refused"),
         );
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f13a"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f13a"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
@@ -5005,6 +5464,11 @@ async fn publication_boundary_experiments() {
         //    snapshot reflects the committed verdict).
         let after_revoke = fixture.state().await;
         row.set("state_after_revocation", after_revoke.clone());
+        row.check(
+            "revocation committed before egress",
+            after_revoke["effective_receipt_verdict"] == "revoked",
+            "revocation not observed",
+        );
         // 4. Attempt egress with the ORIGINAL permit (autocommit, egress
         //    identity) and capture the ACTUAL refusal reason.
         let refusal = fixture.attempt_egress().await;
@@ -5037,7 +5501,7 @@ async fn publication_boundary_experiments() {
         row.set("received_artifact_digest", json!(rec_digest));
         row.check(
             "egress is refused for the expected POLICY reason (not an unrelated error)",
-            refusal.is_err() && refusal_db.contains("CHANGED") && refusal_tx.contains("CHANGED"),
+            refusal.is_err() && refusal_db == pubex::REVOKED && refusal_tx == pubex::REVOKED,
             &format!("autocommit={refusal_db} explicit_tx={refusal_tx}"),
         );
         row.check(
@@ -5060,6 +5524,18 @@ async fn publication_boundary_experiments() {
             after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values differ after the refused egress",
         );
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -5082,21 +5558,26 @@ async fn publication_boundary_experiments() {
             json!("BEGIN; record_model_disclosure; COMMIT; PAUSE (explicit barrier); newer adverse receipt COMMITTED in a separate transaction; RESUME forwarding frames+END; receiver ACK; confirm attempt afterwards"),
         );
         let expected_digest = sha256_hex(&fixture.model_bytes);
-        let payload = pubex::unhex(&fixture.model_bytes);
-        row.set("expected_artifact_size", json!(payload.len()));
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f13b"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f13b"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
         // Commit the authoritative egress (pre-revocation).
         let mut eg = fixture.egress_conn().await;
         let mut tx = eg.begin().await.unwrap();
-        let (_bytes,): (String,) =
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        let payload = pubex::unhex(&bytes);
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&fixture.model_bytes));
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
         tx.commit().await.unwrap();
         row.set(
             "commit_or_rollback_outcome",
@@ -5110,13 +5591,25 @@ async fn publication_boundary_experiments() {
         let mid_state = fixture.state().await;
         row.set("state_at_revocation_commit", mid_state.clone());
         row.set("revoked_receipt_verified_at", json!(revoked_at));
+        row.check(
+            "revoked before forwarding",
+            mid_state["effective_receipt_verdict"] == "revoked"
+                && mid_state["egress_lifecycle_state"] == "transfer_started"
+                && mid_state["disclosure_record_count"] == 1
+                && mid_state["permit_consumed_state"] == true,
+            "unexpected mid-state",
+        );
         // Resume the forwarding operation.
         let mut sender = pubex::Sender::connect(receiver.port);
         let acked = sender.frame(&payload).is_some();
-        let _ = sender.frame(&[]); // END frame
+        assert_eq!(sender.frame(&[]), Some(0)); // END frame
         let final_line = receiver.final_line();
         let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
         // A confirm attempt afterwards records what the trusted reporter saw.
+        assert!(
+            acked && rec_bytes == payload.len() && rec_digest == expected_digest,
+            "receiver did not acknowledge complete matching artifact"
+        );
         let confirmed = fixture.confirm().await;
         let after = fixture.state().await;
         row.set("state_after", after.clone());
@@ -5148,7 +5641,24 @@ async fn publication_boundary_experiments() {
             "classification_finding",
             json!("authoritative decision-time eligibility; physical transmission-time eligibility is NOT enforced; conservative disclosure bookkeeping keeps the artifact accounted; physical transmission is trusted to the egress service"),
         );
-        let _ = confirmed;
+        row.check(
+            "confirmation after revocation succeeds",
+            confirmed.is_ok() && after["egress_lifecycle_state"] == "confirmed_delivery",
+            "confirmation failed or lifecycle wrong",
+        );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
@@ -5167,29 +5677,38 @@ async fn publication_boundary_experiments() {
         pubex_metadata(&mut row, &sha, &pg_version);
         row.set(
             "transaction_ordering",
-            json!("autocommit egress; full transfer + receiver ACK; confirm after acknowledgement; newer adverse receipt COMMITTED; second egress attempt with the ORIGINAL permit; fresh permit mint attempted"),
+            json!("explicit committed egress; full transfer + receiver ACK; confirm after acknowledgement; newer adverse receipt COMMITTED; second egress attempt with the ORIGINAL permit; fresh permit mint attempted"),
         );
         let expected_digest = sha256_hex(&fixture.model_bytes);
-        let payload = pubex::unhex(&fixture.model_bytes);
-        row.set("expected_artifact_size", json!(payload.len()));
-        let mut receiver = pubex::Receiver::spawn(&fixture.scratch("f13c"));
+        row.set(
+            "expected_artifact_size",
+            json!(fixture.model_bytes.len() / 2),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f13c"));
         receiver.ready();
         let before = fixture.state().await;
         row.set("state_before", before.clone());
-        // 1. Complete a valid disclosure (autocommit by the egress identity).
-        let bytes: Result<(String,), sqlx::Error> =
+        // 1. Complete a valid disclosure with explicit commit acknowledgement.
+        let mut eg = fixture.egress_conn().await;
+        let mut tx = eg.begin().await.unwrap();
+        let (bytes,): (String,) =
             sqlx::query_as("SELECT record_model_disclosure('job1', $1, 'experiments-egress')")
                 .bind(&fixture.permit)
-                .fetch_one(&mut fixture.egress_conn().await)
-                .await;
-        let bytes = bytes.expect("the first valid disclosure must succeed");
-        assert_eq!(bytes.0, fixture.model_bytes);
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(sha256_hex(&bytes), expected_digest);
+        let payload = pubex::unhex(&bytes);
+        row.set("egress_return_digest", json!(sha256_hex(&bytes)));
+        tx.commit().await.unwrap();
         // 2. Full transfer; the receiver acknowledges every frame.
         let mut sender = pubex::Sender::connect(receiver.port);
-        sender.frame(&payload);
-        let _ = sender.frame(&[]); // END frame
+        assert_eq!(sender.frame(&payload), Some(payload.len()));
+        assert_eq!(sender.frame(&[]), Some(0)); // END frame
         let final_line = receiver.final_line();
         let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
+        assert_eq!(rec_bytes, payload.len());
+        assert_eq!(rec_digest, expected_digest);
         // 3. Confirm AFTER the receiver acknowledged successful receipt.
         fixture.confirm().await.unwrap();
         let delivered_state = fixture.state().await;
@@ -5253,6 +5772,12 @@ async fn publication_boundary_experiments() {
         );
         row.set("receiver_byte_count", json!(rec_bytes));
         row.set("received_artifact_digest", json!(rec_digest.clone()));
+        let retained = receiver.retained_bytes();
+        row.check(
+            "receiver file remains identical after revocation",
+            retained == payload,
+            "receiver file differs",
+        );
         row.check(
             "previously delivered bytes cannot be retracted (receiver digest matches the confirmed delivery)",
             rec_bytes == payload.len() && rec_digest == expected_digest,
@@ -5260,12 +5785,17 @@ async fn publication_boundary_experiments() {
         );
         row.check(
             "historical disclosure records remain intact",
-            after["disclosure_record_count"].as_i64().unwrap_or(0) >= 1,
+            after["disclosure_record_count"] == 1
+                && after["workload_disclosure_count"] == 1
+                && after["workload_permit_count"] == 1
+                && after["egress_lifecycle_state"] == "confirmed_delivery",
             &after["disclosure_record_count"].to_string(),
         );
         row.check(
             "subsequent disclosure attempts are refused",
-            second_refusal.contains("CHANGED") || second_refusal.contains("consumed"),
+            second_refusal == pubex::CONSUMED
+                && fresh_outcome["fresh_permit"] == "issuance failed"
+                && fresh_outcome["reason"] == pubex::POLICY,
             &second_refusal,
         );
         row.check(
@@ -5274,11 +5804,24 @@ async fn publication_boundary_experiments() {
                 && after["accounting_held_spent"] == before["accounting_held_spent"],
             "held/spent values changed after the revocation",
         );
+        eg.close().await.unwrap();
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
         pubex_archive(row, &mut failures);
         drop(fixture);
     }
 
-    pubex::flush();
+    pubex::finish(failures.is_empty());
     if failures.is_empty() {
         println!("publication_boundary_experiments: all 9 scenarios recorded PASS/OBSERVED_LIMITATION rows");
     }
