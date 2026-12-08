@@ -279,7 +279,7 @@ async fn provision() -> Ctx {
             "A1" => assert!(
                 probe(
                     "transition_job".into(),
-                    "SELECT reported_e, reported_d INTO v_claim_e, v_claim_d".into()
+                    "SELECT a.reported_e, a.reported_d INTO v_claim_e, v_claim_d".into()
                 )
                 .await,
                 "the A1 overlay (reported-claim charging) must be applied"
