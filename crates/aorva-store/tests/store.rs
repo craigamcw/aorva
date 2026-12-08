@@ -4386,7 +4386,7 @@ async fn legacy_frame_quarantined_then_recovered_via_supported_interfaces() {
     )
     .bind(CFG_A)
     .bind(ART_OK)
-    .bind(&"e".repeat(64))
+    .bind("e".repeat(64))
     .bind(RES_E as i64)
     .bind(RES_D as i64)
     .fetch_one(store.pool_ref())
@@ -4543,11 +4543,13 @@ async fn legacy_frame_quarantined_then_recovered_via_supported_interfaces() {
     s_record_envelope(
         store.pool_ref(),
         &verifier,
-        "r32-recovery",
-        &fresh_digest,
-        &auth_id,
-        &token_digest,
-        (db_now - 1) as u64,
+        (
+            "r32-recovery",
+            &fresh_digest,
+            &auth_id,
+            token_digest,
+            (db_now - 1) as u64,
+        ),
         &fresh_canonical,
     )
     .await;
@@ -4586,24 +4588,21 @@ async fn legacy_frame_quarantined_then_recovered_via_supported_interfaces() {
 async fn s_record_envelope(
     pool: &sqlx::PgPool,
     verifier: &SigningKey,
-    job: &str,
-    digest: &str,
-    auth_id: &str,
-    token_digest: &str,
-    verified_at: u64,
+    frame: (&str, &str, &str, String, u64),
     canonical: &str,
 ) {
+    let (job, digest, auth_id, token_digest, verified_at) = frame;
     // The recovery receipt through the authenticated interface: the payload
     // verifies under the trusted verifier key, exactly as the wrapper binds
     // it (the same definer, same columns).
     let payload = aorva_store::signing::ReceiptPayload {
         accountant: "opacus-rdp".into(),
-        auth_id: auth_id.into(),
+        auth_id: auth_id.to_string(),
         delta_fixed: RES_D,
-        evidence_digest: digest.into(),
+        evidence_digest: digest.to_string(),
         epsilon_fixed: RES_E,
         job: job.into(),
-        token_digest: token_digest.into(),
+        token_digest: token_digest.to_string(),
         verifier_id: "r32-verifier".into(),
         verified_at,
         verdict: "pass".into(),
