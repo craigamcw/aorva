@@ -6,3 +6,13 @@ detected:
 Abstract reachable states, transitions, states with frozen domain:
 670148 3819540 202032
 Mutation tests detected (P5/P6/P7/P8 non-vacuity): 13/13
+
+review 29 (evidence-reproduction sprint, corrected constants): the reviewer's
+fault classes (M1-M5), the independently detected cap guards and the
+freeze-irreversibility property are all exercised; the costs and caps bind
+each capped dimension first for a distinct reachable state (the previous
+costs let the delta cap mask the epsilon cap, as the reviewer observed):
+Abstract reachable states, transitions, states with frozen domain:
+1363376 7731360 408256
+Mutation tests detected: 16/16 (adds P12a epsilon guard, P12b delta guard,
+P14a freeze irreversibility; M2-equivalent = P10a, M5-equivalent = P14a)

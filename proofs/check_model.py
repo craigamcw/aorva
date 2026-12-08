@@ -86,9 +86,24 @@ exploration is not an assertion of a value against itself.
 """
 from collections import deque
 
-JOBS = 3
-COSTS = ((1, 2), (2, 1), (1, 1))
-CAP = (3, 3)
+JOBS = 4
+# Review-29 evidence-reproduction correction (reviewer finding 2): the
+# costs and caps are chosen so EACH cap binds first for a DISTINCT
+# reachable state, instead of the delta cap masking the epsilon cap (the
+# old choice ((1, 2), (2, 1), (1, 1)) with cap (3, 3) blocked every case
+# the epsilon cap would). With these constants, and three independent
+# fault traces:
+# - epsilon-only breach (P12a): reserve job0 (2, 1) then job1 (2, 1):
+#   held (4, 2) with epsilon 4 > 3 and delta 2 <= 2;
+# - delta-only breach (P12b): charge job2 (spent (1, 2)) then reserve
+#   job0: held+spent (2, 3) with delta 3 > 2 and epsilon 2 <= 3;
+# - freeze-irreversibility trace (P14a): reserve job2 + job3 ((2, 2)),
+#   start job3, overcap job3 (domain frozen, job2 still reserved),
+#   cancel job2: the freeze must NOT lift.
+# MAX_RECEIPTS stays 2; the fourth job replaces the old three-job space's
+# cap combinations without widening any dimension.
+COSTS = ((2, 1), (2, 1), (1, 2), (1, 0))
+CAP = (3, 2)
 ACTIVE = ("reserved", "running", "uncertain")
 CHARGED = ("committed", "charged_uncertain")
 # The authoritative receipt boundary (012 store_authenticated_receipt) binds
@@ -215,7 +230,7 @@ def spec_confirm_requires_egress(published, i):
 
 
 MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f",
-           "P10a", "P11a", "P11b")
+           "P10a", "P11a", "P11b", "P12a", "P12b", "P14a")
 MUTANT = None  # set by the mutation battery
 
 
@@ -403,9 +418,9 @@ def apply(label, state):
     if kind == "reserve":
         i = label[1]
         nxt = states[:i] + ("reserved",) + states[i + 1 :]
-        if held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0] and held_of(
-            nxt, 1
-        ) + spent_of(nxt, 1) <= CAP[1]:
+        e_ok = (held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0]) or MUTANT == "P12a"
+        d_ok = (held_of(nxt, 1) + spent_of(nxt, 1) <= CAP[1]) or MUTANT == "P12b"
+        if e_ok and d_ok:
             return (nxt, frozen, receipts, released, published, attempts)
         return state  # precondition held, budget lacks headroom: refused, no-op
     if kind == "start":
@@ -413,7 +428,15 @@ def apply(label, state):
         return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published, attempts)
     if kind == "cancel":
         i = label[1]
-        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        frozen2 = False if MUTANT == "P14a" else frozen
+        return (
+            states[:i] + ("cancelled",) + states[i + 1 :],
+            frozen2,
+            receipts,
+            released,
+            published,
+            attempts,
+        )
     if kind == "commit":
         i = label[1]
         return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published, attempts)
@@ -723,6 +746,11 @@ def check_post(label, before, after):
     bs, bf, breceipts, breleased, bpublished, battempts = before
     astates, afrozen, areceipts, areleased, apublished, aattempts = after
     kind = label[0]
+    # Freeze irreversibility (review-29 evidence sprint): the domain freeze
+    # is permanent - NO transition lifts it, and only the freeze-setting
+    # transitions enter it (the reviewer's M5 fault class). Asserted for
+    # EVERY labelled transition, before the per-class branches.
+    assert afrozen >= bf, "the domain freeze was lifted"
     # Dimensions are independent: accounting labels touch only the lifecycle;
     # receipt labels only history and delivery; release/publish only their
     # own decision and publication dimensions (review 13 P1).
@@ -915,8 +943,12 @@ def check_post(label, before, after):
 def invariants(state, indep):
     states, frozen, receipts, released, published, attempts = state
     # P1 exposure safety
-    assert held_of(states, 0) + spent_of(states, 0) <= CAP[0]
-    assert held_of(states, 1) + spent_of(states, 1) <= CAP[1]
+    assert held_of(states, 0) + spent_of(
+        states, 0
+    ) <= CAP[0], "held + spent exceeded the epsilon cap (spec_epsilon_ok)"
+    assert held_of(states, 1) + spent_of(
+        states, 1
+    ) <= CAP[1], "held + spent exceeded the delta cap (spec_delta_ok)"
     # P3 composition
     assert held_of(states, 0) == sum(c[0] for c, s in zip(COSTS, states) if s in ACTIVE)
     assert held_of(states, 1) == sum(c[1] for c, s in zip(COSTS, states) if s in ACTIVE)
@@ -1107,6 +1139,21 @@ EXPECTED_CATCH = {
     "P5b": "the event must become committed and consume the obligation",
     "P6": "a wrong-ledger attempt changed the state",
     "P7": "a retry must be a no-op",
+    # Review-29 evidence-reproduction additions (reviewer fault classes):
+    # the capped-dimension guards are exercised independently (the costs and
+    # caps bind each dimension first for a distinct reachable state).
+    "P12a": (
+        "held + spent exceeded the epsilon cap",
+        "the epsilon cap was exceeded",
+    ),
+    "P12b": (
+        "held + spent exceeded the delta cap",
+        "the delta cap was exceeded",
+    ),
+    # The domain freeze is permanent (reviewer M5: cancel-after-freeze MUST
+    # NOT lift the domain freeze); the monotone-freeze postcondition catches
+    # any lifting transition.
+    "P14a": "the domain freeze was lifted",
     # Each release mutant may be caught by its named moment-postcondition OR
     # by the review-14 outcome checks; both establish the same property.
     "P8a": "recorded allowed without current eligibility",

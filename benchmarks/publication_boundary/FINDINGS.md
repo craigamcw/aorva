@@ -76,3 +76,37 @@ adapter: one refusal-capture path for every scenario. The adapter's choice
 not to forward bytes on a refusal is TEST DISCIPLINE; what PostgreSQL
 enforces is that the refused disclosure statement rolled back in its own
 transaction and that the durable state never recorded a disclosure.
+
+## Review 29, evidence sprint — reproduction record
+
+The reviewer's original probes and logs were supplied and preserved
+(SHA-256 of the archive: d730e68bd...0042ad9b95). Reproduction used
+adapted copies (disposable per-scenario databases, statement and
+subprocess timeouts, exact per-probe assertions, checked cleanup) and ran
+twice: against the pinned historical implementation (core c0db96b,
+migrations 001-033, unmodified) and against the corrected implementation
+(migration 034). Before-outcomes matched the reviewer's recorded logs in
+every case, including the two findings (S4: a one-second-earlier revocation
+refused and the artifact releasable; S5: a 2100-dated pass accepted and a
+now-dated revocation refused), the equal-refusal ambiguity of S2 (the
+newer-PASS control), the freeze refusal message of S3, the S7/S8
+interface properties and the S9 lock-timeout limitation.
+
+After-outcomes (migration 034): future-dated receipts are refused at the
+acceptance ceiling and no longer brick the frame; the stale revocation's
+refusal happens inside the locked boundary with no row left behind; S6,
+S9 and S11 are unchanged as DOCUMENTED INTENDED (per-frame digest
+scoping, availability limitation, repeat publication) — these are policy
+decisions, now recorded, not silent gaps.
+
+The model mutants M1-M5 were reproduced against the pinned historical
+model (M2/M3/M4 not detected, the confirm/abort counterexample trace
+reproducible) and then injected against the corrected model: all fault
+classes are detected, including both cap guards independently (the
+constants were re-derived so each cap binds first for a distinct
+reachable state, per the reviewer's suggestion) and the freeze
+irreversibility property; the abort-to-confirmation walk is prevented
+structurally (confirmation requires a committed egress lifecycle) and its
+delivered-with-adverse-verdict state records only DENIED for every further
+release or authorisation attempt. Model record: 1,363,376 states /
+7,731,360 transitions / 408,256 frozen, 16/16 mutants detected.

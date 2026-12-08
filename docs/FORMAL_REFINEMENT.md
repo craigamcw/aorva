@@ -104,13 +104,15 @@ property:
 A clean run reports the state space and the per-mutant detection count;
 any escape fails the model gate in CI. Historical runs: review-16's
 10-mutant battery with 752,768 states / 4,277,352 transitions / 227,952
-frozen. Review 29 (phase 3) re-aligned acceptance with migration 034 and
-recorded NEW counts — 670,148 states / 3,819,540 transitions / 202,032
-frozen — with the mutation battery grown to 13 (P5/P6/P7/P8 preserved and
-detected; review 29 added P10a broken ordering ties, P11a ceiling broken,
-P11b monotonicity broken, each caught by its named property). These are
-historical records, not assumptions: each generation's counts are recorded
-with the generation that produced them.
+frozen. Review 29's first corrected model recorded 670,148 states /
+3,819,540 transitions / 202,032 frozen with a 13-mutant battery; the
+review-29 evidence-reproduction sprint then re-derived the constants (the
+reviewer's finding 2 showed the delta cap masking the epsilon cap) and
+recorded 1,363,376 states / 7,731,360 transitions / 408,256 frozen with a
+16-mutant battery (adds P12a epsilon guard, P12b delta guard, P14a freeze
+irreversibility; the reviewer's M2 and M5 fault classes map to P10a and
+P14a). These are historical records, not assumptions: each generation's
+counts are recorded with the generation that produced them.
 
 ## The publication-safety property (P9, review 14, remapped review 15)
 
@@ -187,6 +189,19 @@ changes in the same sprint:
   one-per-artifact restriction. Receipt-to-ledger obligation conservation is
   unchanged: one accepted receipt still yields exactly one outbox obligation
   and one ledger event regardless of the pick.
+
+Reproduction record (review-29 evidence sprint): the reviewer's SQL
+probes S0-S11 and model mutants M1-M5 were reproduced against the pinned
+historical implementation (core c0db96b, unmodified migrations) with
+adapted copies (disposable fixtures, explicit timeouts, exact assertions,
+checked cleanup); all expected before-outcomes matched, then the same
+probes ran against the corrected implementation (migration 034) with
+each finding's fixed semantics asserted and the documented residuals
+(cross-digest scoping, lock retention, repeat publication) explicitly
+recorded as intended. The model's cap constants were re-derived on the
+reviewer's own suggestion (both caps must bind first for distinct
+reachable states) and the freeze-irreversibility and cap-guard mutants
+were added (16/16).
 
 Residual abstractions (unchanged): single frame per job (digest rotation is
 out of scope and documented in the review-29 ordering policy S1/S5); receipt
