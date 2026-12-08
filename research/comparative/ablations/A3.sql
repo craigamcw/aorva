@@ -87,4 +87,9 @@ BEGIN
   RETURN bytes;
 END $$;
 REVOKE ALL ON FUNCTION record_model_disclosure(text,text,text) FROM PUBLIC;
-ALTER FUNCTION recor
+ALTER FUNCTION record_model_disclosure(text,text,text) OWNER TO aorva_owner;
+ALTER FUNCTION record_model_disclosure(text,text,text) SECURITY DEFINER;
+ALTER FUNCTION record_model_disclosure(text,text,text)
+  SET search_path = pg_catalog, public, pg_temp;
+REVOKE EXECUTE ON FUNCTION record_model_disclosure(text,text,text) FROM aorva_app, aorva_publish, aorva_verify;
+GRANT EXECUTE ON FUNCTION record_model_disclosure(text,text,text) TO aorva_verify, aorva_egress;

@@ -52,9 +52,18 @@ def main() -> int:
             continue
         mismatches = []
         observed = rec.get("observed", {})
+        # Only the recorded-observation keys are compared; 'classification'
+        # and 'note' are metadata/documentation.
+        comparable = ("e_o_sum", "journal_count", "permits_consumed",
+                      "disclosure_count", "confirmed_disclosure_count",
+                      "ledger_events_for_receipt", "outstanding_obligations",
+                      "receiver_bytes", "refusal_expected", "eligible_after",
+                      "charged_vs_executed_delta_e", "charged_vs_executed_delta_d",
+                      "held_residue_e", "held_residue_d")
         for field, want in exp.items():
-            if field == "classification":
+            if field in ("classification", "note"):
                 continue
+            assert field in comparable, f"expectation field {field!r} is not a recorded observation"
             got = observed.get(field, "<absent>")
             if got != want:
                 mismatches.append({"field": field, "expected": want, "observed": got})

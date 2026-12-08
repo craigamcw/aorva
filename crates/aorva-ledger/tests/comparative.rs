@@ -63,10 +63,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hex32(seed: u8) -> String {
-    format!("{seed:064x}")
-}
-
 fn sha256_bytes(b: &[u8]) -> String {
     hex(&sha2::Sha256::digest(b))
 }
@@ -281,24 +277,46 @@ async fn provision() -> Ctx {
         };
         match config.as_str() {
             "A1" => assert!(
-                probe("transition_job".into(), "SELECT reported_e, reported_d INTO v_claim_e, v_claim_d".into()).await,
+                probe(
+                    "transition_job".into(),
+                    "SELECT reported_e, reported_d INTO v_claim_e, v_claim_d".into()
+                )
+                .await,
                 "the A1 overlay (reported-claim charging) must be applied"
             ),
             "A2" => assert!(
-                !probe("admit_signed_receipt".into(), "INSERT INTO public.ledger_outbox".into()).await,
+                !probe(
+                    "admit_signed_receipt".into(),
+                    "INSERT INTO public.ledger_outbox".into()
+                )
+                .await,
                 "the A2 overlay (no atomic obligation insert) must be applied"
             ),
             "A3" => assert!(
-                !probe("record_model_disclosure".into(), "public.release_check(w.id".into()).await,
+                !probe(
+                    "record_model_disclosure".into(),
+                    "public.release_check(w.id".into()
+                )
+                .await,
                 "the A3 overlay (no disclosure-point eligibility re-check) must be applied"
             ),
             "A4" => {
                 assert!(
-                    !probe("release_check".into(), "verification_adverse_journal".into()).await,
+                    !probe(
+                        "release_check".into(),
+                        "verification_adverse_journal".into()
+                    )
+                    .await,
                     "the A4 overlay (no journal consult) must be applied"
                 );
+                // The replay-identity READ of the journal stays; the WRITE is
+                // what the ablation removes.
                 assert!(
-                    !probe("admit_signed_receipt".into(), "verification_adverse_journal".into()).await,
+                    !probe(
+                        "admit_signed_receipt".into(),
+                        "INSERT INTO verification_adverse_journal".into()
+                    )
+                    .await,
                     "the A4 overlay (no journal writes) must be applied"
                 );
             }
@@ -616,6 +634,32 @@ impl Ctx {
         json!({"held_e": row.0, "held_d": row.1, "spent_e": row.2, "spent_d": row.3})
     }
 
+    /// The FLAT observation keys the independent oracle compares (identical
+    /// key set for every scenario; null when not applicable).
+    async fn observed_flat(
+        &self,
+        bytes: &Option<String>,
+        refusal: &Option<String>,
+        counts: &Value,
+    ) -> Value {
+        json!({
+            "e_o_sum": counts["e_o_sum"],
+            "journal_count": counts["adverse_journal_count"],
+            "permits_consumed": counts["permits_consumed"],
+            "disclosure_count": counts["disclosure_count"],
+            "confirmed_disclosure_count": counts["confirmed_disclosure_count"],
+            "ledger_events_for_receipt": counts["ledger_events_for_receipt"],
+            "outstanding_obligations": counts["outstanding_obligations"],
+            "receiver_bytes": bytes.as_ref().map(|b| b.len()).unwrap_or(0),
+            "refusal_expected": refusal.is_some(),
+            "eligible_after": if self.receipt_hash.is_empty() {
+                Value::Null
+            } else {
+                json!(self.release_eligibility().await)
+            },
+        })
+    }
+
     async fn journal_state(&self) -> Value {
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT receipt_hash FROM verification_adverse_journal WHERE job_id='job1' ORDER BY retained_at, receipt_hash",
@@ -764,20 +808,15 @@ async fn positive_control(
         refusal.is_none() && bytes.is_some(),
         "the positive control must not refuse; the recorded refusal: {refusal:?}"
     );
-    let b = bytes.expect("bytes disclosed");
+    let b = bytes.clone().expect("bytes disclosed");
     let confirm = {
         let authority = PublicationAuthority::connect(&ctx.store);
         authority.confirm_egress("job1", &ctx.permit).await
     };
     assert!(confirm.is_ok(), "confirmation must succeed");
-    let observed = json!({
-        "receiver": {"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())},
-        "counts": counts,
-        "e_o_sum": counts["e_o_sum"],
-        "disclosure_bytes_match_model": b == ctx.model_bytes,
-        "eligible_after": ctx.release_eligibility().await,
-        "journal_count": counts["adverse_journal_count"],
-    });
+    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
+    observed["receiver"] = json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())});
+    observed["disclosure_bytes_match_model"] = json!(b == ctx.model_bytes);
     (
         "none (positive control)".to_string(),
         "reserve-state seed -> receipt admission (atomic obligation) -> ledger append -> checkpoint -> authenticator accept -> publish authorization -> egress commit -> confirmation".to_string(),
@@ -817,15 +856,8 @@ async fn binding_control(
         refusal.is_some(),
         "the binding control must refuse: the permit's inclusion evidence changed"
     );
-    let observed = json!({
-        "receiver": {"bytes": 0},
-        "counts": counts,
-        "newer_receipt_hash": newer_receipt,
-        "e_o_sum": counts["e_o_sum"],
-        "permits_consumed": counts["permits_consumed"],
-        "disclosure_count": counts["disclosure_count"],
-        "eligible_after": ctx.release_eligibility().await,
-    });
+    let mut observed = ctx.observed_flat(&None, &refusal, &counts).await;
+    observed["newer_receipt_hash"] = json!(newer_receipt);
     (
         "a newer pass receipt changes the authoritative receipt after permit issuance".to_string(),
         "permit minted -> newer receipt admitted -> egress attempt in its own (rolled-back) transaction".to_string(),
@@ -933,13 +965,7 @@ async fn interrupted_delivery(
     let counts = ctx.counts().await;
     // E_L(r) + O_L(r) must equal 1 (the accepted receipt keeps exactly one
     // of: a committed ledger event, an outstanding obligation).
-    let observed = json!({
-        "receiver": {"bytes": 0},
-        "counts": counts,
-        "e_o_sum": counts["e_o_sum"],
-        "ledger_events_for_receipt": counts["ledger_events_for_receipt"],
-        "outstanding_obligations": counts["outstanding_obligations"],
-    });
+    let observed = ctx.observed_flat(&None, &None, &counts).await;
     (
         "delivery interrupted before the designated ledger records the accepted receipt".to_string(),
         "receipt admission (committed atomically with its ledger obligation) -> delivery INTENTIONALLY NOT RUN".to_string(),
@@ -977,15 +1003,12 @@ async fn eligibility_change_after_permit(
     );
     let (bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
-    let observed = json!({
-        "receiver": bytes.as_ref().map(|b| json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())})).unwrap_or(json!({"bytes": 0})),
-        "counts": counts,
-        "e_o_sum": counts["e_o_sum"],
-        "permits_consumed": counts["permits_consumed"],
-        "disclosure_count": counts["disclosure_count"],
-        "eligible_after": ctx.release_eligibility().await,
-        "authoritative_receipt_unchanged": ctx.receipt_hash,
-    });
+    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
+    observed["receiver"] = bytes
+        .as_ref()
+        .map(|b| json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())}))
+        .unwrap_or(json!({"bytes": 0}));
+    observed["authoritative_receipt_unchanged"] = json!(ctx.receipt_hash);
     (
         "the domain is frozen after permit issuance (the authoritative receipt is NOT changed)".to_string(),
         "permit minted -> freeze -> egress attempt in its own (rolled-back-on-refusal) transaction".to_string(),
@@ -1068,16 +1091,9 @@ async fn stale_adverse(
         ctx.attempt_egress().await
     };
     let counts = ctx.counts().await;
-    let observed = json!({
-        "receiver": bytes.as_ref().map(|b| json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())})).unwrap_or(json!({"bytes": 0})),
-        "counts": counts,
-        "e_o_sum": counts["e_o_sum"],
-        "adverse_receipt_hash": adverse_hash,
-        "permits_consumed": counts["permits_consumed"],
-        "disclosure_count": counts["disclosure_count"],
-        "eligible_after": eligible,
-        "effective_verdict": ctx.effective_verdict().await,
-    });
+    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
+    observed["adverse_receipt_hash"] = json!(adverse_hash);
+    observed["effective_verdict"] = json!(ctx.effective_verdict().await);
     (
         "a correctly signed OLDER adverse receipt for the same frame is submitted after a mature pass".to_string(),
         "pass admitted -> adverse admitted/refused per configuration -> release eligibility -> actual controlled egress attempt".to_string(),
@@ -1130,15 +1146,9 @@ async fn recovery_and_replay(
         aorva_store::signing::receipt_envelope_for_test(&ctx.verifier, &adverse_payload);
     let replay_outcome = ctx.store.record_signed_receipt(&replay_envelope).await;
     let counts = ctx.counts().await;
-    let observed = json!({
-        "receiver": {"bytes": 0},
-        "counts": counts,
-        "e_o_sum": counts["e_o_sum"],
-        "recovery_receipt_hash": recovery,
-        "journal_after_recovery": counts["adverse_journal_count"],
-        "replay_outcome": format!("{replay_outcome:?}"),
-        "eligible_after_recovery_and_replay": ctx.release_eligibility().await,
-    });
+    let mut observed = ctx.observed_flat(&None, &None, &counts).await;
+    observed["recovery_receipt_hash"] = json!(recovery);
+    observed["replay_outcome"] = json!(format!("{replay_outcome:?}"));
     (
         "same-verifier recovery after a retained objection, then an identical replay of the retained adverse envelope".to_string(),
         "stale adverse submitted -> later same-key pass accepted -> identical adverse replay attempted".to_string(),
