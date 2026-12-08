@@ -222,6 +222,10 @@ SET search_path = pg_catalog, public, pg_temp AS $$
     AND l.epsilon_fixed <= w.e AND l.delta_fixed <= w.d
     AND l.epsilon_fixed = (SELECT reported_e FROM committed)
     AND l.delta_fixed = (SELECT reported_d FROM committed)
+    -- Review 30 (035, policy S6 EVIDENCE MATURITY): a receipt authorises a
+    -- release only FROM its own verification date onward (fail-closed
+    -- while the governing receipt is future-dated).
+    AND l.verified_at <= clock_timestamp()
     AND NOT EXISTS (
       SELECT 1 FROM public.verification_receipt r
        WHERE r.job_id = release_check.job
@@ -235,7 +239,7 @@ SET search_path = pg_catalog, public, pg_temp AS $$
    WHERE w.id=release_check.job), false)
 $$;
 
--- authoritative_receipt (034): the EFFECTIVE receipt per the shared
+-- authoritative_receipt (035): the EFFECTIVE receipt per the shared
 -- conservative ordering (research/review29/REVOCATION_POLICY.md S3).
 CREATE FUNCTION authoritative_receipt(p_job text)
 RETURNS SETOF public.verification_receipt
@@ -267,7 +271,12 @@ SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT f.* FROM frame f
    JOIN pick ON TRUE
    WHERE f.verified_at = pick.chosen_epoch
-   ORDER BY f.seq DESC LIMIT 1
+   -- Review 30 (035, R30-H01): at the chosen epoch the verdict class
+   -- outranks the sequence (adverse first); within an equal class the
+   -- later-accepted receipt (higher seq) is the pick.
+   ORDER BY CASE WHEN f.verdict = 'pass' THEN 0 ELSE 1 END DESC,
+            f.seq DESC
+   LIMIT 1
 $$;
 
 -- The store's reconcile implementation reads authoritative state (read-only)

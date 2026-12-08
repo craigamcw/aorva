@@ -89,3 +89,49 @@ gate now agree on it — but never changes the acceptance event count.
   predicates (artifact/config/policy binding) do the cross-artifact pinning.
 - The verifier's key remains the trust root for verdicts; acceptance ordering
   is a robustness layer against verifier clock error, not a second signer.
+
+## S6. Review-30 corrections: stale-adverse, replay, recovery, legacy (defined BEFORE the protocol change)
+
+R30-H02 requires an explicit decision on the remaining clock-dependent
+guarantees. The decision, effective from migration 035:
+
+- EVIDENCE MATURITY (new, fail-closed): a receipt authorises a release only
+  FROM its own verification date onward. `release_check` (the one gate both
+  the release path and the publication disclosure consult) additionally
+  requires the authoritative receipt's `verified_at <= clock_timestamp()`.
+  A within-ceiling future-dated PASS (the R30-H02 skew-window case: pass at
+  now+120s) therefore BLOCKS release until its own date arrives, instead of
+  authorising it. This replaces the earlier "bounded residual window"
+  wording: while the governing receipt is future-dated, the workload is
+  NOT currently releasable, and this is not dependent on the skew width.
+- STALE-ADVERSE: a verifier-issued revocation stamped BETWEEN the pass's
+  date and now is refused by frame monotonicity (unchanged) AND its loss
+  does not enable release (maturity). The revocation's effect begins once a
+  strictly-newer revocation (stamped at-or-after the pass's date) is
+  accepted. For post-034-accepted receipts that delay is bounded by the
+  300 s ceiling plus the verifier's own issuance delay; for legacy frames it
+  is bounded by the legacy receipt's date (see legacy).
+- REPLAY: historical replay can never restore eligibility (O3, unchanged).
+  Replay + maturity: even a replayed pass pick cannot authorise a release
+  while its date is in the future (maturity) or after adverse newer
+  evidence (adverse precedence).
+- RECOVERY: strictly-newer re-verification (O2, unchanged; a verifier-signed
+  pass whose evidence date is strictly newer than the loser-adverse date).
+  A pass that dated ITSELF in the future recovers only when the clock passes
+  its date; in the interim, fail-closed.
+- LEGACY (pre-034 far-future receipts, R30-H02b): accepted receipts and
+  ledger obligations are PRESERVED (never deleted). The frame's governing
+  legacy receipt is future-dated, so maturity makes the frame
+  release-BLOCKED - for the legacy case potentially for years to decades.
+  Explicit documented recovery: abandon the frame - re-settle the workload
+  under a FRESH evidence digest (digest rotation is a normal, disclosed
+  path; the fresh frame's receipts are subject to the ceiling); the stale
+  frame remains fail-closed and its evidence/obligations remain part of the
+  ledger record. No automatic repair, no administrative supersession SQL.
+- CLOCK-DEPENDENT GUARANTEES (honest statement): admission's ceiling and
+  monotonicity are clock-dependent by design; the maturity clause makes
+  release depend on the same trusted clock. Revocation LATENCY is now
+  bounded by (skew to the future-dated govern receipt's date) rather than
+  removed: a revocation stamped before the govern receipt's date is refused
+  and must be re-issued with a date at-or-after it. The manuscript must
+  state this as revocation latency, not immediate revocation.

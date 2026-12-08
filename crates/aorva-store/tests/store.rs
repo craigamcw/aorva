@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 34,
+        versions_after, 35,
         "re-running install_schema must be a no-op"
     );
 
@@ -1772,7 +1772,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 34, "each migration must be recorded exactly once");
+    assert_eq!(rows, 35, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2689,7 +2689,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 34,
+            n, 35,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2698,7 +2698,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 34,
+            checksums, 35,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3164,7 +3164,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 34,
+        n, 35,
         "the populated v20 database reaches the current history"
     );
 
@@ -4106,6 +4106,204 @@ fn stdx_now() -> u64 {
 }
 
 #[tokio::test]
+// ==================== review 30: authoritative pick + evidence maturity ===
+
+/// R30-H01 / migration 035: at the chosen epoch the verdict class outranks
+/// the sequence, and the pick's IDENTITY (verdict AND receipt hash) is
+/// asserted directly through the real signed-receipt path - not merely the
+/// gate's boolean.
+async fn authoritative_receipt_pick_prefers_adverse_within_epoch() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let now = stdx_now();
+    // Both acceptance orders, each on its own database (the admission
+    // boundary refuses a re-signature of the identical envelope, so the two
+    // orders must be seeded in opposite order with distinct verdicts).
+    for (seed, second, job) in [
+        ("revoked", "pass", "r30-rev-first"),
+        ("pass", "revoked", "r30-pass-first"),
+    ] {
+        let (_db, s, operator, verifier) =
+            fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+        s.reserve(job, CFG_A, RES_E, RES_D).await.unwrap();
+        chain_reconcile(&s, operator, job, CFG_A, POLICY, RES_E, RES_D, ART_OK)
+            .await
+            .unwrap();
+        let (digest,): (String,) = sqlx::query_as(
+            "SELECT evidence_digest FROM accounting_event WHERE job_id = $1 AND event = 'committed'",
+        )
+        .bind(job)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        let (auth_id, token_digest): (String, String) = sqlx::query_as(
+            "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id=$1",
+        )
+        .bind(job)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        let seed_envelope =
+            signed_envelope_at(&verifier, job, &digest, &auth_id, &token_digest, seed, now);
+        s.record_signed_receipt(&seed_envelope).await.unwrap();
+        let second_envelope = signed_envelope_at(
+            &verifier,
+            job,
+            &digest,
+            &auth_id,
+            &token_digest,
+            second,
+            now,
+        );
+        s.record_signed_receipt(&second_envelope).await.unwrap();
+        // RED→GREEN (migration 035, R30-H01): the pick at the shared epoch
+        // is the ADVERSE receipt, regardless of acceptance order.
+        let (pick_verdict, pick_hash): (String, String) =
+            sqlx::query_as("SELECT verdict, receipt_hash FROM authoritative_receipt($1)")
+                .bind(job)
+                .fetch_one(s.pool_ref())
+                .await
+                .unwrap();
+        assert_eq!(pick_verdict, "revoked", "{job}: the pick must be adverse");
+        let (adverse_hash,): (String,) = sqlx::query_as(
+            "SELECT receipt_hash FROM verification_receipt WHERE job_id = $1 AND verdict = 'revoked'",
+        )
+        .bind(job)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        assert_eq!(
+            pick_hash, adverse_hash,
+            "{job}: the pick identity must be the adverse receipt's hash"
+        );
+        // Strictly-newer recovery (review 29 O2): a pass with a strictly
+        // newer evidence date wins by timestamp, on the same signed path.
+        let newer = signed_envelope_at(
+            &verifier,
+            job,
+            &digest,
+            &auth_id,
+            &token_digest,
+            "pass",
+            now + 30,
+        );
+        s.record_signed_receipt(&newer).await.unwrap();
+        let (pick2_verdict, pick2_hash): (String, String) =
+            sqlx::query_as("SELECT verdict, receipt_hash FROM authoritative_receipt($1)")
+                .bind(job)
+                .fetch_one(s.pool_ref())
+                .await
+                .unwrap();
+        let (newer_hash,): (String,) = sqlx::query_as(
+            "SELECT receipt_hash FROM verification_receipt WHERE job_id = $1 AND extract(epoch from verified_at)::bigint = $2",
+        )
+        .bind(job)
+        .bind(now as i64 + 30)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        assert_eq!(
+            (pick2_verdict, pick2_hash),
+            ("pass".to_string(), newer_hash),
+            "{job}: the strictly-newer pass must recover the pick"
+        );
+    }
+}
+
+/// R30-H02 / migration 035 (policy S6, evidence maturity): a receipt
+/// authorises a release only FROM its own verification date onward; the
+/// R30-H02 skew window (pass at now+120) is refused at the gate, and the
+/// legitimate now-dated revocation's staleness is recorded by the pick
+/// order, not by release.
+async fn release_gate_refuses_future_dated_governing_receipt() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r30-h02", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r30-h02", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r30-h02' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r30-h02'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r30-h02",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    let now = stdx_now();
+    // A within-ceiling future-dated pass is ACCEPTED at admission (the
+    // ceiling is now+300) and stays the frame's authoritative pick.
+    s.record_signed_receipt(&envelope("pass", now + 120))
+        .await
+        .expect("a within-ceiling future-dated pass is admitted");
+    // RED→GREEN (migration 035): the gate refuses the release while the
+    // governing receipt is still future-dated (evidence maturity,
+    // fail-closed).
+    let eligible: bool = sqlx::query("SELECT release_check('r30-h02', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap().get("ok");
+    assert!(
+        !eligible,
+        "the gate must refuse release while the governing receipt is future-dated"
+    );
+    // The legitimate current-dated revocation is refused by frame
+    // monotonicity (stale) - and the policy documents that its re-issued
+    // form takes effect once the pass's date matures.
+    let err = s
+        .record_signed_receipt(&envelope("revoked", now))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "the current-dated revocation must be refused stale, got {err:?}"
+    );
+    // A strictly-newer pass (now+180) is accepted, remains the pick, and
+    // the gate STILL refuses (the maturity property is about the date, not
+    // the verdict: no future-dated evidence authorises a current release).
+    s.record_signed_receipt(&envelope("pass", now + 180))
+        .await
+        .unwrap();
+    let (pick_verdict,): (String,) =
+        sqlx::query_as("SELECT verdict FROM authoritative_receipt('r30-h02')")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(pick_verdict, "pass", "the newer pass is the pick");
+    let eligible: bool = sqlx::query("SELECT release_check('r30-h02', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap().get("ok");
+    assert!(
+        !eligible,
+        "the gate must keep refusing while the governing receipt is future-dated"
+    );
+}
+
 async fn effective_verdict_is_conservative_and_shared() {
     let Some(admin) = required_admin() else {
         return;
