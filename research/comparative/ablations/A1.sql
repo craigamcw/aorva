@@ -1,7 +1,7 @@
 -- A1 ablation overlay (research/comparative; DISPOSABLE experimental
 -- environments ONLY - never production configuration).
 --
--- Conservative settlement REMOVED. The authoritative settlement definer
+-- A1 ABLATION (research/comparative): conservative settlement REMOVED.
 -- (transition_job, migration 033 body) charges the FULL reserved bound on
 -- the ambiguous-execution path (charge_uncertain spends w.e/w.d regardless
 -- of any worker claim). This ablation charges only the REPORTED claim that

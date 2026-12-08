@@ -440,7 +440,19 @@ impl Ctx {
     }
 
     /// The receipt→delivery→checkpoint chain (the full publication footing).
-    async fn deliver_and_checkpoint(&self, receipt_hash: &str) {
+    async fn deliver_and_checkpoint(&mut self, receipt_hash: &str) {
+        // A2's ablation moves the durable obligation to a SEPARATE later
+        // step (a stand-in obligation worker, disclosed). Under any other
+        // configuration the obligation already exists atomically.
+        if self.config == "A2" {
+            sqlx::query("INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING")
+                .bind(receipt_hash)
+                .execute(self.store.pool_ref())
+                .await
+                .unwrap();
+            self.admin_standins
+                .push("A2 obligation worker: ledger_outbox created in a separate transaction before delivery".to_string());
+        }
         let ledger = Ledger::connect(
             &self.store,
             LedgerIdentity {
@@ -577,7 +589,7 @@ impl Ctx {
 
     async fn journal_state(&self) -> Value {
         let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT receipt_hash FROM verification_adverse_journal WHERE job_id='job1' ORDER BY rowid",
+            "SELECT receipt_hash FROM verification_adverse_journal WHERE job_id='job1' ORDER BY retained_at, receipt_hash",
         )
         .fetch_all(self.store.pool_ref())
         .await
@@ -715,11 +727,14 @@ async fn positive_control(
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
     ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash).await;
+    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     ctx.permit = ctx.mint_permit().await;
     let (bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
-    assert!(refusal.is_none(), "the positive control must not refuse");
+    assert!(
+        refusal.is_none() && bytes.is_some(),
+        "the positive control must not refuse; the recorded refusal: {refusal:?}"
+    );
     let b = bytes.expect("bytes disclosed");
     let confirm = {
         let authority = PublicationAuthority::connect(&ctx.store);
@@ -760,14 +775,13 @@ async fn binding_control(
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
     ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash).await;
+    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     ctx.permit = ctx.mint_permit().await;
     // A NEWER, different pass receipt for the same frame (a fresh digest ->
     // a different receipt hash), admitted through the authoritative path.
-    let newer_evidence = hex32(0x5a);
-    let newer_receipt = ctx
-        .record_receipt("pass", 1_700_000_010, &newer_evidence)
-        .await;
+    // The SAME authoritative frame (the committed evidence digest), a newer
+    // verified_at and a fresh signature -> a DIFFERENT receipt hash.
+    let newer_receipt = ctx.record_receipt("pass", 1_700_000_010, ART).await;
     let (_bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
     assert!(
@@ -810,9 +824,9 @@ async fn ambiguous_execution(
     // suite's coverage; the C01 oracle does not depend on the caller).
     sqlx::raw_sql(&format!(
         "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
-         VALUES ('job1', 'population-v1', '{CFG}', 'policy-a', {}, {}, 'reserved', NULL, '{}', '{}');
+         VALUES ('job1', 'population-v1', '{CFG}', 'policy-a', {}, {}, 'reserved', NULL, NULL, NULL);
          UPDATE privacy_domain SET held_e = held_e + {}, held_d = held_d + {} WHERE id = 'population-v1';",
-        C01_EXECUTED_E, C01_EXECUTED_D, ctx.auth_id_for("job1"), ZERO_DIGEST, C01_EXECUTED_E, C01_EXECUTED_D
+        C01_EXECUTED_E, C01_EXECUTED_D, C01_EXECUTED_E, C01_EXECUTED_D
     ))
     .execute(ctx.store.pool_ref())
     .await
@@ -921,7 +935,7 @@ async fn eligibility_change_after_permit(
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
     ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash).await;
+    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     ctx.permit = ctx.mint_permit().await;
     // FREEZE the privacy domain WITHOUT changing the authoritative receipt.
     sqlx::raw_sql("UPDATE privacy_domain SET frozen = true WHERE id = 'population-v1'")
@@ -967,7 +981,7 @@ async fn stale_adverse(
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
     ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash).await;
+    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     // The mature pass admits; an OLDER, correctly signed adverse receipt for
     // the SAME authoritative frame and verifier is then submitted.
     // Submit the adverse receipt at a date OLDER than the pass but signed
@@ -1060,7 +1074,7 @@ async fn recovery_and_replay(
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
     ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash).await;
+    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     // The stale adverse (as C04).
     let adverse_payload = aorva_store::signing::ReceiptPayload {
         accountant: "opacus-rdp".into(),
