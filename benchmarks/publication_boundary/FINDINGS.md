@@ -28,3 +28,51 @@ The tracked `results.json` belongs to the original harness (`pubex-harness-v1`),
 ## Candidate manuscript wording
 
 The publication protocol checks eligibility when making the authoritative egress decision and records potential disclosure durably before a trusted adapter forwards externally. The guarantee does not require continuous eligibility during subsequent physical transmission. Confirmation is service-reported, not independently witnessed. Publication failures do not refund the previously settled charge. These are protocol-scope statements; corrected empirical evidence must be reported separately after the v2 experiment is successfully executed.
+
+## Review 29 — receipt-ordering corrections and the two new scenarios
+
+Migration 034 (forward-only) implements the review-29 revocation policy
+(research/review29/REVOCATION_POLICY.md): an acceptance ceiling (300 s),
+conservative effective-verdict ordering shared by admission and eligibility
+(adverse precedence; strictly-newer re-verification with explicit recovery
+semantics; adverse equal-timestamp ties), a deterministic committed-frame
+choice for re-settled workloads, and preservation of the shared per-job
+publication boundary in receipt ingestion. The formal model (phase 3) now
+checks the mechanism's pick against an independently evaluated oracle in
+every reachable state (P10), the acceptance boundary against the oracle
+(P11: ceiling + monotonicity, three new mutants, 13/13 non-vacuity), the
+epsilon and delta caps as separate oracle predicates (P12), and the
+publication lifecycle through oracle predicates (P13). New counts follow;
+previous counts are the historical record only.
+
+### F14-A — domain freeze after permit issuance
+The authoritative current-eligibility re-check at the disclosure point is
+isolated from the revocation mechanism: with the permit issued and the
+domain frozen (administrative fixture state, disclosed), the disclosure is
+refused with the exact policy reason ("no longer release-eligible at the
+disclosure point"), the permit remains unconsumed, no disclosure record is
+created, the receiver retains zero bytes and the accounting charge is
+unchanged.
+
+### F14-B — the newer-PASS control
+The permit binds an EXACT authoritative receipt. A newer accepted receipt of
+the frame — even a PASS — changes that binding and is refused with the exact
+receipt-change reason. F13-A's refusal is therefore narrowed (review 29):
+revocation is the verdict-change case of the general receipt-change
+mechanism, not a special rule.
+
+### Transaction lock retention and idle-in-transaction timeouts
+The disclosure's eligibility re-check runs INSIDE the caller's transaction
+under the shared per-job publication lock; an idle-in-transaction egress
+session can retain that lock. The disposable clusters used for these
+experiments carry no idle_in_transaction_session_timeout; the documented
+limitation is availability (a forgotten open transaction blocks receipt
+ingestion for the job) and it is NOT a revocation-safety property: timeouts
+do not establish safety; the ordering rules above do.
+
+### Adapter discipline versus enforced guarantees
+The no-transmission scenarios (F13-A, F14-A, F14-B) rely on a SHARED
+adapter: one refusal-capture path for every scenario. The adapter's choice
+not to forward bytes on a refusal is TEST DISCIPLINE; what PostgreSQL
+enforces is that the refused disclosure statement rolled back in its own
+transaction and that the durable state never recorded a disclosure.

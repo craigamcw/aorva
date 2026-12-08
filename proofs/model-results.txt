@@ -1,1 +1,8 @@
 Abstract reachable states, transitions: 218 432
+
+review 29 (phase 3): acceptance alignment (monotonicity + ceiling) and new
+oracle properties P10-P13; three new mutants (P10a, P11a, P11b), 13/13
+detected:
+Abstract reachable states, transitions, states with frozen domain:
+670148 3819540 202032
+Mutation tests detected (P5/P6/P7/P8 non-vacuity): 13/13

@@ -3932,8 +3932,9 @@ pub mod pubex {
     pub const CONSUMED: &str = "disclosure refused: the permit is already consumed (single-use)";
     pub const POLICY: &str = "publication refused: the release policy does not authorise this workload at the authorisation point";
     const TIMEOUT: Duration = Duration::from_secs(30);
-    const SCENARIOS: [&str; 9] = [
-        "F11-A", "F11-B", "F11-C", "F12-A", "F12-B", "F12-C", "F13-A", "F13-B", "F13-C",
+    const SCENARIOS: [&str; 11] = [
+        "F11-A", "F11-B", "F11-C", "F12-A", "F12-B", "F12-C", "F13-A", "F13-B", "F13-C", "F14-A",
+        "F14-B",
     ];
 
     struct Sink {
@@ -4686,6 +4687,35 @@ impl PubexFixture {
             .await
             .expect("rollback refused egress transaction");
         outcome
+    }
+
+    /// The SHARED refusal-capture adapter (review 29, phase 5): one path for
+    /// every no-transmission scenario. It runs the egress attempt through the
+    /// EGRESS identity, captures the verbatim refusal, and gives the receiver
+    /// a controlled zero-byte close (the adapter never forwards on a refusal -
+    /// TEST DISCIPLINE, distinct from the guarantee PostgreSQL enforces: the
+    /// disclosure statement rolled back inside its own transaction).
+    async fn attempt_and_capture(&self, receiver: &mut pubex::Receiver) -> String {
+        let refusal = match self.attempt_egress_tx().await {
+            Err(e) => pubex_rejection(&e),
+            Ok(_) => "egress unexpectedly succeeded".to_string(),
+        };
+        pubex::Sender::connect(receiver.port).interrupt();
+        refusal
+    }
+
+    /// Freeze the domain (administrative fixture setup, disclosed in the row).
+    async fn freeze_domain(&self) {
+        sqlx::raw_sql("UPDATE privacy_domain SET frozen = true WHERE id = 'population-v1'")
+            .execute(self.store.pool_ref())
+            .await
+            .unwrap();
+    }
+
+    /// Mint a receipt at an EXPLICIT verified_at (the newer-PASS control).
+    async fn record_pass_at(&self, verified_at: u64) {
+        let verifier_key = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+        pubex_record_verdict(&self.store, &verifier_key, "pass", verified_at).await;
     }
 
     fn scratch(&self, stage: &str) -> std::path::PathBuf {
@@ -5455,7 +5485,7 @@ async fn publication_boundary_experiments() {
             "F13-A",
             json!(["PASS", "egress refused with the policy reason 'receipt CHANGED since the permit was issued'; receiver receives zero bytes; no new disclosure record; permit unconsumed; accounting unchanged"]),
             "PASS",
-            "revocation enforcement at the disclosure point; an unrelated authentication or database error would NOT satisfy this control",
+            "revocation enforcement at the disclosure point; narrowed by review 29: the refusal mechanism is the permit's BOUND RECEIPT CHANGE (any newer accepted receipt of the frame, verdict-independent), and an unrelated authentication or database error would NOT satisfy this control",
         );
         pubex_metadata(&mut row, &sha, &pg_version);
         row.set(
@@ -5833,9 +5863,178 @@ async fn publication_boundary_experiments() {
         drop(fixture);
     }
 
+    // ------------------------------------------------------------- F14-A --
+    // Domain freeze AFTER permit issuance: the authoritative current-
+    // eligibility check at the disclosure point, isolated from the
+    // revocation mechanism.
+    {
+        let fixture = pubex_fixture("f14a").await;
+        let mut row = PubexRow::new(
+            "F14-A",
+            json!(["PASS", "the disclosure is refused for the exact eligibility reason (freeze stands); the permit remains unconsumed; no disclosure record; zero external bytes; accounting unchanged"]),
+            "PASS",
+            "isolates the authoritative current-eligibility re-check at the disclosure point (freeze; administrative domain state, disclosed)",
+        );
+        pubex_metadata(&mut row, &sha, &pg_version);
+        row.set(
+            "transaction_ordering",
+            json!(
+                "permit issued; domain frozen (administrative fixture state); egress attempted inside an explicit transaction; ROLLBACK at the refusal"
+            ),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f14a"));
+        receiver.ready();
+        let before = fixture.state().await;
+        row.set("state_before", before.clone());
+        fixture.freeze_domain().await;
+        let refusal = fixture.attempt_and_capture(&mut receiver).await;
+        let final_line = receiver.final_line();
+        let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
+        let after = fixture.state().await;
+        row.set("state_after", after.clone());
+        row.set(
+            "commit_or_rollback_outcome",
+            json!("the disclosure statement rolled back at the refusal"),
+        );
+        row.set(
+            "rejection_reason",
+            json!({"autocommit": refusal, "explicit_tx": refusal}),
+        );
+        row.set("receiver_byte_count", json!(rec_bytes));
+        row.set("received_artifact_digest", json!(rec_digest));
+        row.check(
+            "egress refused for the exact eligibility reason (freeze stands)",
+            refusal.contains("no longer release-eligible at the disclosure point"),
+            &refusal,
+        );
+        row.check(
+            "the permit remains unconsumed",
+            after["permit_consumed_state"] == false,
+            &after["permit_consumed_state"].to_string(),
+        );
+        row.check(
+            "no additional disclosure record",
+            after["disclosure_record_count"] == 0,
+            &after["disclosure_record_count"].to_string(),
+        );
+        row.check(
+            "receiver byte count is zero",
+            rec_bytes == 0,
+            &format!("received {rec_bytes} bytes"),
+        );
+        row.check(
+            "accounting exposure unchanged",
+            after["accounting_held_spent"] == before["accounting_held_spent"],
+            "held/spent values differ",
+        );
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
+        pubex_archive(row, &mut failures);
+        drop(fixture);
+    }
+
+    // ------------------------------------------------------------- F14-B --
+    // The newer-PASS control: ANY newer accepted receipt changes the permit's
+    // bound receipt (the receipt-change mechanism), independent of verdict.
+    {
+        let fixture = pubex_fixture("f14b").await;
+        let mut row = PubexRow::new(
+            "F14-B",
+            json!(["PASS", "the disclosure is refused for the receipt-change reason with a NEWER PASS receipt; the permit remains unconsumed; no disclosure record; zero external bytes"]),
+            "PASS",
+            "isolates the receipt-change refusal mechanism: the permit binds an exact authoritative receipt; ANY newer accepted receipt of the frame (even a pass) changes the binding",
+        );
+        pubex_metadata(&mut row, &sha, &pg_version);
+        row.set(
+            "transaction_ordering",
+            json!(
+                "permit issued and bound to receipt R1; newer PASS accepted (R2); egress attempted inside an explicit transaction; ROLLBACK at the refusal"
+            ),
+        );
+        let mut receiver = pubex::Receiver::spawn(fixture.scratch("f14b"));
+        receiver.ready();
+        let before = fixture.state().await;
+        row.set("state_before", before.clone());
+        // The newer PASS (evidence date +60 s; inside the acceptance ceiling).
+        fixture.record_pass_at(1_700_000_060).await;
+        let mid_state = fixture.state().await;
+        row.set("state_after_newer_pass", mid_state.clone());
+        row.check(
+            "the newer PASS was accepted and is the effective verdict",
+            mid_state["effective_receipt_verdict"] == "pass"
+                && mid_state["permit_consumed_state"] == false,
+            &format!(
+                "verdict={} permit={}",
+                mid_state["effective_receipt_verdict"], mid_state["permit_consumed_state"]
+            ),
+        );
+        let refusal = fixture.attempt_and_capture(&mut receiver).await;
+        let final_line = receiver.final_line();
+        let (rec_bytes, rec_digest) = pubex_parse_recv(&final_line);
+        let after = fixture.state().await;
+        row.set("state_after", after.clone());
+        row.set(
+            "commit_or_rollback_outcome",
+            json!("the disclosure statement rolled back at the refusal"),
+        );
+        row.set(
+            "rejection_reason",
+            json!({"autocommit": refusal, "explicit_tx": refusal}),
+        );
+        row.set("receiver_byte_count", json!(rec_bytes));
+        row.set("received_artifact_digest", json!(rec_digest));
+        row.check(
+            "egress refused for the exact receipt-change reason",
+            refusal.contains("authoritative audit-evidence receipt CHANGED"),
+            &refusal,
+        );
+        row.check(
+            "the permit remains unconsumed",
+            after["permit_consumed_state"] == false,
+            &after["permit_consumed_state"].to_string(),
+        );
+        row.check(
+            "no additional disclosure record",
+            after["disclosure_record_count"] == 0,
+            &after["disclosure_record_count"].to_string(),
+        );
+        row.check(
+            "receiver byte count is zero",
+            rec_bytes == 0,
+            &format!("received {rec_bytes} bytes"),
+        );
+        row.set(
+            "classification_finding",
+            json!("F13-A's refusal is the receipt-change mechanism: the permit binds an exact authoritative receipt hash; any newer accepted receipt of the frame (pass or adverse) changes the binding. Revocation is the verdict-change CASE of receipt change, not the mechanism itself"),
+        );
+        let cleanup = fixture.cleanup().await;
+        row.set("restricted_login_names", json!({"authenticator": fixture.roles.0, "publish": fixture.roles.1, "egress": fixture.roles.2}));
+        row.check(
+            "restricted role cleanup succeeded",
+            cleanup.is_ok(),
+            cleanup
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("cleanup failed"),
+        );
+        receiver.cleanup();
+        pubex_archive(row, &mut failures);
+        drop(fixture);
+    }
     pubex::finish(failures.is_empty());
     if failures.is_empty() {
-        println!("publication_boundary_experiments: all 9 scenarios recorded PASS/OBSERVED_LIMITATION rows");
+        println!("publication_boundary_experiments: all 11 scenarios recorded PASS/OBSERVED_LIMITATION rows");
     }
     assert!(
         failures.is_empty(),

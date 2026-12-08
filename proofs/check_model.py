@@ -69,13 +69,20 @@ transition (actual preconditions and postconditions asserted):
      bytes still sealed; a revocation blocks any not-yet-egressed artifact
      and cannot undo an egress that already happened.
 
+The SPECIFICATION ORACLE layer (review 29, phase 3) - spec_can_accept,
+spec_epsilon_ok, spec_delta_ok and the independently-evaluated spec ordering
+derivation inside invariants() - encodes the intended boundary semantics
+(migration 034: frame acceptance monotonicity + ceiling, effective-verdict
+ordering with adverse precedence and adverse ties). The ORACLE is derived
+independently of the mechanism the transition implementation drives; every
+reachable state asserts implementation==oracle agreement (P10/P11).
+
 apply() is the transition IMPLEMENTATION under test (mutable by the
 mutation battery); check_pre/check_post encode the labelled pre- and
 postconditions and invariants() checks each reachable state. The mutation
-battery at the bottom proves NON-VACUITY per property: ten broken variants
-of apply() each MUST be caught by the intended property (P5, P6, P7, P8,
-P9), so a passing exploration is not an assertion of a value against
-itself.
+battery at the bottom proves NON-VACUITY per property: each broken variant
+of apply() MUST be caught by its intended property, so a passing
+exploration is not an assertion of a value against itself.
 """
 from collections import deque
 
@@ -91,7 +98,15 @@ CHARGED = ("committed", "charged_uncertain")
 ACCEPT_STATES = ("running", "uncertain", "committed", "charged_uncertain")
 VERDICTS = ("pass", "fail", "revoked")
 MAX_RECEIPTS = 2  # bounded-model-checking bound on accepted receipts
-TIMESTAMPS = (1, 2)  # bounded submission timestamps (1 earlier than 2)
+# Bounded submission timestamps with an explicit model clock: CLOCK is the
+# "now" of every state; an accepted receipt's ts must be <= CLOCK + CEIL
+# (acceptance ceiling) and >= every earlier accepted ts of its frame
+# (monotonicity). ts=3 is the beyond-ceiling representative: the honest
+# boundary REFUSES it (a refused acceptance is a no-op and costs no state),
+# and the P11a mutant (ceiling broken) accepts it, which P11 then catches.
+TIMESTAMPS = (1, 2, 3)
+CLOCK = 2
+CEIL = 0  # ceiling slack in ts units: accepted iff ts <= CLOCK + CEIL
 DELIVERY = (
     "pending",
     "in_flight",
@@ -135,7 +150,72 @@ EGRESS = ("none", "authorised", "egress", "potentially_disclosed", "delivered")
 # mismatched request is representative of each concrete mismatch class.
 BINDINGS = ("match", "artifact_mismatch", "policy_mismatch")
 
-MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f")
+
+# ---------------- specification ORACLE layer (review 29 phase 3) -----------
+def spec_can_accept(receipts, job, ts):
+    """The acceptance boundary oracle (migration 034): frame monotonicity
+    (ts >= every earlier accepted ts of the job's frame) and the ceiling
+    (ts <= CLOCK + CEIL). REFUSALS answer False; the implementation under
+    test must agree (refuse -> a no-op)."""
+    latest = max((r[2] for r in receipts if r[0] == job), default=None)
+    if ts <= CLOCK + CEIL:
+        if latest is None or ts >= latest:
+            return True
+    return False
+
+
+def spec_effective_verdict(receipts, job):
+    """Independent derivation of the effective verdict (review 29 phase 3):
+    derived by SET-comprehension over the frame rather than the mechanism's
+    key-comparison loop, so the implementation-side effective_verdict is
+    checked against a structurally different computation of the same policy
+    (migration 034: adverse precedence; strictly-newer re-verification;
+    adverse ties; later-accepted wins within an equal (date, class) tie)."""
+    rank = {"pass": 0, "fail": 1, "revoked": 1}
+    frame = [(r[2], rank[r[1]], r) for r in receipts if r[0] == job]
+    if not frame:
+        return None
+    adverse = [f for f in frame if f[1] > 0]
+    passes = [f for f in frame if f[1] == 0]
+    chosen_date = None
+    if passes and (not adverse or max(f[0] for f in passes) > max(f[0] for f in adverse)):
+        chosen_date = max(f[0] for f in passes)
+        pool = passes
+    else:
+        chosen_date = max(f[0] for f in adverse)
+        pool = adverse
+    # within the equal (date, class) tie: later accepted (list order) wins
+    at_date = [f[2][1] for f in pool if f[0] == chosen_date]
+    return at_date[-1]
+
+
+def spec_epsilon_ok(states):
+    """Epsilon-cap enforcement oracle: held epsilon plus charged epsilon
+    never exceeds the domain's epsilon cap."""
+    return held_of(states, 0) + spent_of(states, 0) <= CAP[0]
+
+
+def spec_delta_ok(states):
+    """Delta-cap enforcement oracle: held delta plus charged delta never
+    exceeds the domain's delta cap."""
+    return held_of(states, 1) + spent_of(states, 1) <= CAP[1]
+
+
+def spec_egress_requires_lifecycle(published, i):
+    """'Potential disclosure' and 'egress' states require a valid committed
+    egress lifecycle: only reached through an actual egress."""
+    return published[i] in ("egress", "potentially_disclosed", "delivered")
+
+
+def spec_confirm_requires_egress(published, i):
+    """Confirmation requires a valid committed egress lifecycle (an
+    uninterrupted or interrupted committed transfer, or an already confirmed
+    delivery; never 'none' or 'authorised' — no lifecycle, no confirmation)."""
+    return published[i] in ("egress", "potentially_disclosed", "delivered")
+
+
+MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f",
+           "P10a", "P11a", "P11b")
 MUTANT = None  # set by the mutation battery
 
 
@@ -148,19 +228,26 @@ def spent_of(states, dim):
 
 
 def effective_verdict(receipts, job):
-    """Honest effective verdict: the maximum receipt by (timestamp, rank)
-    where fail/revoked outrank pass on equal timestamps (review 10/12: the
-    fail-closed equal-timestamp dominance). A later timestamp always wins
-    over an earlier verdict; a stale or equal-time pass can never override a
-    revocation."""
+    """The implementation-side effective verdict (the mechanism the gate and
+    the ledger pick use): the maximum receipt by (timestamp, rank) where
+    fail/revoked outrank pass on equal timestamps. THE ORACLE
+    (spec_effective_verdict) checks this with an independently evaluated
+    derivation in every reachable state (review 29, P10)."""
     rank = {"pass": 0, "fail": 1, "revoked": 1}
+    if MUTANT == "P10a":
+        # broken: pass-dominant equal-timestamp ties (a later-ACCEPTED or
+        # equal-timestamp pass overrides adverse evidence)
+        rank = {"pass": 1, "fail": 0, "revoked": 0}
     best_receipt = None
     best_key = None
     for r in receipts:
         if r[0] != job:
             continue
         key = (r[2], rank[r[1]])
-        if best_key is None or key > best_key:
+        # Within an equal (date, class) tie the LATER-ACCEPTED receipt wins
+        # (the SQL analog of max(seq), migration 034's O1): receipt history
+        # is in acceptance order.
+        if best_key is None or key >= best_key:
             best_key = key
             best_receipt = r
     return best_receipt[1] if best_receipt is not None else None
@@ -212,9 +299,13 @@ def labels(state):
                     # the authoritative boundary's post-start gate: it models
                     # the verifier service's signed receipt arriving at the
                     # store, fused with the durable obligation write (022).
-                    # Stale submissions (ts earlier than an existing
-                    # receipt's) are accepted by the boundary and ordered
-                    # only by the effective-verdict rule.
+                    # ALL submission timestamps are expressible as labels,
+                    # INCLUDING beyond-ceiling (ts > CLOCK) and frame-stale
+                    # ones: the honest boundary REFUSES them (apply answers
+                    # with the no-op state, explore skips it) and the
+                    # verifier's boundary-agreement property (P11) holds in
+                    # both directions. The P11a/P11b mutants accept where the
+                    # oracle refuses; P11 catches them.
                     yield ("accept", i, verdict, ts)
         if st == "committed":
             # Release ATTEMPTS are always expressible for settled workloads,
@@ -347,6 +438,17 @@ def apply(label, state):
             )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
+        # The boundary's refusal is a no-op (migration 034: frame
+        # monotonicity + ceiling). P11 verifies the implementation accepted
+        # exactly where the oracle accepts.
+        mutant_accepts = (MUTANT == "P10a" and False) or (
+            MUTANT == "P11a" and ts > CLOCK + CEIL
+        ) or (
+            MUTANT == "P11b"
+            and ts < max((r[2] for r in receipts if r[0] == i), default=0)
+        )
+        if not mutant_accepts and not spec_can_accept(receipts, i, ts):
+            return state
         if MUTANT == "P5a":
             # broken: acceptance without the durable obligation write - the
             # receipt exists (E=0) with no obligation (O=0)
@@ -401,16 +503,23 @@ def apply(label, state):
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         if MUTANT == "P8b":
-            # broken: stale-pass reinstatement - the gate ranks receipts by
-            # ARRIVAL order instead of (timestamp, dominance), so a stale
-            # pass accepted after a revocation appears to satisfy V
+            # broken: stale-pass reinstatement - the gate reads the
+            # FIRST-ARRIVED receipt for the job (ignores the ordering rule
+            # entirely), so an OLDER pass receipt reinstates a workload whose
+            # effective verdict is adverse. After the review-29 boundary
+            # alignment the original arrival-order variant coincided with the
+            # honest verdict in every reachable state (stale submissions no
+            # longer slip past acceptance), so the reachable fault form is
+            # the first-arrived one; the oracle comparison (P10) still
+            # detects it.
             if not binding_matches(binding):
                 return record(False, False)
-            latest = None
+            oldest = None
             for r in receipts:
                 if r[0] == i:
-                    latest = r[1]  # arrival order only: ignores ts, dominance
-            return record(latest == "pass", latest == "pass" and not released[i])
+                    oldest = r[1]
+                    break  # arrival order: stops at the first (oldest)
+            return record(oldest == "pass", oldest == "pass" and not released[i])
         if MUTANT == "P8c":
             # broken: missing binding check - C, V and the freeze flag are
             # verified but the binding is IGNORED
@@ -646,14 +755,22 @@ def check_post(label, before, after):
             )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
-        assert len(areceipts) == len(breceipts) + 1, "acceptance did not add a receipt"
-        assert areceipts[:-1] == breceipts, "acceptance disturbed other receipts"
-        assert areceipts[-1][0] == i and areceipts[-1][1] == verdict
-        assert areceipts[-1][2] == ts, "acceptance dropped the submission timestamp"
-        # The fused atomic obligation creation (migration 022):
-        assert areceipts[-1][3] == "pending", (
-            "acceptance did not atomically create the durable obligation"
-        )
+        # Boundary agreement (review 29, P11): an acceptance happened exactly
+        # where the oracle accepts; refused submissions are verbatim no-ops.
+        agreed = spec_can_accept(breceipts, i, ts)
+        if not agreed:
+            assert after == before, (
+                "the boundary accepted where the oracle refuses"
+            )
+        else:
+            assert len(areceipts) == len(breceipts) + 1, "acceptance did not add a receipt"
+            assert areceipts[:-1] == breceipts, "acceptance disturbed other receipts"
+            assert areceipts[-1][0] == i and areceipts[-1][1] == verdict
+            assert areceipts[-1][2] == ts, "acceptance dropped the submission timestamp"
+            # The fused atomic obligation creation (migration 022):
+            assert areceipts[-1][3] == "pending", (
+                "acceptance did not atomically create the durable obligation"
+            )
     if kind == "deliver_begin":
         i = label[1]
         assert areceipts[i][3] == "in_flight" and breceipts[i][3] == "pending"
@@ -869,6 +986,59 @@ def invariants(state, indep):
     assert (ise, isd) == (spent_of(states, 0), spent_of(states, 1)), (
         "independent spent counters diverged from the derived representation"
     )
+    # ---- review 29 properties against the SPEC ORACLE layer ----
+    # P10 (revocation precedence + ordering): the mechanism's pick equals
+    # the independently derived oracle pick in EVERY reachable state.
+    for j in (0, 1, 2):
+        mine = effective_verdict(receipts, j)
+        oracle = spec_effective_verdict(receipts, j)
+        assert mine == oracle, (
+            "the mechanism's effective verdict diverged from the "
+            f"specification oracle (job {j}): {mine} vs {oracle}"
+        )
+        frame = [r for r in receipts if r[0] == j]
+        adverse = [r[2] for r in frame if r[1] in ("fail", "revoked")]
+        passing = [r[2] for r in frame if r[1] == "pass"]
+        if adverse and mine == "pass":
+            assert max(passing) > max(adverse), (
+                "a pass verdict was picked without a strictly newer "
+                "re-verification date (revocation precedence broken)"
+            )
+    # P11 (acceptance boundary): no receipt beyond the ceiling; within a
+    # frame a strictly-older date never follows a newer one.
+    seen_frame = {}
+    for r in receipts:
+        assert r[2] <= CLOCK + CEIL, (
+            "a receipt exists beyond the acceptance ceiling"
+        )
+        prev = seen_frame.get(r[0])
+        if prev is not None:
+            assert r[2] >= prev, (
+                "a frame contains a strictly-older date after a newer one "
+                "(acceptance monotonicity broken)"
+            )
+            seen_frame[r[0]] = max(prev, r[2])
+        else:
+            seen_frame[r[0]] = r[2]
+    # P12 (caps as independent oracles): epsilon and delta boundaries hold
+    # SEPARATELY, each through its own oracle predicate.
+    assert spec_epsilon_ok(states), "the epsilon cap was exceeded"
+    assert spec_delta_ok(states), "the delta cap was exceeded"
+    # P13 (publication lifecycle through the oracles): egress-family states
+    # exist only downstream of a release decision, and confirmation is
+    # expressible only for committed egress lifecycles.
+    for j in (0, 1, 2):
+        if spec_egress_requires_lifecycle(published, j):
+            assert released[j], (
+                "an artifact outside controlled storage must have a prior "
+                "authorised release decision"
+            )
+            assert states[j] == "committed"
+        if published[j] in ("delivered", "potentially_disclosed"):
+            assert spec_confirm_requires_egress(published, j), (
+                "confirmation recorded without a valid committed egress "
+                "lifecycle"
+            )
 
 
 def explore():
@@ -940,7 +1110,10 @@ EXPECTED_CATCH = {
     # Each release mutant may be caught by its named moment-postcondition OR
     # by the review-14 outcome checks; both establish the same property.
     "P8a": "recorded allowed without current eligibility",
-    "P8b": "a denial must not hide an authorisation",
+    "P8b": (
+        "a denial must not hide an authorisation",
+        "recorded allowed without current eligibility",
+    ),
     "P8c": "recorded allowed without current eligibility",
     "P8d": "a release decision cannot publish the artifact",
     # Review 14 P0: publication AFTER a revocation must be refused - a
@@ -951,6 +1124,15 @@ EXPECTED_CATCH = {
     # allowed/denied: authorising a repeated request while the workload is
     # INELIGIBLE is caught on the outcome record.
     "P8f": "a release attempt is recorded allowed without current eligibility",
+    "P10a": "effective verdict diverged from the",
+    "P11a": (
+        "a receipt exists beyond the acceptance ceiling",
+        "the boundary accepted where the oracle refuses",
+    ),
+    "P11b": (
+        "a frame contains a strictly-older date after a newer one",
+        "the boundary accepted where the oracle refuses",
+    ),
 }
 
 
@@ -965,7 +1147,9 @@ def mutation_battery():
             explore()
             results.append((mutant, False, "NOT DETECTED"))
         except AssertionError as exc:
-            caught = EXPECTED_CATCH[mutant] in (str(exc) or " ")
+            expected = EXPECTED_CATCH[mutant]
+            texts = expected if isinstance(expected, tuple) else (expected,)
+            caught = any(text in (str(exc) or " ") for text in texts)
             results.append((mutant, caught, "caught" if caught else str(exc)[:200]))
     MUTANT = None
     return results

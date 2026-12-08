@@ -101,10 +101,16 @@ property:
 | P8e | egress after revocation (the delivery gate drops the current-eligibility re-check; review 15 P1 object correction) | publish_egress postcondition: "publication requires current eligibility" |
 | P8f | incorrectly authorised repeated release request (outcome recorded allowed while ineligible) | release moment-postcondition: "a release attempt is recorded allowed without current eligibility" |
 
-A clean run reports the state space and `10/10` detected; any escape fails
-the model gate in CI. The review-16 honest run: 752,768 states /
-4,277,352 transitions / 227,952 frozen (the interrupted-transfer
-dimension doubles the published states).
+A clean run reports the state space and the per-mutant detection count;
+any escape fails the model gate in CI. Historical runs: review-16's
+10-mutant battery with 752,768 states / 4,277,352 transitions / 227,952
+frozen. Review 29 (phase 3) re-aligned acceptance with migration 034 and
+recorded NEW counts — 670,148 states / 3,819,540 transitions / 202,032
+frozen — with the mutation battery grown to 13 (P5/P6/P7/P8 preserved and
+detected; review 29 added P10a broken ordering ties, P11a ceiling broken,
+P11b monotonicity broken, each caught by its named property). These are
+historical records, not assumptions: each generation's counts are recorded
+with the generation that produced them.
 
 ## The publication-safety property (P9, review 14, remapped review 15)
 
@@ -139,9 +145,9 @@ delivered` per workload:
 
 P9 (as stated in check_post): the bytes may leave only at an egress moment
 when the workload is CURRENTLY release-eligible after a prior authorised
-decision. The mutation battery remains at ten; P8e now diverts the EGRESS
-gate (skipping the delivery re-check) and is caught by the publication
-postcondition.
+decision. Review 28's correction (P8e diverted the EGRESS gate) is preserved;
+review 29 added the specification-oracle properties P10-P13 and three new
+mutants (documented at the battery's EXPECTED_CATCH rows), all detected.
 
 The implementation enforces the same semantics in the migration-030
 definers (the corrected boundary; 029 is superseded with its documented
@@ -152,3 +158,37 @@ disclosure point under the shared publication lock, and an actual byte
 transfer as the controlled disclosure return value. The Rust publication
 authority verifies covering checkpoint signatures against the trusted
 ledger operator key where checkpoint authenticity is required.
+
+## Review 29: model-to-SQL alignment after migration 034
+
+Migration 034 implements the evidence-ordering policy in the SQL boundary
+(acceptance ceiling; conservative effective-verdict ordering shared by
+admission and eligibility; deterministic committed-frame choice). The model
+changes in the same sprint:
+
+- Acceptance alignment: the model's acceptance is no longer
+  verdict-independent at the boundary — stale submissions (ts earlier than
+  the frame's maximum) and beyond-ceiling submissions (ts beyond the model
+  clock) are REFUSED by the implementation path as a no-op, exactly as
+  `store_authenticated_receipt` refuses them.
+- Oracle separation: `spec_effective_verdict`, `spec_can_accept`,
+  `spec_epsilon_ok`, `spec_delta_ok`, `spec_egress_requires_lifecycle` and
+  `spec_confirm_requires_egress` are the independently evaluated
+  specification layer; the mechanism's ordering and both cap predicates are
+  asserted equal to the oracle in EVERY reachable state (P10/P12), the
+  acceptance result is asserted to agree with the oracle in BOTH directions
+  (P11), and the publication lifecycle predicates are oracle-checked (P13).
+- Single-use permits and single-publication artifacts (policy decision, S1
+  of the review-29 ordering policy): repeat publication of IDENTICAL
+  artifact bytes through newly issued permits is INTENDED — each egress is
+  its own disclosure decision bound to a fresh permit and to the then-current
+  authoritative receipt; the artifact digest binding prevents identity
+  substitution, and no documented security requirement adds a
+  one-per-artifact restriction. Receipt-to-ledger obligation conservation is
+  unchanged: one accepted receipt still yields exactly one outbox obligation
+  and one ledger event regardless of the pick.
+
+Residual abstractions (unchanged): single frame per job (digest rotation is
+out of scope and documented in the review-29 ordering policy S1/S5); receipt
+payload shapes are bounded by the frame tuples; publication remains a
+per-workload single artifact dimension.

@@ -1,6 +1,12 @@
-# Publication-boundary experiments — Review 27 corrected harness
+# Publication-boundary experiments — Review 27/29 corrected harness
 
-The authoritative implementation remains frozen at `c0db96b695ec0c9360d2b8df408cd17242be5009`. Only the research test harness and this directory change. `results.json` is the **historical v1 observation artifact**; it is not written by the v2 harness and does not establish corrected experimental outcomes.
+The authoritative implementation remains frozen at
+`c0db96b695ec0c9360d2b8df408cd17242be5009`; review 29 adds migration 034
+(receipt-ordering and acceptance-ceiling corrections) and this directory's
+research harness documents both generations. The historical `results.json`
+is the v1 record; the review-27 v2 generation (nine scenarios) and the
+review-29 v3 generation (eleven scenarios: F14-A/B added) are archived
+OUTSIDE the repository by the runner below. `results.json` is the **historical v1 observation artifact**; it is not written by the v2 harness and does not establish corrected experimental outcomes.
 
 ## Ordinary test (does not write research observations)
 
@@ -21,7 +27,7 @@ export AORVA_REQUIRE_DB=1
 bash benchmarks/publication_boundary/run_review27.sh /absolute/new/output-dir
 ```
 
-A successful research generation requires nine fresh rows, `complete=true`, all assertions passed, matching source commit and harness fingerprint, and a successful targeted test. `results.json` in the new output directory is separate from the historical file. An interrupted run has `complete=false` or no result file; never treat it as a successful reproduction. The runner also verifies that its own role/database inventory has no new residual resources; use an otherwise idle disposable cluster so other users cannot confuse this check.
+A successful research generation requires ELEVEN fresh rows (F11-F13 x A/B/C plus F14-A/B), `complete=true`, all assertions passed, matching source commit and harness fingerprint, and a successful targeted test. `results.json` in the new output directory is separate from the historical file. An interrupted run has `complete=false` or no result file; never treat it as a successful reproduction. The runner also verifies that its own role/database inventory has no new residual resources; use an otherwise idle disposable cluster so other users cannot confuse this check.
 
 ## Scope
 

@@ -10,8 +10,32 @@ cd "$repo"
 [[ -z $(git status --porcelain) ]] || { echo 'Require clean, reviewed checkout' >&2; exit 2; }
 baseline=c0db96b695ec0c9360d2b8df408cd17242be5009
 historical=3b0ceb4b0b8f15c3a9e6654c694379d6c64ae194
+review29=ce2327b5df0067034e91d5c11dd6515febfb0d72
 git merge-base --is-ancestor "$historical" HEAD || { echo 'Research baseline is not an ancestor' >&2; exit 2; }
-git diff --quiet "$baseline" HEAD -- . ':(exclude)crates/aorva-ledger/tests/integration.rs' ':(exclude)benchmarks/publication_boundary/**' || { echo 'Core implementation or other frozen files changed' >&2; exit 2; }
+# Review-28 scope (from the review-27 baseline): the harness and this
+# evidence directory only.
+git diff --quiet "$baseline" "$review29" -- . ':(exclude)crates/aorva-ledger/tests/integration.rs' ':(exclude)benchmarks/publication_boundary/**' || { echo 'Review-28-era scope violation' >&2; exit 2; }
+# Review-29 authorised write set (migration 034 + the store admission
+# boundary + the formal model + docs + the review-29 research record).
+if ! git diff --quiet "$review29" HEAD -- \
+  . \
+  ':(exclude)crates/aorva-ledger/tests/integration.rs' \
+  ':(exclude)benchmarks/publication_boundary/**' \
+  ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
+  ':(exclude)storage/schema.sql' \
+  ':(exclude)crates/aorva-store/src/lib.rs' \
+  ':(exclude)crates/aorva-store/tests/store.rs' \
+  ':(exclude)proofs/check_model.py' \
+  ':(exclude)proofs/model-results.txt' \
+  ':(exclude)docs/FORMAL_REFINEMENT.md' \
+  ':(exclude)research/review29/**'; then
+  echo 'Change outside the review-29 authorised write set' >&2
+  exit 2
+fi
+# The authoritative SQL changed only by migration 034 (forward-only).
+git diff --quiet "$review29" HEAD -- 'storage/migrations/*.sql' \
+  ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
+  || { echo 'Historical migrations edited' >&2; exit 2; }
 git diff --quiet "$historical" HEAD -- benchmarks/publication_boundary/results.json || { echo 'Historical result changed' >&2; exit 2; }
 parent=$(realpath -e -- "$(dirname -- "$1")")
 case "$parent/" in "$repo/"*) echo 'Output must be outside checkout' >&2; exit 2;; esac
@@ -42,10 +66,10 @@ assert doc['complete'] is True and doc['all_assertions_passed'] is True
 assert doc['tree_dirty'] is False
 assert doc['source_commit']==(p/'source-commit.txt').read_text().strip()
 assert doc['harness_sha256']==(p/'harness-sha256.txt').read_text().split()[0]
-ids={f'F{i}-{c}' for i in (11,12,13) for c in 'ABC'}
+ids=set(f'F{i}-{c}' for i in (11,12,13) for c in 'ABC') | {'F14-A','F14-B'}
 assert set(doc['scenarios'])==ids
 assert all(v['assertion_result']=='PASS' and v['source_commit']==doc['source_commit'] and v['harness_sha256']==doc['harness_sha256'] for v in doc['scenarios'].values())
 files=sorted(f for f in p.rglob('*') if f.is_file())
 (p/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(p)}\n' for f in files))
-print('Nine fresh scenarios, provenance and residual inventory verified.')
+print('Eleven fresh scenarios, provenance and residual inventory verified.')
 PY
