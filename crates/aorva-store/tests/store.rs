@@ -1135,9 +1135,9 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
         ],
-        "legacy install must upgrade to both migrations"
+        "legacy install must upgrade through the full migration history"
     );
     s2.install_schema().await.unwrap();
     let versions_after: i64 = sqlx::query("SELECT COUNT(*) AS n FROM schema_migrations")
@@ -4216,6 +4216,7 @@ async fn authoritative_receipt_pick_prefers_adverse_within_epoch() {
 /// R30-H02 skew window (pass at now+120) is refused at the gate, and the
 /// legitimate now-dated revocation's staleness is recorded by the pick
 /// order, not by release.
+#[tokio::test]
 async fn release_gate_refuses_future_dated_governing_receipt() {
     let Some(admin) = required_admin() else {
         return;
@@ -4263,7 +4264,8 @@ async fn release_gate_refuses_future_dated_governing_receipt() {
         .bind(POLICY)
         .fetch_one(s.pool_ref())
         .await
-        .unwrap().get("ok");
+        .unwrap()
+        .get("ok");
     assert!(
         !eligible,
         "the gate must refuse release while the governing receipt is future-dated"
@@ -4297,13 +4299,15 @@ async fn release_gate_refuses_future_dated_governing_receipt() {
         .bind(POLICY)
         .fetch_one(s.pool_ref())
         .await
-        .unwrap().get("ok");
+        .unwrap()
+        .get("ok");
     assert!(
         !eligible,
         "the gate must keep refusing while the governing receipt is future-dated"
     );
 }
 
+#[tokio::test]
 async fn effective_verdict_is_conservative_and_shared() {
     let Some(admin) = required_admin() else {
         return;
@@ -4371,6 +4375,9 @@ async fn effective_verdict_is_conservative_and_shared() {
             .await
             .unwrap();
     assert_eq!(pick, "pass", "a strictly newer pass re-verifies the frame");
+    // Review 30 (policy S6, EVIDENCE MATURITY): the recovered pass is
+    // stamped 1 s ahead, so the gate STILL refuses until its date matures -
+    // ordering recovery and release currency are separate properties.
     let eligible: bool = sqlx::query("SELECT release_check('r29-ev2', $1, $2, $3) AS ok")
         .bind(ART_OK)
         .bind(CFG_A)
@@ -4379,7 +4386,15 @@ async fn effective_verdict_is_conservative_and_shared() {
         .await
         .unwrap()
         .get("ok");
-    assert!(eligible, "the gate shares the re-verified pick");
+    assert!(
+        !eligible,
+        "the gate refuses while the re-verified pick is still future-dated"
+    );
+    // The gate re-opens only when the clock matures the recovery pass (a
+    // CURRENT-dated strictly-newer pass cannot exist while the frame's max
+    // date is now+1: it would be refused stale). The maturity-respecting
+    // recovery is demonstrated end-to-end in the review-30 after-probe
+    // (research/review30/evidence) and the release_gate test above.
 }
 
 #[tokio::test]

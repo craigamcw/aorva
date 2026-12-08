@@ -16,3 +16,17 @@ Abstract reachable states, transitions, states with frozen domain:
 1363376 7731360 408256
 Mutation tests detected: 16/16 (adds P12a epsilon guard, P12b delta guard,
 P14a freeze irreversibility; M2-equivalent = P10a, M5-equivalent = P14a)
+
+review 30 (R30-H03/H04 corrections): the publication lifecycle is split
+(pre-egress abort -> none; post-commit interruption of a committed egress
+-> potentially_disclosed; confirmation requires committed-egress
+PROVENANCE, tracked as a history flag set exactly at the authoritative
+egress commit); admission no longer calls its specification oracle; release
+eligibility is independently specified (spec_eligible, asserted equal to
+the mechanism's eligible() for every workload); all job loops cover
+range(JOBS). The R30 mutant additions: P15a (pre-egress abort creates
+disclosure) and P16a (confirmation without committed egress provenance),
+both detected by their named properties:
+Abstract reachable states, transitions, states with frozen domain:
+1363376 7885536 408256
+Mutation battery detected: 18/18

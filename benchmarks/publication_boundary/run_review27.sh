@@ -22,20 +22,27 @@ if ! git diff --quiet "$review29" HEAD -- \
   ':(exclude)crates/aorva-ledger/tests/integration.rs' \
   ':(exclude)benchmarks/publication_boundary/**' \
   ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
+  ':(exclude)storage/migrations/035_review30_receipt_selection_and_currency.sql' \
   ':(exclude)storage/schema.sql' \
   ':(exclude)crates/aorva-store/src/lib.rs' \
   ':(exclude)crates/aorva-store/tests/store.rs' \
   ':(exclude)proofs/check_model.py' \
   ':(exclude)proofs/model-results.txt' \
   ':(exclude)docs/FORMAL_REFINEMENT.md' \
-  ':(exclude)research/review29/**'; then
+  ':(exclude)research/review29/**' \
+  ':(exclude)research/review30/**'; then
   echo 'Change outside the review-29 authorised write set' >&2
   exit 2
 fi
 # The authoritative SQL changed only by migration 034 (forward-only).
 git diff --quiet "$review29" HEAD -- 'storage/migrations/*.sql' \
   ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
+  ':(exclude)storage/migrations/035_review30_receipt_selection_and_currency.sql' \
   || { echo 'Historical migrations edited' >&2; exit 2; }
+# And the review-30 write set extends the research record only: docs, the
+# evidence probes, the model and the corrected SQL boundary.
+review30=1e74eba
+git merge-base --is-ancestor "$review30" HEAD || { echo 'Review-30 baseline is not an ancestor' >&2; exit 2; }
 git diff --quiet "$historical" HEAD -- benchmarks/publication_boundary/results.json || { echo 'Historical result changed' >&2; exit 2; }
 parent=$(realpath -e -- "$(dirname -- "$1")")
 case "$parent/" in "$repo/"*) echo 'Output must be outside checkout' >&2; exit 2;; esac

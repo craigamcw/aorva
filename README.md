@@ -8,7 +8,7 @@ Privacy without exposure.
 
 Experimental open-source privacy engineering infrastructure for trustworthy AI. Rust control plane, Python ML adapters. Maintainer: Craig Allan-McWilliams.
 
-Status: design draft. Rust accounting core compiles; 5/5 local unit tests pass (rustc 1.100.1) with clippy and rustfmt clean. No implemented or validated privacy guarantees. Licence: Apache-2.0. AI-assisted planning, subject to maintainer review.
+Status: research in progress. 35 forward-only migrations (accounting core, receipts, transparency ledger, controlled publication), a formal model at proofs/check_model.py (18/18 mutants detected), a store integration suite of 46 tests and a ledger integration suite of 38 tests; the authoritative enforcement and its evidence live under crates/, storage/ and docs/ — the implemented guarantees and their negative tests are catalogued in docs/INTERFACE_MATRIX.md and docs/RESEARCH_EVIDENCE_MATRIX.md. Licence: Apache-2.0. AI-assisted development, subject to maintainer review and iterative external review.
 
 Read [charter](docs/PRODUCT_CHARTER.md), [privacy protocol](specifications/PRIVACY_MODEL.md), [prior art](research/PRIOR_ART.md), [threat model](docs/THREAT_MODEL.md), [acceptance tests](specifications/ACCEPTANCE.md), the [roadmap](docs/ROADMAP_V2.md), the [accounting completeness note](specifications/ACCOUNTING_COMPLETENESS.md), the [claims-to-evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) and the [reproducibility instructions](docs/REPRODUCIBILITY.md).
 

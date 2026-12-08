@@ -62,12 +62,25 @@ transition (actual preconditions and postconditions asserted):
      eligibility (C, the binding, an effective pass, an unfrozen domain)
      AT the attempt; a NEW decision can only be authorised at a moment
      that satisfies the same predicate.
-  P9 publication safety (review 14, remapped in review 15): the artifact
-     BYTES leave controlled storage only at an egress moment when the
-     workload is CURRENTLY release-eligible (the delivery re-check) after a
-     prior authorised decision; an interrupted delivery aborts with the
-     bytes still sealed; a revocation blocks any not-yet-egressed artifact
-     and cannot undo an egress that already happened.
+  P9 publication safety (review 14, remapped per review 30's lifecycle):
+     the artifact BYTES leave controlled storage only at an AUTHORITATIVE
+     EGRESS commit (gated by current eligibility) after a prior authorised
+     decision; the lifecycle is split: a PRE-EGRESS abort resolves to None
+     (no committed disclosure), a POST-COMMIT interruption of a committed
+     egress resolves to PotentiallyDisclosed (the bytes may have crossed),
+     and confirmation requires committed egress provenance; a revocation
+     blocks any not-yet-egressed artifact and cannot undo an egress that
+     already happened.
+
+  Model-to-SQL correspondence scope (review 30, explicit): the model's
+  publication dimension tracks ONE publication lifecycle per workload -
+  one permit at a time, consumed by its delivery. Bounded REPEAT permit
+  issuance (fresh permits re-authorising the same artifact bytes, the
+  S11 SQL property) and the permit's RECEIPT-HASH BINDING (the newer-PASS
+  invalidation of F14-B) are NOT modeled; they are implemented and tested
+  at the SQL boundary (migration 031 request_model_publication +
+  record_model_disclosure; the review-29 evidence probes). Do not claim
+  refinement between this model and the SQL beyond that scope.
 
 The SPECIFICATION ORACLE layer (review 29, phase 3) - spec_can_accept,
 spec_epsilon_ok, spec_delta_ok and the independently-evaluated spec ordering
@@ -216,21 +229,42 @@ def spec_delta_ok(states):
     return held_of(states, 1) + spent_of(states, 1) <= CAP[1]
 
 
-def spec_egress_requires_lifecycle(published, i):
-    """'Potential disclosure' and 'egress' states require a valid committed
-    egress lifecycle: only reached through an actual egress."""
-    return published[i] in ("egress", "potentially_disclosed", "delivered")
+def spec_egress_committed_provenance(published, egress_committed, j):
+    """History-sensitive provenance oracle (review 30, R30-H04/M01): compares
+    TWO independently tracked state components - the published lifecycle
+    value and the committed-egress HISTORY flag - instead of restating one.
+    The artifact is in a may-be-outside lifecycle class EXACTLY WHEN an
+    authoritative egress commit happened; a pre-egress abort that claimed
+    disclosure (the R30-H03 conflation) or a confirm-without-egress breaks
+    this coincidence."""
+    return egress_committed[j] == (
+        published[j] in ("egress", "potentially_disclosed", "delivered")
+    )
 
 
-def spec_confirm_requires_egress(published, i):
-    """Confirmation requires a valid committed egress lifecycle (an
-    uninterrupted or interrupted committed transfer, or an already confirmed
-    delivery; never 'none' or 'authorised' — no lifecycle, no confirmation)."""
-    return published[i] in ("egress", "potentially_disclosed", "delivered")
+def spec_confirm_requires_egress(published, egress_committed, i):
+    """Confirmation requires COMMITTED-EGRESS PROVENANCE (the history flag),
+    not merely a lifecycle-shaped published value."""
+    return egress_committed[i]
+
+
+def spec_eligible(state, job, binding="match"):
+    """Independent release-eligibility oracle (review 30, R30-H04): the same
+    policy as eligible() but derived through the ORACLE layer
+    (spec_effective_verdict) with structurally independent checks. The
+    mechanism-side eligible() is asserted equal to this in every reachable
+    state for every workload (P10 extension)."""
+    states, frozen, receipts, _r, _p, _e, _a = state
+    return (
+        binding == "match"
+        and states[job] == "committed"
+        and spec_effective_verdict(receipts, job) == "pass"
+        and not frozen
+    )
 
 
 MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f",
-           "P10a", "P11a", "P11b", "P12a", "P12b", "P14a")
+           "P10a", "P11a", "P11b", "P12a", "P12b", "P14a", "P15a", "P16a")
 MUTANT = None  # set by the mutation battery
 
 
@@ -278,7 +312,7 @@ def binding_matches(binding):
 def eligible(state, job, binding="match"):
     """ReleaseEligible(j, binding) = C(j) AND A(j, the abstract binding)
     AND V(j) AND the domain is not frozen."""
-    states, frozen, receipts, _released, _published, _attempts = state
+    states, frozen, receipts, _released, _published, _egress, _attempts = state
     return (
         binding_matches(binding)
         and states[job] == "committed"
@@ -293,7 +327,7 @@ def _published_state(published, i):
 
 def labels(state):
     """Every labelled transition applicable in this state."""
-    states, frozen, receipts, _released, published, _attempts = state
+    states, frozen, receipts, _released, published, egress_committed, _attempts = state
     for i, st in enumerate(states):
         if st == "new" and not frozen:
             yield ("reserve", i)
@@ -329,26 +363,33 @@ def labels(state):
             # no-op outcome), mirroring the implemented release check.
             for binding in BINDINGS:
                 yield ("release", i, binding)
-            # The publication flow is an explicit AUTHORISATION POINT plus an
-            # interruptible artifact delivery (review 15 P1): the attempt is
-            # expressed for settled workloads, with or without a prior
-            # decision, and the gate refuses ineligible ones. Once the
-            # artifact HAS egressed (irreversible), no further authorisation
-            # attempt is expressible (the definer's one-per-(job, artifact)
-            # decision is exhausted).
+            # The publication flow is an explicit AUTHORISATION POINT plus a
+            # lifecycle with THREE post-authorisation steps (review 30
+            # R30-H03): the authoritative egress commit (current-eligibility
+            # gated), a PRE-EGRESS abort (authorised -> None; NO committed
+            # disclosure and no bytes outside) and - only after a COMMITTED
+            # egress - the post-commit interruption (Egress ->
+            # PotentiallyDisclosed) and the external confirmation.
             if published[i] in ("none", "authorised"):
                 yield ("publish_authorise", i)
         eg = published[i]
         if eg == "authorised":
-            # The delivery itself: egress (bytes leave) or abort (crash - the
-            # bytes STAY sealed; the interruption leaves no egress, mirroring
-            # P7's abort-to-obligation).
             yield ("publish_egress", i)
             yield ("publish_abort", i)
-        elif eg in ("egress", "potentially_disclosed"):
+        elif eg == "egress":
+            # Only a COMMITTED egress can be interrupted into the
+            # conservative may-have-crossed state (the R30-H03 split).
+            yield ("publish_interrupt", i)
             # Confirmed external delivery is a separate record: the outcome
             # of an interrupted transfer can also be established later
             # (potentially_disclosed -> delivered when acknowledged).
+            yield ("confirm_delivery", i)
+        elif eg == "potentially_disclosed":
+            yield ("confirm_delivery", i)
+        if MUTANT == "P16a" and eg in ("none", "authorised"):
+            # Broken variant (P16a): confirmation OFFERED without a committed
+            # egress; check_pre and apply accept it in the broken variant and
+            # the provenance invariant catches the wrong record.
             yield ("confirm_delivery", i)
     for i, r in enumerate(receipts):
         if r[3] == "pending":
@@ -364,7 +405,7 @@ def labels(state):
 
 def check_pre(label, state):
     """Label preconditions (asserted by the explorer, never trusted)."""
-    states, frozen, receipts, _released, published, _attempts = state
+    states, frozen, receipts, _released, published, egress_committed, _attempts = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -403,8 +444,13 @@ def check_pre(label, state):
         return published[label[1]] == "authorised"
     if kind == "publish_abort":
         return published[label[1]] == "authorised"
+    if kind == "publish_interrupt":
+        return published[label[1]] == "egress"
     if kind == "confirm_delivery":
-        return published[label[1]] in ("egress", "potentially_disclosed")
+        return (
+            published[label[1]] in ("egress", "potentially_disclosed")
+            or MUTANT == "P16a"
+        )
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -413,7 +459,7 @@ def check_pre(label, state):
 def apply(label, state):
     """The transition IMPLEMENTATION under test. Broken variants enter
     through MUTANT; the verified relation is the default branch."""
-    states, frozen, receipts, released, published, attempts = state
+    (states, frozen, receipts, released, published, egress_committed, attempts) = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -421,11 +467,11 @@ def apply(label, state):
         e_ok = (held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0]) or MUTANT == "P12a"
         d_ok = (held_of(nxt, 1) + spent_of(nxt, 1) <= CAP[1]) or MUTANT == "P12b"
         if e_ok and d_ok:
-            return (nxt, frozen, receipts, released, published, attempts)
+            return (nxt, frozen, receipts, released, published, egress_committed, attempts)
         return state  # precondition held, budget lacks headroom: refused, no-op
     if kind == "start":
         i = label[1]
-        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "cancel":
         i = label[1]
         frozen2 = False if MUTANT == "P14a" else frozen
@@ -435,20 +481,21 @@ def apply(label, state):
             receipts,
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "commit":
         i = label[1]
-        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "overcap":
         # The over-cap incident: uncertain AND freeze.
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released, published, attempts)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released, published, egress_committed, attempts)
     if kind == "timeout":
         # The ordinary non-freezing timeout (action 'uncertain'): running ->
         # uncertain with NO freeze change (migration 005, line 53).
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "charge_uncertain":
         i = label[1]
         return (
@@ -457,20 +504,34 @@ def apply(label, state):
             receipts,
             released,
             published,
+            egress_committed,
             attempts,
             )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
         # The boundary's refusal is a no-op (migration 034: frame
-        # monotonicity + ceiling). P11 verifies the implementation accepted
-        # exactly where the oracle accepts.
-        mutant_accepts = (MUTANT == "P10a" and False) or (
-            MUTANT == "P11a" and ts > CLOCK + CEIL
-        ) or (
-            MUTANT == "P11b"
-            and ts < max((r[2] for r in receipts if r[0] == i), default=0)
+        # monotonicity + ceiling). R30-H04: the ADMISSION MECHANISM is
+        # implemented here independently of the specification oracle (no
+        # spec_can_accept call in the transition implementation); the oracle
+        # remains the verifier side (P11 asserts agreement in both
+        # directions via check_post).
+        frame_latest = max((r[2] for r in receipts if r[0] == i), default=None)
+        admitted = ts <= CLOCK + CEIL and (
+            frame_latest is None or ts >= frame_latest
         )
-        if not mutant_accepts and not spec_can_accept(receipts, i, ts):
+        if MUTANT == "P11a":
+            # broken: the CEILING is not enforced - every beyond-ceiling
+            # submission is additionally admitted (the honest branch keeps
+            # the rest, so only the oracle-disagreeing acceptances differ).
+            admitted = admitted or ts > CLOCK + CEIL
+        if MUTANT == "P11b":
+            # broken: frame MONOTONICITY is not enforced - stale submissions
+            # (strictly older than the frame's latest accepted date) are
+            # additionally admitted.
+            admitted = admitted or (
+                frame_latest is not None and ts < frame_latest
+            )
+        if not admitted:
             return state
         if MUTANT == "P5a":
             # broken: acceptance without the durable obligation write - the
@@ -481,6 +542,7 @@ def apply(label, state):
                 receipts + ((i, verdict, ts, "accepted_no_obligation"),),
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
         return (
@@ -489,6 +551,7 @@ def apply(label, state):
             receipts + ((i, verdict, ts, "pending"),),
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "release":
@@ -504,6 +567,7 @@ def apply(label, state):
                     receipts,
                     released[:i] + (True,) + released[i + 1 :] if decision else released,
                     published,
+                    egress_committed,
                     attempts[:i] + ("allowed",) + attempts[i + 1 :],
                 )
             return (
@@ -512,6 +576,7 @@ def apply(label, state):
                 receipts,
                 released,
                 published,
+                egress_committed,
                 attempts[:i] + ("denied",) + attempts[i + 1 :],
             )
         if MUTANT == "P8a":
@@ -523,6 +588,7 @@ def apply(label, state):
                 receipts,
                 released[:i] + (True,) + released[i + 1 :],
                 published,
+                egress_committed,
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         if MUTANT == "P8b":
@@ -566,6 +632,7 @@ def apply(label, state):
                         receipts,
                         released,
                         published[:i] + (True,) + published[i + 1 :],
+                        egress_committed,
                         attempts[:i] + ("allowed",) + attempts[i + 1 :],
                     )
                 return record(False, False)
@@ -594,6 +661,7 @@ def apply(label, state):
                 receipts,
                 released,
                 published[:i] + (result,) + published[i + 1 :],
+                egress_committed,
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         return (
@@ -602,6 +670,7 @@ def apply(label, state):
             receipts,
             released,
             published,
+            egress_committed,
             attempts[:i] + ("denied",) + attempts[i + 1 :],
         )
     if kind == "publish_egress":
@@ -619,12 +688,15 @@ def apply(label, state):
             # re-check at the egress moment
             ok = True
         if ok:
+            # The AUTHORITATIVE EGRESS COMMIT: the only transition that sets
+            # the committed-egress provenance (R30-H03).
             return (
                 states,
                 frozen,
                 receipts,
                 released,
                 published[:i] + ("egress",) + published[i + 1 :],
+                egress_committed[:i] + (True,) + egress_committed[i + 1 :],
                 attempts,
             )
         # The refused egress: the artifacts stay sealed; the permit's refusal
@@ -636,32 +708,57 @@ def apply(label, state):
             receipts,
             released,
             published[:i] + ("none",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "publish_abort":
         i = label[1]
-        # Review 16 CONSERVATIVE interrupted-transfer semantics: a crash
-        # after the durable transfer_started record means the bytes MAY have
-        # crossed - the outcome is potentially_disclosed and the disclosure
-        # obligation survives. (The 030-era "abort to none" was precisely
-        # the defect: it treated absence of an acknowledgement as absence
-        # of disclosure.) The attempt-outcome record is untouched.
+        # R30-H03: a PRE-egress abort. The transfer NEVER began: no committed
+        # disclosure exists, the bytes stay sealed and the provenance flag
+        # stays False. (The review-16 conservative interrupted-transfer
+        # semantics now apply ONLY to the post-commit interruption below.)
+        result = "potentially_disclosed" if MUTANT == "P15a" else "none"
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + (result,) + published[i + 1 :],
+            egress_committed,
+            attempts,
+        )
+    if kind == "publish_interrupt":
+        i = label[1]
+        # R30-H03: the POST-COMMIT interruption. A crash AFTER the durable
+        # committed-egress record means the bytes MAY have crossed - the
+        # outcome is potentially_disclosed and the disclosure obligation
+        # survives (review 16's conservative resolution, now scoped to
+        # committed egresses only).
         return (
             states,
             frozen,
             receipts,
             released,
             published[:i] + ("potentially_disclosed",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "confirm_delivery":
         i = label[1]
+        # Defence-in-depth in the IMPLEMENTATION as well (matching the SQL
+        # definer's own internal re-checks): confirmation refuses without
+        # committed-egress provenance even if an upstream gate were removed
+        # - the R30-H03/H04 requirement that the mechanism independently
+        # enforces its precondition.
+        if not egress_committed[i]:
+            return state
         return (
             states,
             frozen,
             receipts,
             released,
             published[:i] + ("delivered",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "deliver_begin":
@@ -673,6 +770,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "in_flight"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "deliver_abort":
@@ -684,6 +782,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "deliver_commit":
@@ -700,6 +799,7 @@ def apply(label, state):
                 + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
         return (
@@ -708,6 +808,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "retry":
@@ -721,9 +822,10 @@ def apply(label, state):
                 receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
-        return (states, frozen, receipts, released, published, attempts)
+        return (states, frozen, receipts, released, published, egress_committed, attempts)
     if kind == "wrong_ledger":
         i = label[1]
         if MUTANT == "P6":
@@ -735,16 +837,17 @@ def apply(label, state):
                 receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
-        return (states, frozen, receipts, released, published, attempts)
+        return (states, frozen, receipts, released, published, egress_committed, attempts)
     raise AssertionError(f"unknown label {label}")
 
 
 def check_post(label, before, after):
     """Labelled postconditions - the verifier side, independent of apply()."""
-    bs, bf, breceipts, breleased, bpublished, battempts = before
-    astates, afrozen, areceipts, areleased, apublished, aattempts = after
+    (bs, bf, breceipts, breleased, bpublished, begress, battempts) = before
+    (astates, afrozen, areceipts, areleased, apublished, aegress, aattempts) = after
     kind = label[0]
     # Freeze irreversibility (review-29 evidence sprint): the domain freeze
     # is permanent - NO transition lifts it, and only the freeze-setting
@@ -768,6 +871,11 @@ def check_post(label, before, after):
         assert astates == bs and afrozen == bf and areceipts == breceipts, (
             "a release or publication transition touched another dimension"
         )
+        if kind != "publish_egress":
+            assert aegress == begress, (
+                "committed-egress provenance changed outside the "
+                "authoritative egress commit"
+            )
         # Review 14 P0: EVERY release/publication attempt carries an explicit
         # allowed/denied outcome for its workload (recorded independently of
         # the historical decision); repeated attempts may legitimately repeat
@@ -906,17 +1014,50 @@ def check_post(label, before, after):
                 "publication authorisation point: publication after "
                 "revocation"
             )
+            # R30-H03: the provenance flag is set EXACTLY at the
+            # authoritative egress commit.
+            assert aegress[i] is True and begress[i] is False, (
+                "committed-egress provenance must be created exactly at the "
+                "authoritative egress commit"
+            )
         else:
             # the refused egress: back to none
             assert bpublished[i] == "authorised"
+            assert aegress[i] is False, (
+                "a refused egress must not create committed-egress provenance"
+            )
     if kind == "publish_abort":
         i = label[1]
-        # Interrupted delivery: the artifact STAYED sealed (this is the
-        # interrupted-delivery analogue of P7) and the attempt outcome is
-        # untouched (a crash neither allows nor denies).
-        assert apublished[i] == "potentially_disclosed" and bpublished[i] == "authorised", (
-            "an interrupted transfer must resolve to potentially_disclosed: "
-            "the disclosure obligation survives interruption"
+        # R30-H03: a PRE-EGRESS abort. The transfer never began, so there is
+        # NO committed disclosure and the bytes stay sealed: the abort lands
+        # on NONE (the review-16 conservative potentially_disclosed outcome
+        # is reserved for POST-COMMIT interruptions). This assertion is the
+        # counterexample killer: an abort that claims disclosure is the
+        # detectable P15a fault.
+        assert bpublished[i] == "authorised", (
+            "the pre-egress abort must follow the authorisation point"
+        )
+        assert apublished[i] == "none", (
+            "a pre-egress abort must leave NO committed disclosure: the "
+            "reviewer's authorised-to-potentially_disclosed conflation is "
+            "refused; an interruption can only follow a committed egress"
+        )
+        assert aegress[i] is False and begress[i] is False, (
+            "a pre-egress abort must not create committed-egress provenance"
+        )
+        assert aattempts == battempts, (
+            "a pre-egress abort must not record an attempt outcome"
+        )
+    if kind == "publish_interrupt":
+        i = label[1]
+        # R30-H03: the POST-COMMIT interruption - the conservative
+        # potentially_disclosed outcome exists ONLY downstream of a
+        # committed egress.
+        assert bpublished[i] == "egress" and apublished[i] == "potentially_disclosed", (
+            "an interrupted transfer must follow a committed egress"
+        )
+        assert aegress[i] is True and begress[i] is True, (
+            "the post-commit interruption preserves committed-egress provenance"
         )
         assert aattempts == battempts, (
             "an interrupted publication must not record an attempt outcome"
@@ -930,6 +1071,12 @@ def check_post(label, before, after):
             "the external acknowledgement records only after the durable "
             "transfer_started fact"
         )
+        # R30-H03/M01: the HISTORY-SENSITIVE gate - confirmation requires
+        # committed-egress PROVENANCE (the independently tracked flag), not
+        # merely a lifecycle-shaped published value.
+        assert aegress[i] is True, (
+            "confirmation recorded without committed egress provenance"
+        )
     if kind == "timeout":
         i = label[1]
         assert astates[i] == "uncertain" and bs[i] == "running", (
@@ -941,7 +1088,7 @@ def check_post(label, before, after):
 
 
 def invariants(state, indep):
-    states, frozen, receipts, released, published, attempts = state
+    states, frozen, receipts, released, published, egress_committed, attempts = state
     # P1 exposure safety
     assert held_of(states, 0) + spent_of(
         states, 0
@@ -1021,12 +1168,20 @@ def invariants(state, indep):
     # ---- review 29 properties against the SPEC ORACLE layer ----
     # P10 (revocation precedence + ordering): the mechanism's pick equals
     # the independently derived oracle pick in EVERY reachable state.
-    for j in (0, 1, 2):
+    # R30-H04/M02: every WORKLOAD is covered (range(JOBS), never a literal
+    # prefix) and the release-eligibility gate is independently specified:
+    # the mechanism's eligible() must equal the oracle-side spec_eligible()
+    # in every reachable state for every binding variant.
+    for j in range(JOBS):
         mine = effective_verdict(receipts, j)
         oracle = spec_effective_verdict(receipts, j)
         assert mine == oracle, (
             "the mechanism's effective verdict diverged from the "
             f"specification oracle (job {j}): {mine} vs {oracle}"
+        )
+        assert eligible(state, j) == spec_eligible(state, j), (
+            f"the mechanism's release eligibility diverged from the "
+            f"specification oracle (job {j})"
         )
         frame = [r for r in receipts if r[0] == j]
         adverse = [r[2] for r in frame if r[1] in ("fail", "revoked")]
@@ -1056,25 +1211,43 @@ def invariants(state, indep):
     # SEPARATELY, each through its own oracle predicate.
     assert spec_epsilon_ok(states), "the epsilon cap was exceeded"
     assert spec_delta_ok(states), "the delta cap was exceeded"
-    # P13 (publication lifecycle through the oracles): egress-family states
-    # exist only downstream of a release decision, and confirmation is
-    # expressible only for committed egress lifecycles.
-    for j in (0, 1, 2):
-        if spec_egress_requires_lifecycle(published, j):
+    # P13 (publication lifecycle, history-sensitive per review 30): the
+    # published value and the independently tracked committed-egress history
+    # must COINCIDE (spec_egress_committed_provenance), the artifact may be
+    # outside only downstream of a release decision, confirmation requires
+    # the committed-egress PROVENANCE, and a delivered record requires it
+    # too. Every workload is covered (range(JOBS)).
+    for j in range(JOBS):
+        assert spec_egress_committed_provenance(published, egress_committed, j), (
+            f"committed-egress provenance diverged from the published "
+            f"lifecycle (job {j})"
+        )
+        if published[j] in ("egress", "potentially_disclosed", "delivered"):
             assert released[j], (
                 "an artifact outside controlled storage must have a prior "
                 "authorised release decision"
             )
             assert states[j] == "committed"
         if published[j] in ("delivered", "potentially_disclosed"):
-            assert spec_confirm_requires_egress(published, j), (
-                "confirmation recorded without a valid committed egress "
-                "lifecycle"
+            assert spec_confirm_requires_egress(published, egress_committed, j), (
+                "confirmation recorded without committed egress provenance"
+            )
+        if published[j] == "delivered":
+            assert egress_committed[j], (
+                "the delivered record requires committed egress provenance"
             )
 
 
 def explore():
-    init = (("new",) * JOBS, False, (), (False,) * JOBS, ("none",) * JOBS, ("none",) * JOBS)
+    init = (
+        ("new",) * JOBS,
+        False,
+        (),
+        (False,) * JOBS,
+        ("none",) * JOBS,
+        (False,) * JOBS,
+        ("none",) * JOBS,
+    )
     visited: set = {init}
     todo: deque = deque([init])
     edges = 0
@@ -1083,7 +1256,7 @@ def explore():
     while todo:
         state = todo.popleft()
         invariants(state, indep)
-        states, frozen, _receipts, _released, _published, _attempts = state
+        states, frozen, _receipts, _released, _published, _egress, _attempts = state
         if frozen:
             frozen_states += 1
         for label in labels(state):
@@ -1154,6 +1327,17 @@ EXPECTED_CATCH = {
     # NOT lift the domain freeze); the monotone-freeze postcondition catches
     # any lifting transition.
     "P14a": "the domain freeze was lifted",
+    # Review 30 (R30-H03): a PRE-EGRESS abort that claims disclosure is the
+    # counterexample conflation - caught by the abort postcondition.
+    "P15a": "a pre-egress abort must leave NO committed disclosure",
+    # Review 30 (R30-H04/M01): confirmation without committed-egress
+    # provenance - caught by the history-sensitive provenance invariant.
+    "P16a": (
+        "committed-egress provenance diverged",
+        "the delivered record requires committed egress provenance",
+        "confirmation recorded without committed egress provenance",
+        "confirmed delivery resolves to the delivered record only",
+    ),
     # Each release mutant may be caught by its named moment-postcondition OR
     # by the review-14 outcome checks; both establish the same property.
     "P8a": "recorded allowed without current eligibility",
@@ -1184,8 +1368,8 @@ EXPECTED_CATCH = {
 
 
 def mutation_battery():
-    """Non-vacuity per property: each of the EIGHT broken implementations
-    MUST be caught by the intended property's postcondition or invariant."""
+    """Non-vacuity per property: EVERY broken implementation variant must be
+    caught by its intended property's postcondition or invariant."""
     global MUTANT
     results = []
     for mutant in MUTANTS:
@@ -1213,4 +1397,4 @@ if __name__ == "__main__":
     for mutant, caught, note in results:
         print(f"mutation {mutant}: {'detected' if caught else 'MISSED'}")
     assert detected == len(results), "a mutation escaped detection"
-    print(f"Mutation tests detected (P5/P6/P7/P8 non-vacuity): {detected}/{len(results)}")
+    print(f"Mutation battery detected: {detected}/{len(results)}")

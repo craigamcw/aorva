@@ -110,3 +110,39 @@ structurally (confirmation requires a committed egress lifecycle) and its
 delivered-with-adverse-verdict state records only DENIED for every further
 release or authorisation attempt. Model record: 1,363,376 states /
 7,731,360 transitions / 408,256 frozen, 16/16 mutants detected.
+
+## Review 30 — authoritative selection and evidence-maturity corrections
+
+- R30-H01 (migration 035): the authoritative pick at a shared epoch is
+  class-aware — adverse first, later sequence within an equal class — and
+  signed-path tests assert the pick's verdict AND identity (hash) in both
+  acceptance orders plus the strictly-newer recovery.
+- R30-H02 (policy S6 + migration 035): EVIDENCE MATURITY — `release_check`
+  refuses release while the governing receipt is still future-dated:
+  `l.verified_at <= clock_timestamp()`. The skew-window case (pass at
+  now+120, a current-dated revocation refused stale) is fail-closed instead
+  of releasable; a legacy migration-033 far-future frame is release-blocked
+  after the upgrade with its accepted receipt, outbox obligation and ledger
+  event preserved; the documented recovery is frame abandonment via
+  re-settling under a fresh evidence digest. Revocation LATENCY (re-issue
+  with a date at-or-after the future-dated receipt's date) is documented as
+  latency, not immediate revocation.
+- R30-H03 (model): the lifecycle is split — pre-egress abort to `none` (no
+  committed disclosure), the authoritative egress commit (current-eligibility
+  gated, provenance created exactly there), a post-commit interruption of a
+  committed egress to `potentially_disclosed`, and confirmation requiring the
+  committed-egress provenance flag. The original counterexample is prevented
+  and asserted at four layers (not offered, check_pre False, apply no-op,
+  provenance invariant); the P15a mutant reintroduces the conflation and is
+  detected.
+- R30-H04 (model): admission no longer calls its specification oracle;
+  release eligibility is independently specified (`spec_eligible`, asserted
+  equal for every workload via `range(JOBS)`); the lifecycle predicates were
+  replaced with the history-sensitive provenance coincidence (two
+  independently tracked components). Mutant additions P15a/P16a; battery
+  18/18 at 1,363,376 / 7,885,536 / 408,256.
+- Model-to-SQL correspondence: the model's claimed scope is ONE publication
+  lifecycle per workload (one permit at a time); bounded repeat permit
+  issuance (S11) and the permit's receipt-hash binding (F14-B) are NOT
+  modeled and are documented as implemented-and-tested at the SQL boundary;
+  no refinement claim beyond that scope.
