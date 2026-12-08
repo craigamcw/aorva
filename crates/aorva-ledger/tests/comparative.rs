@@ -251,6 +251,12 @@ async fn provision() -> Ctx {
         .install_schema()
         .await
         .expect("comparative schema (001-039)");
+    // The privacy-domain fixture (cap_e 80e9, cap_d 60e12) exactly as the
+    // publication fixtures seed it.
+    store
+        .seed(80_000_000_000, 60_000_000_000_000, "policy-a")
+        .await
+        .expect("comparative domain seed");
     if let Some(sql) = overlay_sql(&config) {
         sqlx::raw_sql(sql)
             .execute(store.pool_ref())
