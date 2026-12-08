@@ -74,12 +74,13 @@ aborts it):
 ## Final archival generation
 
 `generation-v8` produced by the runner from the clean committed
-revision (recorded in the commit; see the commit message for the
-recorded SHA), with eleven PASS scenarios, provenance
-(complete / all_assertions_passed / tree_dirty false / harness digest /
-source commit), inventory before/after with zero new residuals and
-SHA256SUMS. Previous archives (v2-v7) and the tracked historical
-results.json are untouched.
+revision `bd40e9d973db281a43861c4d94f5aea18d29ed91`'s successor HEAD:
+recorded at `~/archive/aorva-review36/generation-v8` —
+complete: true, all_assertions_passed: true, tree_dirty: false,
+source_commit matches the committed revision, eleven fresh scenarios
+ALL PASS, zero new residual resources. The archive's provenance record
+is committed in the follow-up documentation commit below. Previous
+archives (v2-v7) and the tracked historical results.json are untouched.
 
 ## Remaining documented limitations (as of this closure)
 
