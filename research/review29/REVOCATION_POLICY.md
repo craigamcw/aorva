@@ -246,3 +246,30 @@ reproduced against the 036-era tree before correction):
    resurrection: a duplicate retention resetting the supersession
    window) is detected via the admission-predicate-based refusal
    property; battery 6/6 at 523,344 states / 523,343 transitions.
+
+### Review 35 correction (migration 038)
+
+Review 34 approved the shared publication lock within the
+committed-operation scope but confirmed that the 037 two-call flow
+released the advisory locks at the savepoint (admission and retention
+were one transaction, but not CONTINUOUSLY serialised), and that the
+retention definer still did not establish actual staleness or the
+supported protocol version, and remained independently callable.
+
+038 consolidates the boundary into ONE authoritative admission function
+(admit_signed_receipt): the publication and frame locks are acquired
+FIRST, before any check, and held to COMMIT; the complete validation
+chain (staleness, protocol version 1, non-negative
+reservation-bounded exposure, the acceptance ceiling, the committed
+frame binding, auth/token binding, adverse-only retention, replay
+identity) runs under the same lock span; the definer RETURNS a
+structured outcome ('accepted' / 'accepted_replay' / 'retained_new' /
+'retained_duplicate') instead of raising on the stale path, so the
+retention lands in the SAME transaction with NO lock release. The
+journal-insertion definer loses its independent EXECUTE grant (internal
+only). Both Rust receipt APIs use the same definer and the same
+structured outcome type (AdmissionOutcome).
+
+The durability and linearisation guarantee begins at successful COMMIT,
+not at submission: an uncommitted admission or retention creates no
+obligation, retains nothing durable, and does not prevent egress.

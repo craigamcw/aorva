@@ -262,9 +262,11 @@ verifier set).
 
 Formal verification: the temporal dimension (skew, maturity, retention,
 supersession, foreign-verifier rule, replay resistance) is covered by the
-SEPARATE focused model (523344 states after review 33; 6/6 mutants: TA1 journal-blind gate, TA2
+SEPARATE focused model (86728 states after review 35; 7/7 mutants: TA1 journal-blind gate, TA2
 maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
-TA5 foreign blocking, TA6 replay resurrection); the main model's verified scope explicitly excludes
+TA5 foreign blocking, TA6 replay resurrection, TA7 journal deletion);
+three distinct transition metrics (attempted/state-changing/discovery)
+are reported separately with a nesting assertion; the main model's verified scope explicitly excludes
 temporal maturity. Legacy frames (R31-M03): the regression
 legacy_frame_quarantined_then_recovered_via_supported_interfaces
 demonstrates the 033-upgrade quarantine (nothing deleted) and the
@@ -295,3 +297,27 @@ publication-lock serialisation, authoritative journal admission, and
 atomic admission-plus-retention in the Rust wrapper (one savepoint
 transaction; the transactional API retains inside the caller's
 transaction).
+
+## Review 35: the single authoritative admission decision
+
+Review 34's conditional approval confirmed that the 037 savepoint flow
+released the publication/frame locks between the stale detection and
+the retention. 038 replaces the two-call flow with ONE structured
+definer (admit_signed_receipt): both locks are acquired before any
+check and held to commit; the definer validates the complete admission
+chain (staleness, protocol version, exposure bounds, ceiling, frame
+binding, workload binding, replay identity) and either creates the
+accepted-receipt obligation or retains the verified stale-adverse
+objection - returning 'accepted' / 'accepted_replay' / 'retained_new'
+/ 'retained_duplicate' without raising on the retention path. The
+durability and linearisation guarantee begins at commit; uncommitted
+operations create no obligation and prevent no egress
+(document on the wrapper and in policy S7). The temporal model's
+refusal classes now mirror this exactly (beyond-ceiling retains
+nothing; staleness retains verified adverses), the journal is asserted
+append-only across every attempt (T6), the TA7 journal-deletion mutant
+extends the battery to 7/7 (86728 states), and the transition
+accounting reports attempted / state-changing / discovery-edge counts
+separately with a nesting assertion. The model's docstring states the
+committed-operations scope: it does not prove SQL transaction
+atomicity, lock serialisation or crash recovery.

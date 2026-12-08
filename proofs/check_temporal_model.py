@@ -63,9 +63,18 @@ Modelled fault sites (mutants) and their named properties:
   TA5 the gate treats a foreign (non-established) verifier's retained
       refusal as blocking -> "a foreign verifier's retention must not
       block an established verifier's mature frame"
-  TA6 replay resurrection: a duplicate retention RESETS the supersession
-      window (the stored frame maximum moves to the CURRENT acceptance
-      count) -> "a duplicate retention must be a no-op" (check_post).
+  TA7 journal deletion: an admitted receipt deletes an existing retained
+      objection -> "the retained-refusal journal is append-only".
+
+SCOPE ASSUMPTION (review 35). The temporal model verifies the DECISION
+semantics of complete, committed operations: it assumes each transition
+is atomic and durable (the implementation's guarantee begins at
+successful commit - migration 038's definer plus the wrapper's
+transaction). It does NOT prove PostgreSQL transaction atomicity, lock
+serialisation or crash recovery; those are the deployment layer's
+guarantees, exercised by the connection-interruption and savepoint
+regressions in the store suite. An uncommitted transition is OUTSIDE
+this model.
 """
 
 from collections import deque
@@ -76,7 +85,7 @@ MAX_ACCEPTED = 3
 VERDICTS = ("pass", "adverse")
 KEYS = ("V", "W")
 
-MUTANTS = ("TA1", "TA2", "TA3", "TA4", "TA5", "TA6")
+MUTANTS = ("TA1", "TA2", "TA3", "TA4", "TA5", "TA6", "TA7")
 MUTANT = None
 
 EXPECTED_CATCH = {
@@ -104,6 +113,9 @@ EXPECTED_CATCH = {
         "a duplicate retention must be a no-op",
         "the gate diverged from the temporal oracle",
     ),
+    # The seventh mutant: an admitted receipt DELETES a retained objection
+    # (journal deletion) - caught by the append-only property (T6).
+    "TA7": ("the retained-refusal journal is append-only",),
 }
 
 
@@ -268,12 +280,28 @@ def apply(label, state):
     if kind == "accept":
         v, ts, vk = label[1], label[2], label[3]
         latest = max((s_ts for (_, s_ts, _s, _vk) in accepted), default=None)
-        admitted = ts <= clock + CEIL and (latest is None or ts >= latest)
-        if admitted:
+        # Review 35: admission has TWO distinct refusal classes with
+        # different side effects. BEYOND-CEILING (ts > clock + CEIL): the
+        # definer refuses BEFORE the frame-lock/monotonicity decision and
+        # retains NOTHING (038's ceiling guard precedes every retention
+        # decision; a verified beyond-ceiling envelope is discarded with NO
+        # journal row, regardless of verdict). STALE (ts < latest): a
+        # verified ADVERSE receipt is RETAINED (policy S7); a stale PASS is
+        # refused with no side effect (038 keeps the 034 semantics). A
+        # submission neither beyond-ceiling nor stale is ADMITTED.
+        beyond_ceiling = ts > clock + CEIL
+        stale = latest is not None and ts < latest
+        if not beyond_ceiling and not stale:
+            if journal and MUTANT == "TA7":
+                # broken: an admitted receipt deletes one retained objection
+                # (journal deletion) - review 35's TA7.
+                journal = journal[1:]
             return (clock, accepted + ((v, ts, len(accepted) + 1, vk),), journal)
-        # REFUSED: policy S7 retention for verified adverse receipts. The
-        # replay key is the receipt's identity (verdict, ts, verifier key):
-        # an identical replay is a NO-OP (the entry already exists).
+        if beyond_ceiling:
+            return state  # refused with NO side effect (no retention)
+        # STALE REFUSED: policy S7 retention for verified adverse receipts.
+        # The replay key is the receipt's identity (verdict, ts, verifier
+        # key): an identical replay is a NO-OP (the entry already exists).
         duplicate = any(
             ev == v and ets == ts and evk == vk
             for (ev, ets, _s, evk) in journal
@@ -320,10 +348,18 @@ def check_post(label, before, after):
         )
         # The ADMISSION predicates decide refusal - not state equality
         # (review 33): a duplicate retention mutates the journal under the
-        # TA6 fault, so after == before would miss it.
+        # TA6 fault, so after == before would miss it. Review 35: the
+        # refusal CLASSES differ - BEYOND-CEILING retains NOTHING; only the
+        # STALE class retains a verified adverse receipt.
         latest = max((s_ts for (_, s_ts, _s, _vk) in accepted), default=None)
-        admitted = ts <= clock + CEIL and (latest is None or ts >= latest)
-        if not admitted:
+        beyond_ceiling = ts > clock + CEIL
+        stale = latest is not None and ts < latest
+        if beyond_ceiling:
+            # Refused BEFORE any retention decision: nothing changes at all
+            # (no obligation, no journal row) - review 35 distinguishes the
+            # beyond-ceiling refusal from the stale-adverse retention.
+            assert after == before, "a beyond-ceiling refusal must change nothing"
+        elif stale:
             if before_dup and v == "adverse":
                 # The REPLAY-RESISTANCE property (TA6): a duplicate adverse
                 # RETENTION attempt must be a verbatim no-op.
@@ -342,8 +378,17 @@ def check_post(label, before, after):
                     "a refused adverse receipt must be durably retained"
                 )
             if v == "pass" and not before_dup:
-                # A refused PASS mutates nothing.
+                # A refused (stale) PASS mutates nothing: 038/034 semantics.
                 assert after == before, "a refused pass must change nothing"
+            elif before_dup and v == "adverse":
+                pass  # (the duplicate-retention assertions are above)
+        if kind == "accept":
+            # T6 (review 35): the journal is APPEND-ONLY across EVERY
+            # admission attempt - an entry never disappears. The TA7
+            # journal-deletion fault is caught here.
+            assert not {(v2, ts2, vk2) for (v2, ts2, _s2, vk2) in journal} - {
+                (v2, ts2, vk2) for (v2, ts2, _s2, vk2) in ajournal
+            }, "the retained-refusal journal is append-only"
     if kind == "release":
         # T1 re-checked at the release moment.
         assert release_ok(accepted, dedup_journal(journal), clock) == spec_release_ok(
@@ -355,19 +400,31 @@ def explore():
     init = (0, (), ())
     visited = {init}
     todo = deque([init])
-    edges = 0
+    # Review 35 (R34-M01): THREE distinct transition metrics.
+    #   attempted: every labelled transition explored (precondition-checked
+    #              and checked by check_post, whether or not previously seen)
+    #   state_changing: transitions whose application yielded a different
+    #              state value (the semantics-relevant subset)
+    #   discovery_edges: transitions to a PREVIOUSLY UNSEEN state (the BFS
+    #              tree edges the old counter conflated with the total)
+    attempted = 0
+    state_changing = 0
+    discovery_edges = 0
     while todo:
         state = todo.popleft()
         invariants(state)
         for label in labels(state):
             assert check_pre(label, state), f"precondition gate mismatch for {label}"
+            attempted += 1
             nxt = apply(label, state)
             check_post(label, state, nxt)
+            if nxt != state:
+                state_changing += 1
             if nxt not in visited:
                 visited.add(nxt)
                 todo.append(nxt)
-                edges += 1
-    return len(visited), edges
+                discovery_edges += 1
+    return len(visited), discovery_edges, attempted, state_changing
 
 
 def mutation_battery():
@@ -388,8 +445,14 @@ def mutation_battery():
 
 
 if __name__ == "__main__":
-    states, edges = explore()
-    print(f"Temporal model: {states} states, {edges} transitions")
+    states, discovery_edges, attempted, state_changing = explore()
+    print(
+        f"Temporal model: {states} states; {attempted} attempted transitions "
+        f"({state_changing} state-changing), {discovery_edges} discovery edges"
+    )
+    assert discovery_edges <= state_changing <= attempted, (
+        "the transition metrics must nest: discovery <= state-changing <= attempted"
+    )
     results = mutation_battery()
     detected = sum(1 for _, caught, _ in results if caught)
     for mutant, caught, note in results:

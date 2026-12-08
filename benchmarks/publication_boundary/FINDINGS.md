@@ -202,3 +202,39 @@ each reproduced before correction; forward-only migration 037):
 Reproduction record: research/review33/REPRODUCTION.md; probes in both
 modes under research/review33/evidence/; archived run logs under
 ~/archive/aorva-review33/probe-runs/.
+
+## Review 35 — authoritative admission consolidation
+
+Review 34 returned conditional approval: the 037 savepoint flow released
+the advisory locks between stale detection and retention (admission and
+retention were one transaction, but not continuously serialised), the
+retention definer left staleness/protocol-version unvalidated and
+stayed independently callable, and the temporal model's transition
+metric was mislabelled plus two outstanding model limitations.
+
+038 consolidates everything into ONE definer (admit_signed_receipt):
+publication+frame locks acquired before any check and held to commit;
+the complete validation chain (actual staleness, protocol version 1,
+non-negative reservation-bounded exposure, acceptance ceiling,
+committed-frame binding, auth/token binding, adverse-only retention,
+replay identity); the decision returns a STRUCTURED outcome
+(accepted / accepted_replay / retained_new / retained_duplicate) rather
+than raising on the stale path, so the accepted-receipt obligation or
+the retained objection lands atomically in the same lock span. The
+journal-insertion definer becomes internal-only (EXECUTE revoked).
+Both Rust receipt APIs call the same definer and surface the same
+AdmissionOutcome enum; the IN path documents that its outcome is
+provisional and a caller rollback cancels retention.
+
+The temporal model gains: three distinct transition metrics (attempted,
+state-changing, discovery edges - with the nesting assertion),
+beyond-ceiling refusal distinguished from stale-adverse retention
+(a beyond-ceiling envelope retains NOTHING), the journal-append-only
+assertion across every admission attempt, mutant TA7 (journal
+deletion), the TA1-TA6 preservation, and the scope note that the model
+verifies committed operations only (no SQL-transaction-atomicity
+claim). New store regressions cover the six directive demonstrations
+with actual hashes, journal states, accepted-obligation counts, permit
+consumption and disclosure counts. Recorded: 86728 states, 7/7;
+the main model is unchanged (18/18 at 1363376 / 7885536 / 408256).
+Full record: research/review35/REPRODUCTION.md.

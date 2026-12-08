@@ -3,10 +3,10 @@
 The authoritative implementation remains frozen at
 `c0db96b695ec0c9360d2b8df408cd17242be5009`; review 29 adds migration 034
 (receipt-ordering and acceptance-ceiling corrections) and this directory's
-research harness documents both generations. Reviews 30-33 extend the
-authorised write set (migrations 035/036/037; the review-33 record under
-`research/review33/`) without touching the frozen implementation or the
-historical evidence. The historical `results.json`
+research harness documents both generations. Reviews 30-33 and 35 extend the
+authorised write set (migrations 035/036/037/038; records under
+`research/review33/` and `research/review35/`) without touching the
+frozen implementation or the historical evidence. The historical `results.json`
 is the v1 record; the review-27 v2 generation (nine scenarios) and the
 review-29 v3 generation (eleven scenarios: F14-A/B added) are archived
 OUTSIDE the repository by the runner below. `results.json` is the **historical v1 observation artifact**; it is not written by the v2 harness and does not establish corrected experimental outcomes.
