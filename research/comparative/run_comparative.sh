@@ -33,7 +33,7 @@ mkdir -- "$out"
 # Environment + provenance headers.
 psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt"
 git rev-parse --show-toplevel > "$out/checkout.txt"
-printf '%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
+printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\n%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
 sha256sum research/comparative/ablations/A1.sql \
           research/comparative/ablations/A2.sql \
           research/comparative/ablations/A3.sql \
