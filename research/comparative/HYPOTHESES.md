@@ -6,11 +6,20 @@ oracle (EXPECTED_OUTCOMES.json) encodes the same predictions before any run
 is executed.
 
 - **H1 (conservative settlement / A1, C01).** The ambiguous-execution
-  settlement charging the RESERVED bound is what keeps charged exposure at
-  or above independently established executed exposure when worker reports
-  are untrusted. Prediction: FULL satisfies charged >= executed and
-  discharges the full hold; A1 charges the untrusted claim, undercharges
-  (spent < executed) and strands held residue.
+  settlement charging the RESERVED bound is what keeps the accounting
+  CORRECT when worker reports are untrusted: execution is settled at what
+  was actually established, and the reservation is fully discharged.
+  Prediction: FULL charges executed exposure exactly (delta 0) with no
+  stranded hold; A1 settles at the reported LOW claim, producing an
+  INCORRECT SETTLEMENT (charged < executed) and a STRANDED RESERVATION
+  (held residue never converted). REVIEW-39 M01 CORRECTION: the prediction
+  is about settlement CORRECTNESS and reservation stranding - it does NOT
+  claim an aggregate privacy-cap violation (spent is under-charged, so the
+  cap cannot be exceeded on this path). The executed exposure is a FIXTURE
+  CONSTANT (8e9 quanta epsilon, established independently of worker input);
+  it is NOT an independently measured training expenditure. A separately
+  controlled executed-operation experiment (a real Opacus run feeding the
+  executed exposure) is proposed for the campaign design phase.
 - **H2 (atomic durable obligation / A2, C02).** Creating the ledger
   obligation in the SAME committed transaction as receipt admission is what
   keeps E_L(r) + O_L(r) = 1 across delivery interruptions. Prediction:

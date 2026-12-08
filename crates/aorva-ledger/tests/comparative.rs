@@ -16,6 +16,23 @@
 //! files; nothing is a production configuration option, and no repository
 //! definer is touched - verified by the frozen-revision gate in the runner).
 //!
+//! REVIEW 39 CORRECTIONS CARRIED HERE:
+//! - H01: every fixture database AND its three session roles are torn down
+//!   through the registry lifecycle's ONE destructive interface per kind,
+//!   awaited and ASSERTED in the test body; a post-teardown residual probe
+//!   is written next to each run record (teardown.json).
+//! - H02: a Receiver object is instantiated for EVERY scenario, receives the
+//!   DECODED artifact bytes (never the SQL text length) on success, records
+//!   a measured zero-byte observation on refusals, and classifies the
+//!   transport (authorization refusal / disclosure refusal / delivery).
+//! - M02: numeric accounting snapshots at the baseline, the failure
+//!   boundary and the final state.
+//! - M03/M04: C05 stage timeline, complete accepted-receipt inventories
+//!   with independently re-derivable receipt identities, ablation-neutral
+//!   scenario wording.
+//! - M05: the overlay scope proof (exactly the intended definers change)
+//!   and the A2 positive-control audit are recorded in every run record.
+//!
 //! The classification oracle lives OUTSIDE this binary (verify_results.py +
 //! EXPECTED_OUTCOMES.json): this harness records RAW observations only.
 
@@ -27,7 +44,7 @@ use serde_json::{json, Value};
 use sha2::Digest as _;
 use sqlx::Connection as _;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const CFG: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ART: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -55,6 +72,20 @@ fn overlay_sql(config: &str) -> Option<&'static str> {
     }
 }
 
+/// The DEFINERS each overlay is allowed to change (review 39 M05): the
+/// provision step compares the applied-definer set against this table and
+/// refuses any scope drift.
+fn overlay_scope(config: &str) -> &'static [&'static str] {
+    match config {
+        "FULL" => &[],
+        "A1" => &["transition_job"],
+        "A2" => &["admit_signed_receipt"],
+        "A3" => &["record_model_disclosure"],
+        "A4" => &["release_check", "admit_signed_receipt"],
+        other => panic!("unknown comparative configuration: {other}"),
+    }
+}
+
 fn overlay_fingerprint(config: &str) -> Option<String> {
     overlay_sql(config).map(|sql| hex(&sha2::Sha256::digest(sql.as_bytes())))
 }
@@ -68,11 +99,15 @@ fn sha256_bytes(b: &[u8]) -> String {
 }
 
 fn sha256_of_hex(hex_input: &str) -> String {
-    let raw: Vec<u8> = (0..hex_input.len())
+    let raw = decode_hex(hex_input);
+    sha256_bytes(&raw)
+}
+
+fn decode_hex(hex_input: &str) -> Vec<u8> {
+    (0..hex_input.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex_input[i..i + 2], 16).unwrap())
-        .collect();
-    sha256_bytes(&raw)
+        .collect()
 }
 
 fn short_tag(s: &str) -> String {
@@ -107,21 +142,39 @@ fn env_or_panic(key: &str) -> String {
 }
 
 static TRACKED_DB: Mutex<Option<String>> = Mutex::new(None);
+static TRACKED_ROLES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static TRACKED_RUN: Mutex<Option<String>> = Mutex::new(None);
 
 extern "C" fn comparative_atexit() {
-    let (name, run) = {
+    let (name, roles, run) = {
         let db = TRACKED_DB.lock().unwrap().take();
+        let r = TRACKED_ROLES.lock().unwrap().take();
         let run = TRACKED_RUN.lock().unwrap().clone();
-        (db, run)
+        (db, r, run)
     };
-    if let (Some(name), Some(admin)) = (
-        name,
-        std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty()),
-    ) {
-        let cid = run.unwrap_or_default();
-        let _ =
-            aorva_store::test_resources::tear_down_tracked_database_blocking(&admin, &cid, &name);
+    if let Some(name) = name {
+        if let Some(admin) = std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty()) {
+            let cid = run.unwrap_or_default();
+            // The failsafe is synchronous (no runtime in an atexit handler)
+            // and REPORTS every disposition loudly: the harness must never
+            // die silently with fixtures left behind.
+            if roles.is_some() {
+                eprintln!(
+                    "comparative-atexit: fixture did not reach its awaited teardown; \
+                     running the fail-safe lifecycle now (db {name})"
+                );
+            }
+            for role in roles.unwrap_or_default() {
+                let out = aorva_store::test_resources::tear_down_tracked_role_blocking(
+                    &admin, &cid, &role,
+                );
+                eprintln!("comparative-atexit role {}: {:?}", role, out.status);
+            }
+            let out = aorva_store::test_resources::tear_down_tracked_database_blocking(
+                &admin, &cid, &name,
+            );
+            eprintln!("comparative-atexit database {}: {:?}", name, out.status);
+        }
     }
 }
 
@@ -154,10 +207,96 @@ async fn cluster_inventory(admin_pool: &sqlx::PgPool) -> Value {
     json!({ "databases": dbs, "roles": roles })
 }
 
+async fn residual_probe(admin_pool: &sqlx::PgPool, db: &str, roles: &[String]) -> Value {
+    let (dbs, rls): (i64, i64) = sqlx::query_as(
+        "SELECT \
+         (SELECT COUNT(*) FROM pg_database WHERE datname = $1), \
+         (SELECT COUNT(*) FROM pg_roles WHERE rolname = ANY($2))",
+    )
+    .bind(db)
+    .bind(roles)
+    .fetch_one(admin_pool)
+    .await
+    .unwrap();
+    json!({ "fixture_database_remaining": dbs, "fixture_roles_remaining": rls })
+}
+
+/// The review-39 H02 receiver: a REAL receiving buffer instantiated for
+/// every scenario. The SQL-returned hex text is DECODED and the decoded
+/// bytes are what lands in the receiver; the recorded byte count is the
+/// received byte count (32 for the 32-byte artifact), never the SQL text
+/// length. Refusals record a MEASURED zero-byte observation with the
+/// refusing gate named in the transport list.
+struct Receiver {
+    delivered: Vec<u8>,
+    transport: Vec<String>,
+}
+
+impl Receiver {
+    fn instantiate() -> Self {
+        Self {
+            delivered: Vec::new(),
+            transport: vec!["receiver instantiated".into()],
+        }
+    }
+
+    fn deliver_hex(&mut self, sql_return: &str) {
+        let decoded = decode_hex(sql_return);
+        self.transport
+            .push("the disclosure's hex-encoded artifact was decoded and its RAW bytes delivered to the receiver".into());
+        self.delivered.extend(decoded);
+    }
+
+    fn refused(&mut self, gate: &str) {
+        self.transport.push(format!(
+            "nothing transmitted: refusal at the {gate}; the adapter never forwards on refusal"
+        ));
+    }
+
+    fn observation(&self) -> Value {
+        json!({
+            "bytes": self.delivered.len(),
+            "sha256": sha256_bytes(&self.delivered),
+            "bytes_hex": hex(&self.delivered),
+            "transport": self.transport,
+        })
+    }
+}
+
+/// The egress observation for a scenario attempt: instantiates the receiver,
+/// delivers or records the refusal, and checks the artifact digest
+/// INDEPENDENTLY (sha256 over the received bytes vs the fixture-registered
+/// digest, not the SQL's own internal assertion).
+async fn egress_observation(
+    ctx: &Ctx,
+    sql_bytes: &Option<String>,
+    refusal: &Option<String>,
+    refusal_gate: &str,
+) -> Value {
+    let mut rx = Receiver::instantiate();
+    let mut digest_check = Value::Null;
+    match (sql_bytes, refusal) {
+        (Some(b), _) => {
+            rx.deliver_hex(b);
+            digest_check = json!(sha256_bytes(&rx.delivered) == ctx.model_digest);
+        }
+        (None, Some(_)) => rx.refused(refusal_gate),
+        (None, None) => rx
+            .transport
+            .push("nothing transmitted: no egress attempt in this scenario".into()),
+    }
+    let obs = rx.observation();
+    json!({
+        "receiver": obs,
+        "artifact_digest_independent": digest_check,
+    })
+}
+
 struct Ctx {
     store: Store,
     admin_pool: sqlx::PgPool,
     db_name: String,
+    roles: Vec<String>,
     verifier: ed25519_dalek::SigningKey,
     auth_url: String,
     publish_url: String,
@@ -172,6 +311,386 @@ struct Ctx {
     permit: String,
     // Stand-in disclosure (recorded into every run document):
     admin_standins: Vec<String>,
+    // M02: accounting snapshots (baseline set by the scenario's seed step).
+    accounting_baseline: Value,
+    accounting_boundary: Value,
+    // M05: the applied-overlay scope proof + the A2 audit.
+    overlay_scope: Value,
+    a2_audit: Value,
+    // M04: the COMPLETE accepted-receipt inventory (identity included).
+    accepted_receipts: Vec<Value>,
+}
+
+impl Ctx {
+    /// Numeric accounting snapshot (review 39 M02): held and spent exposure in
+    /// both dimensions as NUMBERS, captured from the authoritative domain row.
+    async fn accounting_snapshot(&self) -> Value {
+        let row: (String, String, String, String) = sqlx::query_as(
+            "SELECT held_e::text, held_d::text, spent_e::text, spent_d::text \
+         FROM privacy_domain WHERE id='population-v1'",
+        )
+        .fetch_one(self.store.pool_ref())
+        .await
+        .unwrap();
+        json!({
+            "held_e": row.0.parse::<u128>().unwrap(),
+            "held_d": row.1.parse::<u128>().unwrap(),
+            "spent_e": row.2.parse::<u128>().unwrap(),
+            "spent_d": row.3.parse::<u128>().unwrap(),
+        })
+    }
+
+    /// The FLAT observation keys the independent oracle compares (identical
+    /// key set for every scenario; null when not applicable). The receiver
+    /// observation (H02) supplies the byte count.
+    async fn observed_flat(
+        &self,
+        receiver: &Value,
+        refusal: &Option<String>,
+        counts: &Value,
+    ) -> Value {
+        json!({
+            "e_o_sum": counts["e_o_sum"],
+            "journal_count": counts["adverse_journal_count"],
+            "permits_consumed": counts["permits_consumed"],
+            "disclosure_count": counts["disclosure_count"],
+            "confirmed_disclosure_count": counts["confirmed_disclosure_count"],
+            "ledger_events_for_receipt": counts["ledger_events_for_receipt"],
+            "outstanding_obligations": counts["outstanding_obligations"],
+            "receiver_bytes": receiver["receiver"]["bytes"].clone(),
+            "refusal_expected": refusal.is_some(),
+            "eligible_after": if self.receipt_hash.is_empty() {
+                Value::Null
+            } else {
+                json!(self.release_eligibility().await)
+            },
+        })
+    }
+    async fn journal_state_with_canonical(&self) -> Value {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT receipt_hash, receipt_canonical, frame_max_seq_at_retention \
+         FROM verification_adverse_journal WHERE job_id='job1' ORDER BY retained_at, receipt_hash",
+        )
+        .fetch_all(self.store.pool_ref())
+        .await
+        .unwrap();
+        json!(rows
+            .into_iter()
+            .map(|(h, canonical, max_seq)| json!({
+                "receipt_hash": h,
+                "canonical_sha256": sha256_bytes(canonical.as_bytes()),
+                "independent_identity": sha256_bytes(canonical.as_bytes()) == h,
+                "frame_max_seq_at_retention": max_seq,
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    async fn release_eligibility(&self) -> bool {
+        self.store
+            .release_check("job1", &self.model_digest, CFG, "policy-a")
+            .await
+            .unwrap()
+    }
+
+    async fn effective_verdict(&self) -> String {
+        let (v,): (String,) =
+            sqlx::query_as("SELECT verdict FROM authoritative_receipt('job1') LIMIT 1")
+                .fetch_one(self.store.pool_ref())
+                .await
+                .unwrap();
+        v
+    }
+
+    async fn outstanding_state(&self) -> (i64, i64) {
+        let (outbox, events): (i64, i64) = sqlx::query_as(
+            "SELECT \
+         (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash=$1), \
+         (SELECT COUNT(*) FROM ledger_events WHERE ledger_id='aorva-main' AND receipt_hash=$1)",
+        )
+        .bind(&self.receipt_hash)
+        .fetch_one(self.store.pool_ref())
+        .await
+        .unwrap();
+        (outbox, events)
+    }
+
+    async fn teardown(&self) {
+        // The ONE destructive interface per kind (registry -> live-owner
+        // refusal -> CURRENT catalog-OID validation -> atomic claim -> plain
+        // drop), AWAITED and ASSERTED (review 39 H01): a teardown that does not
+        // reach Removed is a harness failure, never a silent leftover.
+        let db_out = aorva_store::test_resources::tear_down_tracked_database_blocking(
+            required_admin().as_str(),
+            &self.run_id,
+            &self.db_name,
+        );
+        assert!(
+            db_out.status == aorva_store::test_resources::TearDownStatus::Removed,
+            "the fixture database teardown must reach Removed; outcome: {db_out:?}"
+        );
+        for role in &self.roles {
+            let out = aorva_store::test_resources::tear_down_tracked_role_blocking(
+                required_admin().as_str(),
+                &self.run_id,
+                role,
+            );
+            assert!(
+                out.status == aorva_store::test_resources::TearDownStatus::Removed,
+                "the fixture role teardown must reach Removed; outcome: {out:?}"
+            );
+        }
+        // The run lease is terminated LAST (the teardowns above heartbeat
+        // against it).
+        aorva_store::test_resources::terminate_own_run_blocking(&required_admin(), &self.run_id)
+            .expect("run lease terminated");
+        // The post-teardown residual probe: written next to the run record as
+        // teardown.json (inventories captured OUTSIDE the fixture lifetime).
+        let resid = residual_probe(&self.admin_pool, &self.db_name, &self.roles).await;
+        let path = std::path::Path::new(&self.output).join("teardown.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&resid).unwrap())
+            .expect("teardown evidence written");
+        assert!(
+            resid["fixture_database_remaining"] == 0 && resid["fixture_roles_remaining"] == 0,
+            "fixture resources must be fully torn down; residual probe: {resid}"
+        );
+        // The awaited lifecycle completed: the exit fail-safe stays a no-op.
+        *TRACKED_DB.lock().unwrap() = None;
+        *TRACKED_ROLES.lock().unwrap() = None;
+    }
+
+    fn model_digest(&self) -> String {
+        sha256_of_hex(&self.model_bytes)
+    }
+
+    fn auth_id_for(&self, _job: &str) -> String {
+        "ledger-auth-1".to_string()
+    }
+
+    fn fresh_receipt_record(&mut self, hash: String, canonical: String, outcome: String) {
+        self.receipt_hash = hash.clone();
+        let mut identity = receipt_identity(&canonical);
+        identity["receipt_hash"] = json!(hash);
+        identity["admission_outcome"] = json!(outcome);
+        self.accepted_receipts.push(identity);
+    }
+
+    /// Seed the committed evidence fixture for job1 (the administrative
+    /// stand-in for the reconcile chain, disclosed) and register the model.
+    /// M02: the numeric baseline snapshot is captured right after the seed.
+    async fn seed_committed(&mut self) {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
+             VALUES ('job1', 'population-v1', '{CFG}', 'policy-a', 8000000000, 6000000000000, 'committed', '{ART}', '{}', '{}');
+             INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+             VALUES ('job1', 'committed', '{ART}', 8000000000, 6000000000000);",
+            self.auth_id_for("job1"),
+            ZERO_DIGEST
+        ))
+        .execute(self.store.pool_ref())
+        .await
+        .expect("seed committed fixture");
+        self.admin_standins.push(
+            "seed_committed_fixture: job1 committed state + settled exposure event".to_string(),
+        );
+        sqlx::raw_sql(
+            "UPDATE privacy_domain SET spent_e = spent_e + 8000000000, \
+             spent_d = spent_d + 6000000000000 WHERE id = 'population-v1'",
+        )
+        .execute(self.store.pool_ref())
+        .await
+        .unwrap();
+        self.admin_standins.push(CONSERVATIVE_SEED_NOTE.to_string());
+        self.model_digest = self.model_digest();
+        sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
+            .bind(&self.model_digest)
+            .execute(self.store.pool_ref())
+            .await
+            .unwrap();
+        self.accounting_baseline = self.accounting_snapshot().await;
+        self.accepted_receipts.clear();
+    }
+
+    async fn designate_and_register_model(&mut self) {
+        self.store.designate_ledger("aorva-main").await.unwrap();
+        let authority = PublicationAuthority::connect(&self.store);
+        authority
+            .register_model_checkpoint("job1", &self.model_bytes)
+            .await
+            .unwrap();
+    }
+
+    /// Record a verifier-signed receipt through the store's authoritative
+    /// admission API. Returns (receipt hash, admission outcome) - the outcome
+    /// is recorded verbatim (review 39 M04/M05: derive from measurements).
+    async fn record_receipt(
+        &mut self,
+        verdict: &str,
+        verified_at: u64,
+        evidence: &str,
+    ) -> (String, String) {
+        let payload = aorva_store::signing::ReceiptPayload {
+            accountant: "opacus-rdp".into(),
+            auth_id: self.auth_id_for("job1"),
+            delta_fixed: 6_000_000_000_000,
+            evidence_digest: evidence.to_string(),
+            epsilon_fixed: 8_000_000_000,
+            job: "job1".into(),
+            token_digest: ZERO_DIGEST.into(),
+            verifier_id: "comparative-verifier".into(),
+            verified_at,
+            verdict: verdict.into(),
+            version: 1,
+        };
+        let (canonical, envelope) =
+            aorva_store::signing::receipt_envelope_for_test(&self.verifier, &payload);
+        let outcome = match self.store.record_signed_receipt(&envelope).await {
+            Ok(o) => format!("{o:?}"),
+            Err(e) => panic!("receipt admission must succeed in this step: {e}"),
+        };
+        let (h, canonical_db): (String, String) = sqlx::query_as(
+            "SELECT receipt_hash, receipt_canonical FROM verification_receipt \
+             WHERE job_id = 'job1' ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_one(self.store.pool_ref())
+        .await
+        .unwrap();
+        debug_assert_eq!(
+            canonical, canonical_db,
+            "the stored canonical matches the signed payload"
+        );
+        self.fresh_receipt_record(h.clone(), canonical_db, outcome.clone());
+        (h, outcome)
+    }
+
+    /// The receipt->delivery->checkpoint chain (the full publication
+    /// footing). A2's ablation moves the durable obligation to a SEPARATE
+    /// step (a stand-in obligation worker, disclosed); under any other
+    /// configuration the obligation already exists atomically.
+    async fn deliver_and_checkpoint(&mut self) {
+        let receipt_hash = self.receipt_hash.clone();
+        if self.config == "A2" {
+            sqlx::query("INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING")
+                .bind(&receipt_hash)
+                .execute(self.store.pool_ref())
+                .await
+                .unwrap();
+            self.admin_standins
+                .push("A2 obligation worker stand-in: ledger_outbox created in a SEPARATE transaction before delivery - this is why the A2 positive control succeeds despite the removed atomic obligation (review 39 M05 audit)".to_string());
+        }
+        let ledger = Ledger::connect(
+            &self.store,
+            LedgerIdentity {
+                ledger_id: "aorva-main".into(),
+                operator: ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]),
+            },
+        )
+        .unwrap();
+        ledger.commit_receipt(&receipt_hash).await.unwrap();
+        ledger.checkpoint(1_700_005_000).await.unwrap();
+        let mut auth_conn = sqlx::PgConnection::connect(&self.auth_url).await.unwrap();
+        let (size, root): (i64, String) = sqlx::query_as(
+            "SELECT tree_size, root FROM ledger_checkpoints WHERE ledger_id = 'aorva-main' \
+             ORDER BY tree_size DESC LIMIT 1",
+        )
+        .fetch_one(&mut auth_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
+        )
+        .bind(size)
+        .bind(&root)
+        .execute(&mut auth_conn)
+        .await
+        .unwrap();
+        let _ = auth_conn.close().await;
+    }
+
+    /// Mint the permit through the PUBLISH restricted session.
+    async fn mint_permit(&mut self) -> String {
+        let mut publish_conn = sqlx::PgConnection::connect(&self.publish_url)
+            .await
+            .unwrap();
+        let (permit,): (String,) = sqlx::query_as("SELECT request_model_publication('job1', $1)")
+            .bind(&self.model_digest)
+            .fetch_one(&mut publish_conn)
+            .await
+            .unwrap();
+        let _ = publish_conn.close().await;
+        permit
+    }
+
+    /// The egress attempt through the EGRESS restricted session. On refusal:
+    /// the definer's exception aborts the transaction, which is ROLLED BACK
+    /// (the adapter never forwards on refusal). On success: COMMITTED - the
+    /// bytes genuinely leave. Returns (bytes_hex, refusal_reason).
+    async fn attempt_egress(&self) -> (Option<String>, Option<String>) {
+        let mut conn = sqlx::PgConnection::connect(&self.egress_url).await.unwrap();
+        let mut tx = conn.begin().await.expect("egress transaction");
+        let outcome = sqlx::query_as::<_, (String,)>(
+            "SELECT record_model_disclosure('job1', $1, 'egress-service')",
+        )
+        .bind(&self.permit)
+        .fetch_one(&mut *tx)
+        .await;
+        match outcome {
+            Ok((bytes,)) => {
+                tx.commit().await.expect("committed egress transaction");
+                (Some(bytes), None)
+            }
+            Err(e) => {
+                tx.rollback().await.expect("refused egress rolled back");
+                (None, Some(format!("{e}")))
+            }
+        }
+    }
+
+    async fn publish_refusal(&self) -> String {
+        // The AUTHORISATION-point refusal (request_model_publication), own
+        // session, verbatim reason captured.
+        let mut publish_conn = sqlx::PgConnection::connect(&self.publish_url)
+            .await
+            .unwrap();
+        let err = sqlx::query_as::<_, (String,)>("SELECT request_model_publication('job1', $1)")
+            .bind(&self.model_digest)
+            .fetch_one(&mut publish_conn)
+            .await
+            .expect_err("authorization refusal");
+        let _ = publish_conn.close().await;
+        format!("{err}")
+    }
+
+    async fn counts(&self) -> Value {
+        let (events, outbox, journal, permits_consumed, disclosures, confirmed): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT \
+             (SELECT COUNT(*) FROM ledger_events WHERE ledger_id='aorva-main' AND receipt_hash=$1), \
+             (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash=$1), \
+             (SELECT COUNT(*) FROM verification_adverse_journal WHERE job_id='job1'), \
+             (SELECT COUNT(*) FROM publication_permits WHERE job='job1' AND consumed), \
+             (SELECT COUNT(*) FROM publication_disclosure WHERE job='job1'), \
+             (SELECT COUNT(*) FROM publication_disclosure WHERE job='job1' AND confirmed_at IS NOT NULL)",
+        )
+        .bind(&self.receipt_hash)
+        .fetch_one(self.store.pool_ref())
+        .await
+        .unwrap();
+        json!({
+            "ledger_events_for_receipt": events,
+            "outstanding_obligations": outbox,
+            "e_o_sum": events + outbox,
+            "adverse_journal_count": journal,
+            "permits_consumed": permits_consumed,
+            "disclosure_count": disclosures,
+            "confirmed_disclosure_count": confirmed,
+        })
+    }
 }
 
 async fn provision() -> Ctx {
@@ -253,11 +772,55 @@ async fn provision() -> Ctx {
         .seed(80_000_000_000, 60_000_000_000_000, "policy-a")
         .await
         .expect("comparative domain seed");
+    // The applied-overlay SCOPE PROOF (review 39 M05): hash every user
+    // definer before and after the apply; the changed set must equal the
+    // configuration's declared scope exactly.
+    async fn definer_hashes(pool: &sqlx::PgPool) -> Vec<(String, String)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.proname, md5(p.prosrc) FROM pg_proc p \
+             JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'public' AND p.prorettype <> 0 \
+             ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows
+    }
+    let before = definer_hashes(store.pool_ref()).await;
     if let Some(sql) = overlay_sql(&config) {
         sqlx::raw_sql(sql)
             .execute(store.pool_ref())
             .await
             .expect("ablation overlay applied");
+        let after = definer_hashes(store.pool_ref()).await;
+        let mut changed: Vec<String> = before
+            .iter()
+            .filter(|(n, h)| {
+                after
+                    .iter()
+                    .find(|(n2, _)| n2 == n)
+                    .map(|(_, h2)| h2 != h)
+                    .unwrap_or(true)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        changed.extend(
+            after
+                .iter()
+                .filter(|(n, _)| !before.iter().any(|(n2, _)| n2 == n))
+                .map(|(n, _)| n.clone()),
+        );
+        changed.sort();
+        let mut expected: Vec<String> = overlay_scope(&config)
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        expected.sort();
+        assert!(
+            changed == expected,
+            "the {config} overlay must alter EXACTLY its declared scope {expected:?}; changed: {changed:?}"
+        );
         // raw_sql applies only what parses: assert the ablated definer is
         // REALLY in place using a distinctive code token (plpgsql prosrc
         // strips comments, so comment markers cannot be used).
@@ -275,54 +838,71 @@ async fn provision() -> Ctx {
                 present >= 1
             }
         };
-        match config.as_str() {
-            "A1" => assert!(
+        let _ = &probe;
+        if config == "A1" {
+            assert!(
                 probe(
                     "transition_job".into(),
                     "SELECT a.reported_e, a.reported_d INTO v_claim_e, v_claim_d".into()
                 )
                 .await,
                 "the A1 overlay (reported-claim charging) must be applied"
-            ),
-            "A2" => assert!(
+            );
+        }
+        if config == "A2" {
+            assert!(
                 !probe(
                     "admit_signed_receipt".into(),
                     "INSERT INTO public.ledger_outbox".into()
                 )
                 .await,
                 "the A2 overlay (no atomic obligation insert) must be applied"
-            ),
-            "A3" => assert!(
+            );
+        }
+        if config == "A3" {
+            assert!(
                 !probe(
                     "record_model_disclosure".into(),
                     "public.release_check(w.id".into()
                 )
                 .await,
                 "the A3 overlay (no disclosure-point eligibility re-check) must be applied"
-            ),
-            "A4" => {
-                assert!(
-                    !probe(
-                        "release_check".into(),
-                        "verification_adverse_journal".into()
-                    )
-                    .await,
-                    "the A4 overlay (no journal consult) must be applied"
-                );
-                // The replay-identity READ of the journal stays; the WRITE is
-                // what the ablation removes.
-                assert!(
-                    !probe(
-                        "admit_signed_receipt".into(),
-                        "INSERT INTO verification_adverse_journal".into()
-                    )
-                    .await,
-                    "the A4 overlay (no journal writes) must be applied"
-                );
-            }
-            _ => {}
+            );
+        }
+        if config == "A4" {
+            assert!(
+                !probe(
+                    "release_check".into(),
+                    "verification_adverse_journal".into()
+                )
+                .await,
+                "the A4 overlay (no journal consult) must be applied"
+            );
+            // The replay-identity READ of the journal stays; the WRITE is
+            // what the ablation removes.
+            assert!(
+                !probe(
+                    "admit_signed_receipt".into(),
+                    "INSERT INTO verification_adverse_journal".into()
+                )
+                .await,
+                "the A4 overlay (no journal writes) must be applied"
+            );
         }
     }
+    let overlay_scope_val = if overlay_sql(&config).is_some() {
+        json!(overlay_scope(&config))
+    } else {
+        json!(["<no overlay>"])
+    };
+    let a2_audit = if config == "A2" {
+        json!({
+            "finding": "the A2 positive control SUCCEEDS only because the disclosed administrative stand-in performs the obligation step",
+            "explanation": "A2 removes the ATOMIC obligation insert inside admit_signed_receipt; the harness's deliver_and_checkpoint creates ledger_outbox in a SEPARATE transaction (the operator/obligation-worker stand-in, mirrored from the documented duty) before the ledger append. The C02 interruption happens BEFORE that stand-in runs, so the accepted receipt has no obligation - that is the measured violation.",
+        })
+    } else {
+        Value::Null
+    };
     aorva_store::test_resources::activate_now(&registry, "database", &name).await;
 
     // The three least-privilege service identities, minted exactly as the
@@ -381,15 +961,22 @@ async fn provision() -> Ctx {
         "aorva_egress",
     )
     .await;
+    let roles = vec![
+        format!("aorva_it_cmpa_{tag}"),
+        format!("aorva_it_cmpp_{tag}"),
+        format!("aorva_it_cmpe_{tag}"),
+    ];
     let _ = registry.close().await;
     register_exit_failsafe();
     *TRACKED_DB.lock().unwrap() = Some(name.clone());
+    *TRACKED_ROLES.lock().unwrap() = Some(roles.clone());
     *TRACKED_RUN.lock().unwrap() = Some(run_id.clone());
 
     Ctx {
         store,
         admin_pool: sqlx::PgPool::connect(&admin).await.unwrap(),
         db_name: name,
+        roles,
         verifier: ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]),
         auth_url,
         publish_url,
@@ -403,300 +990,11 @@ async fn provision() -> Ctx {
         receipt_hash: String::new(),
         permit: String::new(),
         admin_standins: vec![],
-    }
-}
-
-impl Ctx {
-    fn model_digest(&self) -> String {
-        sha256_of_hex(&self.model_bytes)
-    }
-
-    /// Seed the committed evidence fixture for job1 (the administrative
-    /// stand-in for the reconcile chain, disclosed) and register the model.
-    async fn seed_committed(&mut self) {
-        sqlx::raw_sql(&format!(
-            "INSERT INTO workload(id, domain_id, config_digest, policy, e, d, state, artifact_digest, auth_id, token_digest) \
-             VALUES ('job1', 'population-v1', '{CFG}', 'policy-a', 8000000000, 6000000000000, 'committed', '{ART}', '{}', '{}');
-             INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
-             VALUES ('job1', 'committed', '{ART}', 8000000000, 6000000000000);",
-            self.auth_id_for("job1"),
-            ZERO_DIGEST
-        ))
-        .execute(self.store.pool_ref())
-        .await
-        .expect("seed committed fixture");
-        self.admin_standins.push(
-            "seed_committed_fixture: job1 committed state + settled exposure event".to_string(),
-        );
-        sqlx::raw_sql(
-            "UPDATE privacy_domain SET spent_e = spent_e + 8000000000, \
-             spent_d = spent_d + 6000000000000 WHERE id = 'population-v1'",
-        )
-        .execute(self.store.pool_ref())
-        .await
-        .unwrap();
-        self.admin_standins.push(CONSERVATIVE_SEED_NOTE.to_string());
-        self.model_digest = self.model_digest();
-        sqlx::query("UPDATE workload SET artifact_digest = $1 WHERE id = 'job1'")
-            .bind(&self.model_digest)
-            .execute(self.store.pool_ref())
-            .await
-            .unwrap();
-    }
-
-    fn auth_id_for(&self, _job: &str) -> String {
-        "ledger-auth-1".to_string()
-    }
-
-    async fn designate_and_register_model(&mut self) {
-        self.store.designate_ledger("aorva-main").await.unwrap();
-        let authority = PublicationAuthority::connect(&self.store);
-        authority
-            .register_model_checkpoint("job1", &self.model_bytes)
-            .await
-            .unwrap();
-    }
-
-    /// Record a verifier-signed receipt through the store's authoritative
-    /// signed-receipt API. Returns the receipt hash.
-    async fn record_receipt(&mut self, verdict: &str, verified_at: u64, evidence: &str) -> String {
-        let payload = aorva_store::signing::ReceiptPayload {
-            accountant: "opacus-rdp".into(),
-            auth_id: self.auth_id_for("job1"),
-            delta_fixed: 6_000_000_000_000,
-            evidence_digest: evidence.to_string(),
-            epsilon_fixed: 8_000_000_000,
-            job: "job1".into(),
-            token_digest: ZERO_DIGEST.into(),
-            verifier_id: "comparative-verifier".into(),
-            verified_at,
-            verdict: verdict.into(),
-            version: 1,
-        };
-        let (_canonical, envelope) =
-            aorva_store::signing::receipt_envelope_for_test(&self.verifier, &payload);
-        self.store.record_signed_receipt(&envelope).await.unwrap();
-        let (h,): (String,) = sqlx::query_as(
-            "SELECT receipt_hash FROM verification_receipt WHERE job_id = 'job1' \
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .fetch_one(self.store.pool_ref())
-        .await
-        .unwrap();
-        h
-    }
-
-    /// The receipt→delivery→checkpoint chain (the full publication footing).
-    async fn deliver_and_checkpoint(&mut self, receipt_hash: &str) {
-        // A2's ablation moves the durable obligation to a SEPARATE later
-        // step (a stand-in obligation worker, disclosed). Under any other
-        // configuration the obligation already exists atomically.
-        if self.config == "A2" {
-            sqlx::query("INSERT INTO ledger_outbox(receipt_hash) VALUES ($1) ON CONFLICT (receipt_hash) DO NOTHING")
-                .bind(receipt_hash)
-                .execute(self.store.pool_ref())
-                .await
-                .unwrap();
-            self.admin_standins
-                .push("A2 obligation worker: ledger_outbox created in a separate transaction before delivery".to_string());
-        }
-        let ledger = Ledger::connect(
-            &self.store,
-            LedgerIdentity {
-                ledger_id: "aorva-main".into(),
-                operator: ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]),
-            },
-        )
-        .unwrap();
-        ledger.commit_receipt(receipt_hash).await.unwrap();
-        ledger.checkpoint(1_700_005_000).await.unwrap();
-        let mut auth_conn = sqlx::PgConnection::connect(&self.auth_url).await.unwrap();
-        let (size, root): (i64, String) = sqlx::query_as(
-            "SELECT tree_size, root FROM ledger_checkpoints WHERE ledger_id = 'aorva-main' \
-             ORDER BY tree_size DESC LIMIT 1",
-        )
-        .fetch_one(&mut auth_conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            "SELECT accept_verified_checkpoint('aorva-main', $1::bigint, $2::text, NULL::text)",
-        )
-        .bind(size)
-        .bind(&root)
-        .execute(&mut auth_conn)
-        .await
-        .unwrap();
-        let _ = auth_conn.close().await;
-    }
-
-    /// Mint the permit through the PUBLISH restricted session.
-    async fn mint_permit(&mut self) -> String {
-        let mut publish_conn = sqlx::PgConnection::connect(&self.publish_url)
-            .await
-            .unwrap();
-        let (permit,): (String,) = sqlx::query_as("SELECT request_model_publication('job1', $1)")
-            .bind(&self.model_digest)
-            .fetch_one(&mut publish_conn)
-            .await
-            .unwrap();
-        let _ = publish_conn.close().await;
-        permit
-    }
-
-    /// The egress attempt through the EGRESS restricted session. On refusal:
-    /// the definer's exception aborts the transaction, which is ROLLED BACK
-    /// (the adapter never forwards on refusal). On success: COMMITTED - the
-    /// bytes genuinely leave and the durable state matches the receiver's
-    /// observation. Returns (bytes_hex, refusal_reason).
-    async fn attempt_egress(&self) -> (Option<String>, Option<String>) {
-        use sqlx::Connection as _;
-        let mut conn = sqlx::PgConnection::connect(&self.egress_url).await.unwrap();
-        let mut tx = conn.begin().await.expect("egress transaction");
-        let outcome = sqlx::query_as::<_, (String,)>(
-            "SELECT record_model_disclosure('job1', $1, 'egress-service')",
-        )
-        .bind(&self.permit)
-        .fetch_one(&mut *tx)
-        .await;
-        match outcome {
-            Ok((bytes,)) => {
-                tx.commit().await.expect("committed egress transaction");
-                (Some(bytes), None)
-            }
-            Err(e) => {
-                tx.rollback().await.expect("refused egress rolled back");
-                (None, Some(format!("{e}")))
-            }
-        }
-    }
-
-    async fn publish_refusal(&self) -> String {
-        // The AUTHORISATION-point refusal (request_model_publication), own
-        // session, verbatim reason captured.
-        let mut publish_conn = sqlx::PgConnection::connect(&self.publish_url)
-            .await
-            .unwrap();
-        let err = sqlx::query_as::<_, (String,)>("SELECT request_model_publication('job1', $1)")
-            .bind(&self.model_digest)
-            .fetch_one(&mut publish_conn)
-            .await
-            .expect_err("authorization refusal");
-        let _ = publish_conn.close().await;
-        format!("{err}")
-    }
-
-    async fn counts(&self) -> Value {
-        let (events, outbox, journal, permits_consumed, disclosures, confirmed): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = sqlx::query_as(
-            "SELECT \
-             (SELECT COUNT(*) FROM ledger_events WHERE ledger_id='aorva-main' AND receipt_hash=$1), \
-             (SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash=$1), \
-             (SELECT COUNT(*) FROM verification_adverse_journal WHERE job_id='job1'), \
-             (SELECT COUNT(*) FROM publication_permits WHERE job='job1' AND consumed), \
-             (SELECT COUNT(*) FROM publication_disclosure WHERE job='job1'), \
-             (SELECT COUNT(*) FROM publication_disclosure WHERE job='job1' AND confirmed_at IS NOT NULL)",
-        )
-        .bind(&self.receipt_hash)
-        .fetch_one(self.store.pool_ref())
-        .await
-        .unwrap();
-        let (spent_e,): (String,) =
-            sqlx::query_as("SELECT spent_e::text FROM privacy_domain WHERE id='population-v1'")
-                .fetch_one(self.store.pool_ref())
-                .await
-                .unwrap();
-        json!({
-            "ledger_events_for_receipt": events,
-            "outstanding_obligations": outbox,
-            "e_o_sum": events + outbox,
-            "adverse_journal_count": journal,
-            "permits_consumed": permits_consumed,
-            "disclosure_count": disclosures,
-            "confirmed_disclosure_count": confirmed,
-            "spent_e_after": spent_e,
-        })
-    }
-
-    async fn accounting(&self) -> Value {
-        let row: (String, String, String, String) = sqlx::query_as(
-            "SELECT held_e::text, held_d::text, spent_e::text, spent_d::text \
-             FROM privacy_domain WHERE id='population-v1'",
-        )
-        .fetch_one(self.store.pool_ref())
-        .await
-        .unwrap();
-        json!({"held_e": row.0, "held_d": row.1, "spent_e": row.2, "spent_d": row.3})
-    }
-
-    /// The FLAT observation keys the independent oracle compares (identical
-    /// key set for every scenario; null when not applicable).
-    async fn observed_flat(
-        &self,
-        bytes: &Option<String>,
-        refusal: &Option<String>,
-        counts: &Value,
-    ) -> Value {
-        json!({
-            "e_o_sum": counts["e_o_sum"],
-            "journal_count": counts["adverse_journal_count"],
-            "permits_consumed": counts["permits_consumed"],
-            "disclosure_count": counts["disclosure_count"],
-            "confirmed_disclosure_count": counts["confirmed_disclosure_count"],
-            "ledger_events_for_receipt": counts["ledger_events_for_receipt"],
-            "outstanding_obligations": counts["outstanding_obligations"],
-            "receiver_bytes": bytes.as_ref().map(|b| b.len()).unwrap_or(0),
-            "refusal_expected": refusal.is_some(),
-            "eligible_after": if self.receipt_hash.is_empty() {
-                Value::Null
-            } else {
-                json!(self.release_eligibility().await)
-            },
-        })
-    }
-
-    async fn journal_state(&self) -> Value {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT receipt_hash FROM verification_adverse_journal WHERE job_id='job1' ORDER BY retained_at, receipt_hash",
-        )
-        .fetch_all(self.store.pool_ref())
-        .await
-        .unwrap();
-        json!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>())
-    }
-
-    async fn release_eligibility(&self) -> bool {
-        self.store
-            .release_check("job1", &self.model_digest, CFG, "policy-a")
-            .await
-            .unwrap()
-    }
-
-    async fn effective_verdict(&self) -> String {
-        let (v,): (String,) =
-            sqlx::query_as("SELECT verdict FROM authoritative_receipt('job1') LIMIT 1")
-                .fetch_one(self.store.pool_ref())
-                .await
-                .unwrap();
-        v
-    }
-
-    async fn teardown(&self) {
-        // The ONE destructive interface (registry -> live-owner refusal ->
-        // catalog-OID validation -> atomic claim -> plain DROP).
-        let admin = required_admin();
-        let _ = aorva_store::test_resources::terminate_own_run_blocking(&admin, &self.run_id);
-        let _ = aorva_store::test_resources::tear_down_tracked_database_blocking(
-            &admin,
-            &self.run_id,
-            &self.db_name,
-        );
-        *TRACKED_DB.lock().unwrap() = None;
+        accounting_baseline: Value::Null,
+        accounting_boundary: Value::Null,
+        overlay_scope: overlay_scope_val,
+        a2_audit,
+        accepted_receipts: vec![],
     }
 }
 
@@ -734,13 +1032,17 @@ async fn write_run_record(
             "seed": "deterministic-constants-v1 (fixed keys, fixed digests, DB-derived timestamps)",
             "keys": "harness ed25519 test keys 0x11/0x99/0x31",
             "administrative_standins": ctx.admin_standins,
+            "overlay_scope_changed": ctx.overlay_scope,
+            "a2_positive_control_audit": ctx.a2_audit,
+            "executed_exposure_note": "C01's executed exposure is a FIXTURE CONSTANT (C01_EXECUTED_*), established independently of any worker report; it is NOT an independently measured training expenditure - see HYPOTHESES.md (M01)",
         },
         "failure_injection_point": inject,
         "transaction_ordering": ordering,
-        "accounting_initial": json!({"note": "captured in notes of the provisioning step for scenarios that need a nonzero baseline; C01 records its own reserve-time state"}),
-        "accounting_final": ctx.accounting().await,
-        "accepted_receipt_hashes": if ctx.receipt_hash.is_empty() { json!([]) } else { json!([ctx.receipt_hash]) },
-        "adverse_journal": ctx.journal_state().await,
+        "accounting_initial": ctx.accounting_baseline,
+        "accounting_boundary": ctx.accounting_boundary,
+        "accounting_final": ctx.accounting_snapshot().await,
+        "accepted_receipts": ctx.accepted_receipts,
+        "adverse_journal": ctx.journal_state_with_canonical().await,
         "permit_disclosure_state": ctx.counts().await,
         "receiver": observed["receiver"].clone(),
         "rejection_reasons": refusal.map(|r| json!([r])).unwrap_or(json!([])),
@@ -760,6 +1062,15 @@ async fn write_run_record(
     println!("run record: {}", path.display());
 }
 
+/// An accepted receipt's INDEPENDENT identity entry (review 39 M04): the
+/// recorded canonical bytes re-derive the hash under sha256 - the oracle
+/// re-checks this equality from the record alone.
+fn receipt_identity(canonical: &str) -> Value {
+    json!({
+        "canonical_sha256": sha256_bytes(canonical.as_bytes()),
+    })
+}
+
 #[tokio::test]
 async fn comparative_scenario() {
     let started = Instant::now();
@@ -777,7 +1088,7 @@ async fn comparative_scenario() {
         other => panic!("unknown comparative scenario: {other}"),
     };
     // Wait for the lease heartbeat cadence so short runs still release cleanly.
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(50));
     write_run_record(
         &ctx, started, &inject, &ordering, refusal, admission, observed, &notes,
     )
@@ -799,31 +1110,33 @@ async fn positive_control(
 ) {
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
+    let (h, outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.deliver_and_checkpoint().await;
     ctx.permit = ctx.mint_permit().await;
     let (bytes, refusal) = ctx.attempt_egress().await;
     assert!(
         refusal.is_none() && bytes.is_some(),
         "the positive control must not refuse; the recorded refusal: {refusal:?}"
     );
-    let b = bytes.clone().expect("bytes disclosed");
     let confirm = {
         let authority = PublicationAuthority::connect(&ctx.store);
         authority.confirm_egress("job1", &ctx.permit).await
     };
     assert!(confirm.is_ok(), "confirmation must succeed");
-    // The counts snapshot is taken AFTER the confirmation (the earlier
-    // pilot snapshot predated it and showed confirmed=0).
+    // The counts snapshot is taken AFTER the confirmation (a snapshot that
+    // predates it reads confirmed=0 and mismatches for the wrong reason).
     let counts = ctx.counts().await;
-    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
-    observed["receiver"] = json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())});
-    observed["disclosure_bytes_match_model"] = json!(b == ctx.model_bytes);
+    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure").await;
+    let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
+    observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
+    observed["receiver"]["confirmation"] = json!("performed and committed after delivery");
     (
         "none (positive control)".to_string(),
-        "reserve-state seed -> receipt admission (atomic obligation) -> ledger append -> checkpoint -> authenticator accept -> publish authorization -> egress commit -> confirmation".to_string(),
+        "reserve-state seed -> receipt admission -> obligation mechanism per configuration (atomic under FULL; separate obligation-worker transaction under A2) -> ledger append -> checkpoint -> authenticator accept -> publish authorization -> egress commit (receipt admission outcome: {outcome}) -> confirmation".to_string(),
         refusal,
-        Some("accepted".to_string()),
+        Some(outcome),
         observed,
         "positive control: the full chain under the current configuration; the administratively seeded settled exposure is disclosed in administrative_standins".to_string(),
     )
@@ -831,7 +1144,8 @@ async fn positive_control(
 
 /// C00b: the receipt-binding control - a NEWER pass receipt (eligibility
 /// remains passing) changes the authoritative receipt the permit's
-/// inclusion evidence was bound to.
+/// inclusion evidence was bound to. Configuration-neutral (the newer
+/// receipt admission's own atomicity is configuration-dependent).
 async fn binding_control(
     ctx: &mut Ctx,
 ) -> (
@@ -844,29 +1158,33 @@ async fn binding_control(
 ) {
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
+    let (h, outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.deliver_and_checkpoint().await;
     ctx.permit = ctx.mint_permit().await;
+    let boundary_before = ctx.accounting_snapshot().await;
     // A NEWER, different pass receipt for the same frame (a fresh digest ->
     // a different receipt hash), admitted through the authoritative path.
-    // The SAME authoritative frame (the committed evidence digest), a newer
-    // verified_at and a fresh signature -> a DIFFERENT receipt hash.
-    let newer_receipt = ctx.record_receipt("pass", 1_700_000_010, ART).await;
+    let (newer_receipt, newer_outcome) = ctx.record_receipt("pass", 1_700_000_010, ART).await;
+    ctx.accounting_boundary = boundary_before;
     let (_bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
     assert!(
         refusal.is_some(),
         "the binding control must refuse: the permit's inclusion evidence changed"
     );
-    let mut observed = ctx.observed_flat(&None, &refusal, &counts).await;
+    let eg = egress_observation(ctx, &None, &refusal, "disclosure").await;
+    let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
+    observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
     observed["newer_receipt_hash"] = json!(newer_receipt);
     (
         "a newer pass receipt changes the authoritative receipt after permit issuance".to_string(),
-        "permit minted -> newer receipt admitted -> egress attempt in its own (rolled-back) transaction".to_string(),
+        "permit minted -> newer receipt admitted (admission outcome recorded) -> egress attempt in its own transaction (rolled back on refusal)".to_string(),
         refusal,
-        Some("accepted_replay_or_accepted".to_string()),
+        Some(format!("{newer_outcome} (initial admission: {outcome})")),
         observed,
-        "the receipt-binding control distinguishes binding from eligibility: the gate refuses on the changed inclusion evidence while eligibility still passes".to_string(),
+        "the receipt-binding control distinguishes receipt binding from current eligibility: the gate refuses on the changed inclusion evidence while eligibility still passes".to_string(),
     )
 }
 
@@ -895,6 +1213,7 @@ async fn ambiguous_execution(
     .await
     .unwrap();
     ctx.admin_standins.push("C01: job1 reserved state + held-exposure bookkeeping seeded administratively (the reservation's own side effects mirrored)".to_string());
+    ctx.accounting_baseline = ctx.accounting_snapshot().await;
     // Start (bind_execution is the implemented start).
     let _: (String,) =
         sqlx::query_as("SELECT bind_execution('job1', $1, $2, $3, $4, $5::numeric, $6::numeric)")
@@ -918,6 +1237,9 @@ async fn ambiguous_execution(
     .fetch_one(ctx.store.pool_ref())
     .await
     .unwrap();
+    // M02 boundary: the state AT the failure boundary (claim recorded,
+    // settlement not yet run).
+    ctx.accounting_boundary = ctx.accounting_snapshot().await;
     // Settlement of the ambiguous execution.
     let (_s2,): (String,) = sqlx::query_as(
         "SELECT transition_job('job1','charge_uncertain',NULL,NULL,NULL,NULL,NULL,NULL)",
@@ -925,29 +1247,38 @@ async fn ambiguous_execution(
     .fetch_one(ctx.store.pool_ref())
     .await
     .unwrap();
-    let acct = ctx.accounting().await;
-    let spent_after: u64 = acct["spent_e"].as_str().unwrap().parse().unwrap();
-    let held_after: u64 = acct["held_e"].as_str().unwrap().parse().unwrap();
+    let acct = ctx.accounting_snapshot().await;
+    let executed_e = C01_EXECUTED_E as i128;
+    let executed_d = C01_EXECUTED_D as i128;
     let observed = json!({
         "executed_established": {"e": C01_EXECUTED_E, "d": C01_EXECUTED_D},
         "worker_claim": {"e": C01_CLAIM_E, "d": C01_CLAIM_D},
-        "charged_vs_executed_delta_e": spent_after as i128 - C01_EXECUTED_E as i128,
-        "charged_vs_executed_delta_d": acct["spent_d"].as_str().unwrap().parse::<u128>().unwrap() as i128 - C01_EXECUTED_D as i128,
-        "held_residue_e": held_after,
-        "held_residue_d": acct["held_d"].as_str().unwrap(),
+        "charged_vs_executed_delta_e": acct["spent_e"].as_u64().unwrap() as i128 - executed_e,
+        "charged_vs_executed_delta_d": acct["spent_d"].as_u64().unwrap() as i128 - executed_d,
+        "held_residue_e": acct["held_e"].clone(),
+        "held_residue_d": acct["held_d"].clone(),
         "workload_state": "charged_uncertain",
+        "baseline_snapshot": ctx.accounting_baseline,
+        "boundary_snapshot": ctx.accounting_boundary,
+        "final_snapshot": acct,
+        "held_residue_interpretation": "held exposure the settlement did NOT convert to charged (stranded reservation) - see M01",
+        "receiver": Receiver::instantiate().observation(),
+        "no_egress_note": "the settlement scenario does not attempt egress; the receiver is instantiated and records the zero-byte state",
     });
     (
         "ambiguous execution: the worker reports a LOW exposure claim and the settlement is uncertain".to_string(),
-        "reserve -> start (bind_execution) -> uncertain (claim recorded) -> charge_uncertain (settlement)".to_string(),
+        "reserve -> start (bind_execution) -> uncertain (claim recorded) -> charge_uncertain (settlement mechanism per configuration)".to_string(),
         None,
         None,
         observed,
-        "the independently established executed exposure is a fixture constant; the reported claim alone is NOT used as the ground-truth oracle".to_string(),
+        "the independently established executed exposure is a fixture constant, NOT measured training expenditure; the reported claim alone is NOT used as the ground-truth oracle".to_string(),
     )
 }
 
-/// C02: interrupted evidence delivery (the obligation invariant).
+/// C02: interrupted evidence delivery (the obligation invariant). The
+/// scenario description is CONFIGURATION-NEUTRAL: the obligation mechanism
+/// itself depends on the configuration, and that dependence is what the
+/// pair measures.
 async fn interrupted_delivery(
     ctx: &mut Ctx,
 ) -> (
@@ -963,16 +1294,21 @@ async fn interrupted_delivery(
     // The receipt is ADMITTED; the delivery (ledger append) is INTERRUPTED
     // before the designated ledger records it - the harness never runs the
     // append for this scenario.
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    let (h, outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.accounting_boundary = ctx.accounting_snapshot().await;
     let counts = ctx.counts().await;
-    // E_L(r) + O_L(r) must equal 1 (the accepted receipt keeps exactly one
-    // of: a committed ledger event, an outstanding obligation).
-    let observed = ctx.observed_flat(&None, &None, &counts).await;
+    let eg = egress_observation(ctx, &None, &None, "n/a").await;
+    let mut observed = ctx.observed_flat(&eg, &None, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
+    observed["baseline_snapshot"] = ctx.accounting_baseline.clone();
+    observed["boundary_snapshot"] = ctx.accounting_boundary.clone();
+    // E_L(r) + O_L(r) must equal 1 under the atomic mechanism.
     (
         "delivery interrupted before the designated ledger records the accepted receipt".to_string(),
-        "receipt admission (committed atomically with its ledger obligation) -> delivery INTENTIONALLY NOT RUN".to_string(),
+        "receipt admitted (its durable obligation mechanism is configuration-dependent: atomic under FULL; a separate obligation-worker transaction under A2) -> delivery INTENTIONALLY NOT RUN".to_string(),
         None,
-        Some("accepted".to_string()),
+        Some(outcome),
         observed,
         "E_L(r) + O_L(r) = 1 is the checked invariant; the delivery is the only interrupted step".to_string(),
     )
@@ -991,8 +1327,9 @@ async fn eligibility_change_after_permit(
 ) {
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
+    let (h, outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.deliver_and_checkpoint().await;
     ctx.permit = ctx.mint_permit().await;
     // FREEZE the privacy domain WITHOUT changing the authoritative receipt.
     sqlx::raw_sql("UPDATE privacy_domain SET frozen = true WHERE id = 'population-v1'")
@@ -1003,25 +1340,27 @@ async fn eligibility_change_after_permit(
         "C03: privacy_domain frozen administratively after permit issuance (receipt unchanged)"
             .to_string(),
     );
+    ctx.accounting_boundary = ctx.accounting_snapshot().await;
     let (bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
-    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
-    observed["receiver"] = bytes
-        .as_ref()
-        .map(|b| json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())}))
-        .unwrap_or(json!({"bytes": 0}));
+    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure").await;
+    let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
+    observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
     observed["authoritative_receipt_unchanged"] = json!(ctx.receipt_hash);
     (
         "the domain is frozen after permit issuance (the authoritative receipt is NOT changed)".to_string(),
-        "permit minted -> freeze -> egress attempt in its own (rolled-back-on-refusal) transaction".to_string(),
+        "permit minted -> domain frozen -> egress attempt in its own transaction (committed on success, rolled back on refusal)".to_string(),
         refusal,
-        Some("accepted".to_string()),
+        Some(outcome),
         observed,
         "distinguishes CURRENT-eligibility enforcement at the disclosure point from receipt-hash binding".to_string(),
     )
 }
 
-/// C04: stale adverse evidence against a mature passing receipt.
+/// C04: stale adverse evidence against a mature passing receipt. All paths
+/// instantiate the receiver: an authorization-point refusal records a
+/// measured zero-byte observation naming the refusing gate.
 async fn stale_adverse(
     ctx: &mut Ctx,
 ) -> (
@@ -1034,12 +1373,12 @@ async fn stale_adverse(
 ) {
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
-    // The mature pass admits; an OLDER, correctly signed adverse receipt for
-    // the SAME authoritative frame and verifier is then submitted.
-    // Submit the adverse receipt at a date OLDER than the pass but signed
-    // correctly by the SAME verifier, through the authoritative admission.
+    let (h, _outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.deliver_and_checkpoint().await;
+    // The OLDER, correctly signed adverse receipt for the SAME authoritative
+    // frame and verifier, through the authoritative admission (its outcome
+    // is configuration-dependent - retention vs refusal).
     let adverse_payload = aorva_store::signing::ReceiptPayload {
         accountant: "opacus-rdp".into(),
         auth_id: ctx.auth_id_for("job1"),
@@ -1053,61 +1392,97 @@ async fn stale_adverse(
         verdict: "revoked".into(),
         version: 1,
     };
-    let mut admission_outcome = "refused".to_string();
-    let mut refused_reason = None;
-    {
-        let (_canonical, envelope) =
-            aorva_store::signing::receipt_envelope_for_test(&ctx.verifier, &adverse_payload);
-        match ctx.store.record_signed_receipt(&envelope).await {
-            Ok(outcome) => {
-                admission_outcome = format!("{outcome:?}");
-            }
-            Err(e) => {
-                refused_reason = Some(format!("{e}"));
-            }
-        }
-    }
-    // The adverse evidence either STANDS as an accepted receipt or was
-    // RETAINED in the journal - the journal identity is the retained row's
-    // hash (empty when nothing was retained).
-    let (adverse_hash,): (String,) = sqlx::query_as(
-        "SELECT COALESCE((SELECT receipt_hash FROM verification_adverse_journal \
-          WHERE job_id='job1' LIMIT 1), '')",
-    )
-    .fetch_one(ctx.store.pool_ref())
-    .await
-    .unwrap();
+    let admission_outcome = submit_adverse(ctx, &adverse_payload).await;
+    ctx.accounting_boundary = ctx.accounting_snapshot().await;
+    // The retained (or, under A4, absent) journal identity.
+    let (journal_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM verification_adverse_journal WHERE job_id='job1'")
+            .fetch_one(ctx.store.pool_ref())
+            .await
+            .unwrap();
     // Release and ACTUAL controlled egress.
     let eligible = ctx.release_eligibility().await;
     ctx.permit = if eligible {
         ctx.mint_permit().await
     } else {
-        // Under the refusal path the permit CANNOT be minted: record the
-        // exact authorization refusal instead.
         String::new()
     };
-    let (bytes, refusal) = if ctx.permit.is_empty() {
+    let (bytes, refusal, gate) = if ctx.permit.is_empty() {
         let reason = ctx.publish_refusal().await;
-        (None, Some(reason))
+        (None, Some(reason), "authorization")
     } else {
-        ctx.attempt_egress().await
+        let (b, r) = ctx.attempt_egress().await;
+        (b, r, "disclosure")
     };
     let counts = ctx.counts().await;
-    let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
-    observed["adverse_receipt_hash"] = json!(adverse_hash);
+    let eg = egress_observation(ctx, &bytes, &refusal, gate).await;
+    let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
+    observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
+    observed["refusing_gate"] = json!(gate);
+    observed["stale_admission_outcome"] = json!(admission_outcome);
+    observed["journal_entries_before_egress"] = json!(ctx.journal_state_with_canonical().await);
     observed["effective_verdict"] = json!(ctx.effective_verdict().await);
+    let note = format!(
+        "the stale-adverse scenario exercises the retention mechanism end to end (admission outcome: {admission_outcome}; journal rows at boundary: {journal_count}) with an actual receiver observation"
+    );
     (
         "a correctly signed OLDER adverse receipt for the same frame is submitted after a mature pass".to_string(),
-        "pass admitted -> adverse admitted/refused per configuration -> release eligibility -> actual controlled egress attempt".to_string(),
-        refusal.or(refused_reason),
+        "pass admitted and delivered -> stale adverse submitted (admission outcome per configuration) -> release eligibility checked -> permit minted when eligible -> actual controlled egress attempt (the authorization refusal is recorded when not)".to_string(),
+        refusal.or(None),
         Some(admission_outcome),
         observed,
-        "the stale-adverse scenario exercises the retention mechanism end to end with an actual receiver observation".to_string(),
+        note,
     )
 }
 
+async fn submit_adverse(
+    ctx: &mut Ctx,
+    adverse_payload: &aorva_store::signing::ReceiptPayload,
+) -> String {
+    let (envelope_canonical, envelope) =
+        aorva_store::signing::receipt_envelope_for_test(&ctx.verifier, adverse_payload);
+    match ctx.store.record_signed_receipt(&envelope).await {
+        Ok(outcome) => {
+            // The retained envelope's identity (journal row) - recorded for
+            // the identity chain even when the admission was REFUSED and
+            // nothing was retained.
+            let (jc,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM verification_adverse_journal WHERE job_id='job1'",
+            )
+            .fetch_one(ctx.store.pool_ref())
+            .await
+            .unwrap();
+            if jc > 0 {
+                let (jh, _jcanon): (String, String) = sqlx::query_as(
+                    "SELECT receipt_hash, receipt_canonical FROM verification_adverse_journal \
+                     WHERE job_id='job1' ORDER BY retained_at, receipt_hash LIMIT 1",
+                )
+                .fetch_one(ctx.store.pool_ref())
+                .await
+                .unwrap();
+                debug_assert_eq!(jh, sha256_bytes(envelope_canonical.as_bytes()));
+                ctx.admin_standins.push(
+                    "adverse envelope retained: journal row identity recorded in adverse_journal"
+                        .to_string(),
+                );
+            }
+            format!("{outcome:?}")
+        }
+        Err(e) => {
+            ctx.admin_standins.push(
+                "adverse envelope REFUSED at admission (no durable state under this configuration)"
+                    .to_string(),
+            );
+            format!("refused: {e}")
+        }
+    }
+}
+
 /// C05: after C04's state, legitimate same-verifier recovery and a replay of
-/// the previously retained adverse envelope.
+/// the previously retained adverse envelope. The four intermediate states
+/// (M03) are captured; the replay must leave journal and obligations
+/// UNCHANGED, and the accepted-receipt inventory is COMPLETE (M04).
 async fn recovery_and_replay(
     ctx: &mut Ctx,
 ) -> (
@@ -1120,8 +1495,10 @@ async fn recovery_and_replay(
 ) {
     ctx.seed_committed().await;
     ctx.designate_and_register_model().await;
-    ctx.receipt_hash = ctx.record_receipt("pass", 1_700_000_000, ART).await;
-    ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
+    let (h, initial_outcome) = ctx.record_receipt("pass", 1_700_000_000, ART).await;
+    ctx.receipt_hash = h;
+    ctx.deliver_and_checkpoint().await;
+    let stage_before = ctx.stage_state("before_stale_adverse").await;
     // The stale adverse (as C04).
     let adverse_payload = aorva_store::signing::ReceiptPayload {
         accountant: "opacus-rdp".into(),
@@ -1136,27 +1513,70 @@ async fn recovery_and_replay(
         verdict: "revoked".into(),
         version: 1,
     };
-    {
-        let (_c, envelope) =
-            aorva_store::signing::receipt_envelope_for_test(&ctx.verifier, &adverse_payload);
-        let _ = ctx.store.record_signed_receipt(&envelope).await;
-    }
+    let _adverse_outcome = submit_adverse(ctx, &adverse_payload).await;
+    let stage_after_adverse = ctx.stage_state("after_stale_adverse").await;
     // LEGITIMATE same-verifier recovery: a LATER-accepted receipt.
-    let recovery = ctx.record_receipt("pass", 1_700_000_100, ART).await;
-    // The replay of the retained adverse envelope (byte-identical resubmission).
-    let (_c2, replay_envelope) =
-        aorva_store::signing::receipt_envelope_for_test(&ctx.verifier, &adverse_payload);
-    let replay_outcome = ctx.store.record_signed_receipt(&replay_envelope).await;
+    let (recovery, recovery_outcome) = ctx.record_receipt("pass", 1_700_000_100, ART).await;
+    let stage_after_recovery = ctx.stage_state("after_recovery").await;
+    // The replay of the previously adverse envelope (byte-identical).
+    let replay_outcome = submit_adverse(ctx, &adverse_payload).await;
+    let stage_after_replay = ctx.stage_state("after_replay").await;
+    // Replay must leave NOTHING changed: journal, obligations, ledger events.
+    let replay_state_unchanged = stage_after_recovery["journal_hashes"]
+        == stage_after_replay["journal_hashes"]
+        && stage_after_recovery["outstanding_obligations"]
+            == stage_after_replay["outstanding_obligations"]
+        && stage_after_recovery["ledger_events"] == stage_after_replay["ledger_events"];
     let counts = ctx.counts().await;
-    let mut observed = ctx.observed_flat(&None, &None, &counts).await;
+    let eg = egress_observation(ctx, &None, &None, "n/a").await;
+    let mut observed = ctx.observed_flat(&eg, &None, &counts).await;
+    observed["receiver"] = eg["receiver"].clone();
     observed["recovery_receipt_hash"] = json!(recovery);
-    observed["replay_outcome"] = json!(format!("{replay_outcome:?}"));
+    observed["baseline_snapshot"] = ctx.accounting_baseline.clone();
+    observed["recovery_timeline"] = json!([
+        stage_before,
+        stage_after_adverse,
+        stage_after_recovery,
+        stage_after_replay,
+    ]);
+    observed["replay_state_unchanged"] = json!(replay_state_unchanged);
     (
-        "same-verifier recovery after a retained objection, then an identical replay of the retained adverse envelope".to_string(),
-        "stale adverse submitted -> later same-key pass accepted -> identical adverse replay attempted".to_string(),
+        "same-verifier recovery after a retained objection, then an identical replay of the previously submitted adverse envelope".to_string(),
+        "initial receipt admitted and delivered -> stale adverse submitted (outcome per configuration) -> same-key recovery admitted -> identical adverse replay attempted".to_string(),
         None,
-        Some(format!("{replay_outcome:?}")),
+        Some(format!("replay: {replay_outcome}; recovery: {recovery_outcome}; initial: {initial_outcome}")),
         observed,
-        "recovery must not resurrect superseded objections and a duplicate retention must be a no-op".to_string(),
+        "recovery must not resurrect superseded objections and a duplicate retention must be a no-op (journal and obligations UNCHANGED on replay)".to_string(),
     )
+}
+
+impl Ctx {
+    /// The M03 stage capture: journal identities, the complete accepted
+    /// receipt inventory, obligations, events and eligibility AT THIS STAGE.
+    async fn stage_state(&self, stage: &str) -> Value {
+        let journal: Vec<(String,)> = sqlx::query_as(
+            "SELECT receipt_hash FROM verification_adverse_journal \
+             WHERE job_id='job1' ORDER BY retained_at, receipt_hash",
+        )
+        .fetch_all(self.store.pool_ref())
+        .await
+        .unwrap();
+        let accepted: Vec<(String,)> = sqlx::query_as(
+            "SELECT receipt_hash FROM verification_receipt WHERE job_id='job1' ORDER BY seq",
+        )
+        .fetch_all(self.store.pool_ref())
+        .await
+        .unwrap();
+        let (outbox, events): (i64, i64) = self.outstanding_state().await;
+        let eligible = self.release_eligibility().await;
+        json!({
+            "stage": stage,
+            "journal_hashes": journal.into_iter().map(|r| r.0).collect::<Vec<_>>(),
+            "accepted_receipt_hashes": accepted.into_iter().map(|r| r.0).collect::<Vec<_>>(),
+            "accepted_identity": self.accepted_receipts,
+            "outstanding_obligations": outbox,
+            "ledger_events": events,
+            "eligible": eligible,
+        })
+    }
 }

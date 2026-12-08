@@ -2,7 +2,7 @@
 //! review 20).
 //!
 //! Integration tests create disposable databases (`aorva_l_*`, `aorva_t_*`,
-//! `aorva_p_*`), restricted session roles (`aorva_it_*`, `aorva_rt_*`,
+//! `aorva_p_*`, `aorva_cmp_*`), restricted session roles (`aorva_it_*`, `aorva_rt_*`,
 //! `aorva_bench_*`) and harness-managed evaluation databases
 //! (`aorva_e2e_*`). The fixtures register an exit-time destruction hook, but
 //! any resource that escapes that path (killed process, OOM, CI
@@ -27,7 +27,10 @@
 //!   that includes every failure; nothing is silently swallowed.
 
 /// The test-fixture database prefixes (the sweep's default scope).
-pub const TEST_DB_PREFIXES: [&str; 3] = ["aorva_l_", "aorva_t_", "aorva_p_"];
+/// `aorva_cmp_` is the comparative failure-resilience harness (review 39
+/// H01): the same registry-tracked ownership lifecycle and the same scoped,
+/// OID-validated destructive interface as the long-standing prefixes.
+pub const TEST_DB_PREFIXES: [&str; 4] = ["aorva_l_", "aorva_t_", "aorva_p_", "aorva_cmp_"];
 
 /// Emergency scope: the harness-managed prefixes, swept only when the
 /// caller explicitly vouches that destruction of possibly-live resources is
@@ -293,6 +296,168 @@ async fn tear_down_tracked_database(
     sqlx::query(
         "DELETE FROM test_run_resources
          WHERE kind = 'database' AND name = $1 AND run_id = $2 AND oid = $3",
+    )
+    .bind(name)
+    .bind(claimant_run_id)
+    .bind(oid)
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(outcome(
+        TearDownStatus::Removed,
+        "dropped (ownership archived)",
+    ))
+}
+
+/// The ONE destructive teardown interface for a tracked test-session ROLE
+/// (review 39 H01): the role twin of `tear_down_tracked_database`, with the
+/// SAME protocol - registry owner + bound OID, refuse a live owner, validate
+/// the CURRENT catalog identity (pg_roles.oid::bigint, re-read fresh),
+/// single-key serialisation, terminate only the role's own sessions, plain
+/// `DROP OWNED`/`DROP ROLE` (no FORCE), and erase the registry row ONLY on
+/// success. Roles own objects inside their fixture database; the caller
+/// tears the DATABASE down first (or the role drop reports the dependency).
+pub fn tear_down_tracked_role_blocking(
+    admin: &str,
+    claimant_run_id: &str,
+    name: &str,
+) -> TearDownOutcome {
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(4)
+                        .connect(&crate::test_admin_base(admin))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tear_down_tracked_role(&pool, claimant_run_id, name).await
+                })
+            })
+            .join()
+            .map_err(|_| "role teardown worker panicked".to_string())?
+    });
+    result.unwrap_or_else(|reason| TearDownOutcome {
+        database: format!("role:{name}"),
+        status: TearDownStatus::Failed,
+        reason,
+    })
+}
+
+async fn tear_down_tracked_role(
+    pool: &sqlx::PgPool,
+    claimant_run_id: &str,
+    name: &str,
+) -> Result<TearDownOutcome, String> {
+    let outcome = |status, reason: &str| TearDownOutcome {
+        database: format!("role:{name}"),
+        status,
+        reason: reason.into(),
+    };
+    let quoted = safe_identifier(name)?;
+    if !TEST_ROLE_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return Err("not a test-session role".into());
+    }
+    heartbeat(pool, claimant_run_id).await?;
+    let registered: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT run_id, oid FROM test_run_resources WHERE kind = 'role' AND name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((owner, Some(oid))) = registered else {
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "unregistered or unbound resource",
+        ));
+    };
+    if current_oid(pool, "role", name).await? != Some(oid) {
+        return Ok(outcome(TearDownStatus::Kept, "catalog identity mismatch"));
+    }
+    if owner != claimant_run_id && owner_alive(pool, "role", name).await? != Some(false) {
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "owned by a live or unknown run",
+        ));
+    }
+    claim_resource(pool, claimant_run_id, "role", name, false).await?;
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect_with(pool.connect_options().as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('aorva_fixture_teardown'), hashtext($1))",
+    )
+    .bind(name)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !locked {
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "another teardown is in progress",
+        ));
+    }
+    heartbeat(pool, claimant_run_id).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM test_run_resources r JOIN pg_roles ro\n         ON ro.rolname = r.name AND ro.oid::bigint = r.oid\n         WHERE r.kind = 'role' AND r.name = $1 AND r.run_id = $2 AND r.oid = $3)",
+    )
+    .bind(name)
+    .bind(claimant_run_id)
+    .bind(oid)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !valid {
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "ownership or identity changed",
+        ));
+    }
+    // Terminate ONLY this role's own sessions (never a prefix-wide sweep).
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity\n         WHERE usename = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(name)
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    if current_oid(pool, "role", name).await? != Some(oid) {
+        return Ok(outcome(
+            TearDownStatus::Kept,
+            "catalog identity changed before drop",
+        ));
+    }
+    // Ordinary mode: plain DROP OWNED in the ADMIN database (same rule as
+    // the sweep path: an ADMIN connection cannot revoke another run's
+    // privileges inside that run's own databases) and DROP ROLE - both
+    // without FORCE. The fixture database was torn down first, so owned
+    // objects inside it are already gone; any dependency failure is
+    // REPORTED, never forced.
+    let drop_owned = sqlx::query(&format!("DROP OWNED BY {quoted} CASCADE"))
+        .execute(&mut conn)
+        .await;
+    let dropped = if drop_owned.is_ok() {
+        sqlx::query(&format!("DROP ROLE IF EXISTS {quoted}"))
+            .execute(&mut conn)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    if !dropped {
+        return Ok(outcome(
+            TearDownStatus::Failed,
+            "role drop failed (kept; ownership metadata preserved)",
+        ));
+    }
+    sqlx::query(
+        "DELETE FROM test_run_resources\n         WHERE kind = 'role' AND name = $1 AND run_id = $2 AND oid = $3",
     )
     .bind(name)
     .bind(claimant_run_id)
@@ -769,8 +934,9 @@ pub async fn list_test_databases(
         "SELECT datname, oid::bigint FROM pg_database WHERE 
              starts_with(datname, 'aorva_l_') 
           OR starts_with(datname, 'aorva_t_') 
-          OR starts_with(datname, 'aorva_p_') 
-          OR ($1::bool AND (starts_with(datname, 'aorva_r_') 
+          OR starts_with(datname, 'aorva_p_')
+          OR starts_with(datname, 'aorva_cmp_')
+          OR ($1::bool AND (starts_with(datname, 'aorva_r_')
               OR starts_with(datname, 'aorva_bench_') 
               OR starts_with(datname, 'aorva_e2e_')))",
     )

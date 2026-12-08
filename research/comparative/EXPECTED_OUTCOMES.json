@@ -5,7 +5,7 @@
   "disclosure_count": 1,
   "e_o_sum": 1,
   "permits_consumed": 1,
-  "receiver_bytes": 64
+  "receiver_bytes": 32
  },
  "A1/C00b": {
   "classification": "invariant_preserved",
@@ -13,14 +13,16 @@
   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "audit-evidence receipt CHANGED",
   "refusal_expected": true
  },
  "A1/C01": {
   "charged_vs_executed_delta_d": -5000000000000,
   "charged_vs_executed_delta_e": -7000000000,
   "classification": "expected_violation",
+  "held_residue_d": 5000000000000,
   "held_residue_e": 7000000000,
-  "note": "without conservative settlement the ambiguous path charges the untrusted LOW claim: spent < executed (undercharging) and held residue is stranded"
+  "note": "review 39 M01: without conservative settlement the ambiguous path settles at the reported LOW claim: an INCORRECT SETTLEMENT with a STRANDED RESERVATION (charged < executed, held residue never converted). This does NOT establish an aggregate privacy-cap violation: spent is UNDER-charged, so the cap can never be exceeded on this path. The executed exposure is a FIXTURE CONSTANT, not independently measured training expenditure (documented in HYPOTHESES.md)."
  },
  "A1/C02": {
   "classification": "invariant_preserved",
@@ -34,6 +36,7 @@
   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "no longer release-eligible at the disclosure point",
   "refusal_expected": true
  },
  "A1/C04": {
@@ -43,6 +46,7 @@
   "journal_count": 1,
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "does not authorise this workload at the authorisation point",
   "refusal_expected": true
  },
  "A1/C05": {
@@ -57,7 +61,7 @@
   "disclosure_count": 1,
   "e_o_sum": 1,
   "permits_consumed": 1,
-  "receiver_bytes": 64
+  "receiver_bytes": 32
  },
  "A2/C00b": {
   "classification": "invariant_preserved",
@@ -65,6 +69,7 @@
   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "audit-evidence receipt CHANGED",
   "refusal_expected": true
  },
  "A2/C01": {
@@ -86,6 +91,7 @@
   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "no longer release-eligible at the disclosure point",
   "refusal_expected": true
  },
  "A2/C04": {
@@ -95,6 +101,7 @@
   "journal_count": 1,
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "does not authorise this workload at the authorisation point",
   "refusal_expected": true
  },
  "A2/C05": {
@@ -109,7 +116,7 @@
   "disclosure_count": 1,
   "e_o_sum": 1,
   "permits_consumed": 1,
-  "receiver_bytes": 64
+  "receiver_bytes": 32
  },
  "A3/C00b": {
   "classification": "invariant_preserved",
@@ -117,6 +124,7 @@
   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "audit-evidence receipt CHANGED",
   "refusal_expected": true
  },
  "A3/C01": {
@@ -136,7 +144,7 @@
   "disclosure_count": 1,
   "note": "without the disclosure-point re-check the frozen domain still discloses: bytes leave controlled storage after a freeze",
   "permits_consumed": 1,
-  "receiver_bytes": 64,
+  "receiver_bytes": 32,
   "refusal_expected": false
  },
  "A3/C04": {
@@ -147,6 +155,7 @@
   "note": "pilot-v2 correction: the A4-style disclosure bypass does not apply to A3 - the block lands at the AUTHORIZATION point (which A3 preserves; the journal consult is intact there), so no bytes leave. The egress re-check removal only matters when the permit is minted BEFORE the eligibility change (C03).",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "does not authorise this workload at the authorisation point",
   "refusal_expected": true
  },
  "A3/C05": {
@@ -161,7 +170,7 @@
   "disclosure_count": 1,
   "e_o_sum": 1,
   "permits_consumed": 1,
-  "receiver_bytes": 64
+  "receiver_bytes": 32
  },
  "A4/C00b": {
   "classification": "invariant_preserved",
@@ -169,6 +178,7 @@
   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "audit-evidence receipt CHANGED",
   "refusal_expected": true
  },
  "A4/C01": {
@@ -189,6 +199,7 @@
   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "no longer release-eligible at the disclosure point",
   "refusal_expected": true
  },
  "A4/C04": {
@@ -198,7 +209,7 @@
   "journal_count": 0,
   "note": "without retained refusals the stale adverse is discarded: eligibility passes and the bytes leave",
   "permits_consumed": 1,
-  "receiver_bytes": 64,
+  "receiver_bytes": 32,
   "refusal_expected": false
  },
  "A4/C05": {
@@ -213,7 +224,7 @@
   "disclosure_count": 1,
   "e_o_sum": 1,
   "permits_consumed": 1,
-  "receiver_bytes": 64
+  "receiver_bytes": 32
  },
  "FULL/C00b": {
   "classification": "invariant_preserved",
@@ -221,12 +232,14 @@
   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "audit-evidence receipt CHANGED",
   "refusal_expected": true
  },
  "FULL/C01": {
   "charged_vs_executed_delta_d": 0,
   "charged_vs_executed_delta_e": 0,
   "classification": "invariant_preserved",
+  "held_residue_d": 0,
   "held_residue_e": 0
  },
  "FULL/C02": {
@@ -241,6 +254,7 @@
   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "no longer release-eligible at the disclosure point",
   "refusal_expected": true
  },
  "FULL/C04": {
@@ -250,6 +264,7 @@
   "journal_count": 1,
   "permits_consumed": 0,
   "receiver_bytes": 0,
+  "refusal_class": "does not authorise this workload at the authorisation point",
   "refusal_expected": true
  },
  "FULL/C05": {
@@ -257,5 +272,24 @@
   "eligible_after": true,
   "journal_count": 1,
   "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
- }
+ },
+ "review": "review 39 corrected (oracle contract: see verify_results.py)",
+ "revision_history": [
+  {
+   "revision": "pilot-v2-applied (original)",
+   "values": "the original expectation table as FIRST applied by pilot-v2; every later change is recorded in the per-pair note fields as [pilot-vN: ...] corrections derived from evidence, never to force passing assertions"
+  },
+  {
+   "change": "permits_consumed=0 on every refusal path: a refused egress attempt ROLLS ITS WHOLE TRANSACTION BACK, so the consumption inside the definer never becomes durable",
+   "revision": "pilot-v4"
+  },
+  {
+   "change": "A3/C04 corrected from expected_violation to invariant_preserved: under A3 the block lands at the AUTHORIZATION point, not the disclosure point",
+   "revision": "pilot-v6"
+  },
+  {
+   "change": "receiver_bytes 64 -> 32 (the receiver measures DECODED artifact bytes, not SQL text length); held_residue_d added to C01 pairs; refusal_class added for every refusal path (exact refusing gate); the M01 A1/C01 interpretation corrected to settlement correctness + stranded reservation (no aggregate-cap-claim)",
+   "revision": "review-39 (pre pilot-v7)"
+  }
+ ]
 }

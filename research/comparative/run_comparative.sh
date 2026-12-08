@@ -8,6 +8,18 @@
 # scenarios); the repetition campaign re-invokes this script against the
 # SAME frozen revision with a new output directory.
 #
+# Review 39 corrections carried here:
+# - H01: cluster-level inventories BEFORE any fixture exists and AFTER the
+#   last fixture is torn down; `new-residual-resources.txt` is the diff and
+#   a NON-EMPTY residual set FAILS the run (the harness itself tears every
+#   fixture down and asserts zero residuals per pair).
+# - L01: every manifest uses paths RELATIVE to the archive root; the final
+#   provenance is written BEFORE SHA256SUMS; the pinned sources (oracle,
+#   expectation table, overlays, harness, runner) are bundled in sources/
+#   with their own checksums.
+# - M05: the oracle's own negative-test suite (oracle_tests.py) must pass
+#   before the matrix runs.
+#
 # Usage: AORVA_CONFIRM_DISPOSABLE=YES DATABASE_URL=... \
 #        bash research/comparative/run_comparative.sh </abs/new/output/dir> [pilot|campaign]
 set -euo pipefail
@@ -34,12 +46,39 @@ mkdir -- "$out"
 psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt"
 git rev-parse --show-toplevel > "$out/checkout.txt"
 printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\n%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
+
+# H01: the cluster inventory BEFORE any fixture exists (outside fixture
+# lifetime). aorva_cmp_* (the harness) plus the long-standing fixture
+# prefixes are counted; pre-existing resources are recorded as-is and are
+# PRESERVED (the residual check only ever fails on NEW resources).
+INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_rt_%' OR rolname LIKE 'aorva_bench_%' OR rolname LIKE 'aorva_cmp_%' OR (rolname LIKE 'aorva_%' AND rolname <> 'aorva_owner' AND rolname <> 'aorva_main' AND rolname NOT LIKE 'aorva_app' AND rolname NOT LIKE 'aorva_%group%')) ORDER BY 1"
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-before.txt"
+
+# M05/L01: the pinned sources bundle (oracle, expectations, overlays,
+# harness, runner) with RELATIVE-path checksums.
+mkdir -p "$out/sources"
+cp research/comparative/verify_results.py "$out/sources/"
+cp research/comparative/oracle_tests.py "$out/sources/"
+cp research/comparative/EXPECTED_OUTCOMES.json "$out/sources/"
+cp crates/aorva-ledger/tests/comparative.rs "$out/sources/"
+cp research/comparative/run_comparative.sh "$out/sources/"
+cp research/comparative/ablations/A1.sql research/comparative/ablations/A2.sql \
+   research/comparative/ablations/A3.sql research/comparative/ablations/A4.sql "$out/sources/"
 sha256sum research/comparative/ablations/A1.sql \
           research/comparative/ablations/A2.sql \
           research/comparative/ablations/A3.sql \
           research/comparative/ablations/A4.sql \
-          research/comparative/EXPECTED_OUTCOMES.json > "$out/overlay-fingerprints.txt"
+          research/comparative/EXPECTED_OUTCOMES.json \
+          research/comparative/verify_results.py \
+          research/comparative/oracle_tests.py \
+          crates/aorva-ledger/tests/comparative.rs \
+          > "$out/sources-manifest.txt"
 cp research/comparative/EXPECTED_OUTCOMES.json "$out/EXPECTED_OUTCOMES-applied.json"
+
+# M05: the oracle must pass its OWN negative verification suite first.
+python3 research/comparative/oracle_tests.py | tee "$out/oracle-self-test.txt"
+oracle_self_test=${PIPESTATUS[0]}
+[[ "$oracle_self_test" == 0 ]] || { echo 'oracle self-test FAILED (fail closed)' >&2; exit 2; }
 
 # Build ONCE with the research feature gate (the ablated harness only).
 source ~/.cargo/env 2>/dev/null || cargo --version >/dev/null
@@ -64,21 +103,37 @@ for cfg in "${configs[@]}"; do
     if [[ ${statuses[0]} != 0 ]]; then status=${statuses[0]}; else status=${statuses[1]:-0}; fi
     set -e
     printf '%s\n' "$status" > "$run_dir/test-exit-code.txt"
-    # Resource inventories around EVERY run (failures retained).
+    # H01: the per-run inventory is taken AFTER the harness process exited
+    # (the fixture lifetime is over: the harness asserted its own teardown
+    # to zero and wrote teardown.json).
     psql "$DATABASE_URL" -X -q -At -c \
       "SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_cmp_%') ORDER BY 1" \
       | LC_ALL=C sort > "$run_dir/inventory-after.txt"
   done
 done
 
+# H01: the cluster inventory AFTER every fixture is torn down (outside
+# fixture lifetime) and the NEW-RESIDUAL diff, which FAILS CLOSED.
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-after.txt"
+comm -13 "$out/inventory-cluster-before.txt" "$out/inventory-cluster-after.txt" \
+  > "$out/new-residual-resources.txt"
+if [[ -s "$out/new-residual-resources.txt" ]]; then
+  echo 'NEW RESIDUAL RESOURCES detected (fail closed; see new-residual-resources.txt)' >&2
+  cat "$out/new-residual-resources.txt" >&2
+fi
+
 # The independent oracle.
 python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt"
 oracle_exit=${PIPESTATUS[0]}
 
-# Checksums over everything recorded.
-find "$out" -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z \
-  | xargs -0 sha256sum > "$out/SHA256SUMS"
-printf 'mode=%s\nrevision=%s\nbranch=%s\noracle_exit=%s\n' \
-  "$mode" "$revision" "$branch" "$oracle_exit" > "$out/provenance-final.txt"
+# L01: FINAL provenance BEFORE the checksums (full commit identity, clean
+# tree, mode, oracle result); then the checksums, RELATIVE paths only.
+dirty=$(git status --porcelain | wc -l | tr -d ' ')
+printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\noracle_exit=%s\noracle_self_test=pass\n' \
+  "$mode" "$revision" "$branch" "$dirty" "$oracle_exit" > "$out/provenance-final.txt"
+cd "$out"
+find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z \
+  | xargs -0 sha256sum > SHA256SUMS
+cd "$repo"
 echo "comparative $mode complete: $out (oracle exit $oracle_exit)"
 exit "$oracle_exit"

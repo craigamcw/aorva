@@ -26,9 +26,23 @@ bash research/comparative/run_comparative.sh /abs/new/output/dir pilot
 
 The runner refuses to run on anything but a clean committed checkout, with
 anything other than an explicitly confirmed disposable cluster, and against
-an existing output directory. It records PostgreSQL version, source
-provenance, overlay fingerprints, per-run logs and exit codes, before/after
-resource inventories, SHA256SUMS and the oracle's verification report.
+an existing output directory. It records PostgreSQL version, the pinned
+sources (oracle, applied expectations, overlays, harness, runner - L01),
+provenance, per-run logs and exit codes, post-teardown per-pair evidence,
+cluster inventories BEFORE and AFTER the pilot (outside fixture lifetime),
+a new-residual diff that FAILS the run when non-empty (H01), SHA256SUMS
+built from RELATIVE paths with provenance written first, and the oracle's
+verification report. The oracle's own negative suite (oracle_tests.py) runs
+before the matrix (M05): missing pairs, duplicated pairs, mismatches,
+unexpected errors, incorrect digests, inconsistent state, residual
+resources and wrong refusal classes must all be caught.
+
+After packaging, verify the archive from a DIFFERENT directory:
+
+```sh
+zip -qr /tmp/archive.zip /path/to/pilot-out && cd /tmp && unzip -t archive.zip
+(cd /tmp/extracted && sha256sum -c SHA256SUMS)
+```
 
 ## Interpretation rules (summary)
 
