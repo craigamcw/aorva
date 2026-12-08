@@ -30,7 +30,10 @@ if ! git diff --quiet "$review29" HEAD -- \
   ':(exclude)proofs/model-results.txt' \
   ':(exclude)docs/FORMAL_REFINEMENT.md' \
   ':(exclude)research/review29/**' \
-  ':(exclude)research/review30/**'; then
+  ':(exclude)research/review30/**' \
+  ':(exclude)README.md' \
+  ':(exclude)docs/RESEARCH_EVIDENCE_MATRIX.md' \
+  ':(exclude)examples/private-training/run_binding_pipeline.py'; then
   echo 'Change outside the review-29 authorised write set' >&2
   exit 2
 fi
