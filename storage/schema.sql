@@ -142,6 +142,9 @@ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE w workload%ROWTYPE; v_max timestamptz; next_seq bigint;
 BEGIN
+  -- The shared per-job publication boundary (030 semantics, preserved).
+  PERFORM pg_advisory_xact_lock(hashtextextended('aorva_publication:' || job, 0));
+
   IF p_verdict NOT IN ('pass','fail','revoked') THEN
     RAISE EXCEPTION 'invalid verdict';
   END IF;
@@ -199,14 +202,12 @@ SET search_path = pg_catalog, public, pg_temp AS $$
      FROM public.accounting_event a
     WHERE a.job_id = release_check.job AND a.event='committed'
       AND a.evidence_digest IS NOT NULL
+    ORDER BY a.seq DESC LIMIT 1
  ), latest AS (
    SELECT r.verdict, r.receipt_sig, r.verifier_vk, r.token_digest,
-          r.epsilon_fixed, r.delta_fixed, r.verified_at, r.seq
-     FROM public.verification_receipt r
-    WHERE r.job_id = release_check.job
-      AND r.evidence_digest = (SELECT evidence_digest FROM committed)
-    ORDER BY r.seq DESC
-    LIMIT 1
+          r.epsilon_fixed, r.delta_fixed, r.verified_at, r.seq,
+          r.receipt_canonical, r.protocol_version
+     FROM public.authoritative_receipt(release_check.job) r
  )
  SELECT COALESCE((SELECT NOT d.frozen AND w.state='committed'
     AND w.artifact_digest=artifact AND w.config_digest=cfg
@@ -215,6 +216,8 @@ SET search_path = pg_catalog, public, pg_temp AS $$
     AND (SELECT evidence_digest FROM committed) IS NOT NULL
     AND l.verdict = 'pass'
     AND l.receipt_sig IS NOT NULL AND l.verifier_vk IS NOT NULL
+    AND l.receipt_canonical IS NOT NULL
+    AND l.protocol_version = 1
     AND l.token_digest = w.token_digest
     AND l.epsilon_fixed <= w.e AND l.delta_fixed <= w.d
     AND l.epsilon_fixed = (SELECT reported_e FROM committed)
@@ -224,7 +227,7 @@ SET search_path = pg_catalog, public, pg_temp AS $$
        WHERE r.job_id = release_check.job
          AND r.evidence_digest = (SELECT evidence_digest FROM committed)
          AND r.verdict IN ('fail','revoked')
-         AND (r.verified_at, r.seq) > (l.verified_at, l.seq)
+         AND r.verified_at >= l.verified_at
     )
    FROM public.workload w
    JOIN public.privacy_domain d ON d.id=w.domain_id
@@ -232,7 +235,39 @@ SET search_path = pg_catalog, public, pg_temp AS $$
    WHERE w.id=release_check.job), false)
 $$;
 
+-- authoritative_receipt (034): the EFFECTIVE receipt per the shared
+-- conservative ordering (research/review29/REVOCATION_POLICY.md S3).
+CREATE FUNCTION authoritative_receipt(p_job text)
+RETURNS SETOF public.verification_receipt
+LANGUAGE sql SECURITY DEFINER OWNER aorva_owner
+SET search_path = pg_catalog, public, pg_temp AS $$
+  WITH frame AS (
+    SELECT r.* FROM public.verification_receipt r
+     WHERE r.job_id = p_job
+       AND r.evidence_digest = (
+         SELECT a.evidence_digest FROM public.accounting_event a
+          WHERE a.job_id = p_job AND a.event = 'committed'
+            AND a.evidence_digest IS NOT NULL
+          ORDER BY a.seq DESC LIMIT 1)
+  ), winners AS (
+    SELECT 'adverse'::text AS class, max(verified_at) AS at_epoch
+      FROM frame WHERE verdict IN ('fail', 'revoked')
+    UNION ALL
+    SELECT 'pass'::text, max(verified_at) FROM frame WHERE verdict = 'pass'
+  ), pick AS (
+    SELECT CASE
+      WHEN (SELECT at_epoch FROM winners WHERE class = 'pass') IS NOT NULL
+        AND ((SELECT at_epoch FROM winners WHERE class = 'adverse') IS NULL
+             OR (SELECT at_epoch FROM winners WHERE class = 'pass')
+                  > (SELECT at_epoch FROM winners WHERE class = 'adverse'))
+      THEN (SELECT at_epoch FROM winners WHERE class = 'pass')
+      ELSE (SELECT at_epoch FROM winners WHERE class = 'adverse')
+    END AS chosen_epoch
+  )
+  SELECT f.* FROM frame f
+   JOIN pick ON TRUE
+   WHERE f.verified_at = pick.chosen_epoch
+   ORDER BY f.seq DESC LIMIT 1
+$$;
+
 -- The store's reconcile implementation reads authoritative state (read-only)
--- from the verification boundary; every MUTATION remains definer-only.
-GRANT SELECT ON privacy_domain, workload, accounting_event, verification_receipt
-TO aorva_verify;

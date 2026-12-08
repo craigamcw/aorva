@@ -303,6 +303,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         33,
         include_str!("../../../storage/migrations/033_service_identity_separation.sql"),
     ),
+    (
+        34,
+        include_str!("../../../storage/migrations/034_review29_receipt_ordering.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -855,6 +859,30 @@ impl Store {
     /// submissions are append-only (a replayed identical receipt is refused
     /// by the unique receipt hash) and historical verdicts are preserved.
     pub async fn record_signed_receipt(&self, envelope_json: &str) -> Result<(), Error> {
+        // S2/A3 (migration 034): the admission boundary shares the SQL
+        // boundary's acceptance ceiling - a receipt dated beyond the cluster
+        // clock plus the documented tolerance is refused here with the
+        // policy's reason, so a verifier clock error can never hand an
+        // out-of-ceiling date to the SQL boundary. The transactional
+        // record_signed_receipt_in path keeps the same rule at the SQL
+        // definer (its envelope may arrive inside an open transaction).
+        // The envelope is verified twice on this path (parse here, parse in
+        // the definer pass-through); the Ed25519 verify cost is negligible
+        // against the verifier's receipt-recording operation.
+        let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
+            return Err(Error::NotConfigured);
+        };
+        valid_digest(&verifier_vk_hex)?;
+        let (r, _canonical) = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
+        let ceiling: i64 = sqlx::query_scalar("SELECT extract(epoch from now())::bigint + 300")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?;
+        if i64::try_from(r.verified_at).map_err(|_| Error::Invalid)? > ceiling {
+            return Err(Error::Db(
+                "receipt dated beyond the acceptance ceiling".into(),
+            ));
+        }
         let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
             return Err(Error::NotConfigured);
         };

@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ],
         "legacy install must upgrade to both migrations"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 33,
+        versions_after, 34,
         "re-running install_schema must be a no-op"
     );
 
@@ -1772,7 +1772,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 33, "each migration must be recorded exactly once");
+    assert_eq!(rows, 34, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2689,7 +2689,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 33,
+            n, 34,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2698,7 +2698,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 33,
+            checksums, 34,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3164,7 +3164,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 33,
+        n, 34,
         "the populated v20 database reaches the current history"
     );
 
@@ -4009,4 +4009,297 @@ async fn expired_lease_cannot_be_revived_and_claim_is_atomic() {
     aorva_store::test_resources::terminate_run(&admin_pool, &other)
         .await
         .unwrap();
+}
+
+// ==================== review 29: receipt ordering and revocation policy ===
+
+/// ReceiptPayload with an EXPLICIT verified_at so tests can future-date
+/// evidence through the real signed-receipt path (the verifier service path's
+/// admission boundary).
+fn signed_envelope_at(
+    verifier: &SigningKey,
+    job: &str,
+    digest: &str,
+    auth_id: &str,
+    token_digest: &str,
+    verdict: &str,
+    verified_at: u64,
+) -> String {
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: auth_id.into(),
+        delta_fixed: RES_D,
+        evidence_digest: digest.into(),
+        epsilon_fixed: RES_E,
+        job: job.into(),
+        token_digest: token_digest.into(),
+        verifier_id: "r29-verifier".into(),
+        verified_at,
+        verdict: verdict.into(),
+        version: 1,
+    };
+    let (_, envelope) = aorva_store::signing::receipt_envelope_for_test(verifier, &payload);
+    envelope
+}
+
+#[tokio::test]
+async fn acceptance_ceiling_refuses_future_dated_receipts() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r29-ev", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r29-ev", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r29-ev' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r29-ev'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // RED→GREEN (migration 034, S2/A3): a receipt dated beyond the ceiling
+    // is refused with the policy's exact reason at the admission boundary.
+    let now: u64 = stdx_now();
+    let future_envelope = signed_envelope_at(
+        &verifier,
+        "r29-ev",
+        &digest,
+        &auth_id,
+        &token_digest,
+        "pass",
+        now + 3600,
+    );
+    let err = s.record_signed_receipt(&future_envelope).await.unwrap_err();
+    assert!(
+        err.to_string().contains("acceptance ceiling"),
+        "expected the acceptance-ceiling refusal, got {err:?}"
+    );
+    // The legitimate now-dated revocation is STILL acceptable: the frame was
+    // not bricked.
+    let revoke_envelope = signed_envelope_at(
+        &verifier,
+        "r29-ev",
+        &digest,
+        &auth_id,
+        &token_digest,
+        "revoked",
+        now,
+    );
+    s.record_signed_receipt(&revoke_envelope)
+        .await
+        .expect("the legitimate revocation must be accepted");
+}
+
+/// A clock helper shared by the new tests.
+fn stdx_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn effective_verdict_is_conservative_and_shared() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r29-ev2", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r29-ev2", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r29-ev2' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r29-ev2'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let now = stdx_now();
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r29-ev2",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    // O2/O3: an adverse verdict at time T, then an EQUAL-timestamp pass
+    // accepted later: the shared effective verdict remains adverse, and the
+    // gate and the authoritative pick agree (the review-29 R3 alignment).
+    s.record_signed_receipt(&envelope("pass", now))
+        .await
+        .unwrap();
+    s.record_signed_receipt(&envelope("revoked", now))
+        .await
+        .unwrap();
+    let (pick,): (String,) =
+        sqlx::query_as("SELECT r.verdict FROM authoritative_receipt('r29-ev2') r LIMIT 1")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(pick, "revoked", "equal timestamps resolve adversely");
+    let eligible: bool = sqlx::query("SELECT release_check('r29-ev2', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(!eligible, "the gate must share the conservative pick");
+    // O3 recovery: a STRICTLY newer pass re-opens the frame.
+    s.record_signed_receipt(&envelope("pass", now + 1))
+        .await
+        .unwrap();
+    let (pick,): (String,) =
+        sqlx::query_as("SELECT r.verdict FROM authoritative_receipt('r29-ev2') r LIMIT 1")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(pick, "pass", "a strictly newer pass re-verifies the frame");
+    let eligible: bool = sqlx::query("SELECT release_check('r29-ev2', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(eligible, "the gate shares the re-verified pick");
+}
+
+#[tokio::test]
+async fn historical_replay_cannot_restore_revoked_eligibility() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r29-ev3", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r29-ev3", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r29-ev3' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r29-ev3'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let now = stdx_now();
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r29-ev3",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    // pass(T), revocation(T+10): the frame is revoked. A REPLAY of the
+    // historical pass (older date) must never win, and the monotonicity rule
+    // keeps its acceptance refused.
+    s.record_signed_receipt(&envelope("pass", now))
+        .await
+        .unwrap();
+    s.record_signed_receipt(&envelope("revoked", now + 10))
+        .await
+        .unwrap();
+    let replay = envelope("pass", now);
+    let err = s.record_signed_receipt(&replay).await.unwrap_err();
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "the replayed historical pass must be refused as stale, got {err:?}"
+    );
+    let (pick,): (String,) =
+        sqlx::query_as("SELECT r.verdict FROM authoritative_receipt('r29-ev3') r LIMIT 1")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(pick, "revoked", "replay does not restore eligibility");
+}
+
+#[tokio::test]
+async fn repeated_settlement_gate_still_decides() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r29-ev4", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r29-ev4", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let now = stdx_now();
+    let (com_digest,): (String,) = sqlx::query_as(
+        "SELECT a.evidence_digest FROM accounting_event a WHERE a.job_id = 'r29-ev4' \
+         AND a.event = 'committed' ORDER BY a.seq DESC LIMIT 1",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r29-ev4'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let envelope = signed_envelope_at(
+        &verifier,
+        "r29-ev4",
+        &com_digest,
+        &auth_id,
+        &token_digest,
+        "pass",
+        now,
+    );
+    s.record_signed_receipt(&envelope).await.unwrap();
+    // A second committed event (a re-settlement of the same job) must leave
+    // the gate DECIDING (a boolean), not erroring with a multi-row subquery
+    // (the reproduced bonus defect at review-28's release gate).
+    sqlx::raw_sql(
+        "INSERT INTO accounting_event(job_id, event, evidence_digest, reported_e, reported_d) \
+         VALUES ('r29-ev4', 'committed', \
+                 '3390339033903390339033903390339033903390339033903390339033903390', \
+                 8000000000, 6000000000000)",
+    )
+    .execute(s.pool_ref())
+    .await
+    .unwrap();
+    // The workload's artifact digest is unchanged, so the gate evaluates the
+    // LATEST committed event's frame deterministically (its receipts may be
+    // absent, in which case the verdict is the conservative false).
+    let eligible: Result<bool, aorva_store::Error> =
+        sqlx::query("SELECT release_check('r29-ev4', $1, $2, $3) AS ok")
+            .bind(CFG_A)
+            .bind(CFG_A)
+            .bind(POLICY)
+            .fetch_one(s.pool_ref())
+            .await
+            .map(|row| row.get("ok"))
+            .map_err(|e| aorva_store::Error::Db(e.to_string()));
+    // The gate DECIDES: no 'more than one row' error surface.
+    let _ = eligible.expect("the release gate must not error on a re-settled workload");
+    let _ = now;
 }
