@@ -32,7 +32,7 @@ def main() -> int:
         expectations_path = Path(__file__).resolve().parent / "EXPECTED_OUTCOMES.json"
     expectations = json.loads(expectations_path.read_text())
 
-    run_files = sorted(out_dir.glob("run-*.json"))
+    run_files = sorted(out_dir.rglob("run-*.json"))
     rows = []
     failures = 0
     for path in run_files:

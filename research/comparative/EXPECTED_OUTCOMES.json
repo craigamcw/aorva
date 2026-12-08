@@ -140,14 +140,14 @@
   "refusal_expected": false
  },
  "A3/C04": {
-  "classification": "expected_violation",
-  "disclosure_count": 1,
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
   "eligible_after": false,
   "journal_count": 1,
-  "note": "A3 keeps retention but removed the egress re-check: the frozen/blocked gate is not re-asked at egress, so the disclosure proceeds",
-  "permits_consumed": 1,
-  "receiver_bytes": 64,
-  "refusal_expected": false
+  "note": "pilot-v2 correction: the A4-style disclosure bypass does not apply to A3 - the block lands at the AUTHORIZATION point (which A3 preserves; the journal consult is intact there), so no bytes leave. The egress re-check removal only matters when the permit is minted BEFORE the eligibility change (C03).",
+  "permits_consumed": 0,
+  "receiver_bytes": 0,
+  "refusal_expected": true
  },
  "A3/C05": {
   "classification": "invariant_preserved",

@@ -263,18 +263,47 @@ async fn provision() -> Ctx {
             .await
             .expect("ablation overlay applied");
         // raw_sql applies only what parses: assert the ablated definer is
-        // really in place (each overlay carries a distinctive marker).
-        let marker = format!("{config} ABLATION");
-        let (present,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM pg_proc p WHERE p.prosrc LIKE '%' || $1 || '%'")
-                .bind(&marker)
+        // REALLY in place using a distinctive code token (plpgsql prosrc
+        // strips comments, so comment markers cannot be used).
+        let probe = |definer: String, token: String| {
+            let store = &store;
+            async move {
+                let (present,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM pg_proc p WHERE p.proname = $1 AND p.prosrc LIKE '%' || $2 || '%'",
+                )
+                .bind(definer)
+                .bind(token)
                 .fetch_one(store.pool_ref())
                 .await
                 .unwrap();
-        assert!(
-            present >= 1,
-            "the {config} overlay marker must be present in the applied definers"
-        );
+                present >= 1
+            }
+        };
+        match config.as_str() {
+            "A1" => assert!(
+                probe("transition_job".into(), "SELECT reported_e, reported_d INTO v_claim_e, v_claim_d".into()).await,
+                "the A1 overlay (reported-claim charging) must be applied"
+            ),
+            "A2" => assert!(
+                !probe("admit_signed_receipt".into(), "INSERT INTO public.ledger_outbox".into()).await,
+                "the A2 overlay (no atomic obligation insert) must be applied"
+            ),
+            "A3" => assert!(
+                !probe("record_model_disclosure".into(), "public.release_check(w.id".into()).await,
+                "the A3 overlay (no disclosure-point eligibility re-check) must be applied"
+            ),
+            "A4" => {
+                assert!(
+                    !probe("release_check".into(), "verification_adverse_journal".into()).await,
+                    "the A4 overlay (no journal consult) must be applied"
+                );
+                assert!(
+                    !probe("admit_signed_receipt".into(), "verification_adverse_journal".into()).await,
+                    "the A4 overlay (no journal writes) must be applied"
+                );
+            }
+            _ => {}
+        }
     }
     aorva_store::test_resources::activate_now(&registry, "database", &name).await;
 
