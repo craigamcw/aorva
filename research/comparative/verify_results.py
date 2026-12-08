@@ -47,13 +47,16 @@ def main() -> int:
     rows = []
     failures = 0
     seen: dict[str, list[str]] = {}
+    # Non-pair documentation keys live beside the expectations; only
+    # pair-shaped keys ("<CONFIG>/<SCENARIO>") are expectations.
+    pair_expectations = {k: v for k, v in expectations.items() if "/" in k}
     for path in run_files:
         rel = str(path.relative_to(out_dir))
         rec = json.loads(path.read_text())
         cfg, scen = rec["configuration_id"], rec["scenario_id"]
         key = f"{cfg}/{scen}"
         seen.setdefault(key, []).append(rel)
-        exp = expectations.get(key)
+        exp = pair_expectations.get(key)
         row = {
             "pair": key,
             "classification": rec.get("classification", ""),
@@ -157,7 +160,7 @@ def main() -> int:
             row["classification"] = exp["classification"]
         rows.append(row)
 
-    expected_pairs = set(expectations)
+    expected_pairs = set(pair_expectations)
     seen_pairs = set(seen)
     for pair, paths in sorted(seen.items()):
         if len(paths) > 1:
@@ -207,7 +210,7 @@ def main() -> int:
         "runner": "verify_results.py (independent oracle)",
         "expectations_source": str(expectations_path),
         "pairs_recorded": len(seen_pairs),
-        "pairs_expected": len(expectations),
+        "pairs_expected": len(pair_expectations),
         "failures": failures,
         "classification_counts": {},
         "rows": rows,

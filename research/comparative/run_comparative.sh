@@ -42,6 +42,25 @@ case "$out_parent/" in "$repo/"*) echo 'Output must be outside checkout' >&2; ex
 out="$out_parent/$(basename -- "$1")"
 mkdir -- "$out"
 
+# H01 (lifecycle): the fresh disposable cluster is BOOTSTRAPPED ONCE before
+# any fixture exists - the store's migration chain applied to the root
+# database, which creates the NOLOGIN service-group identities (a
+# per-cluster byproduct of install_schema, race-safe against re-runs). This
+# keeps them OUT of the new-residual diff (they are pre-existing resources
+# from the fixture lifetime onward, not per-pair leaks).
+warmup=$(psql "$DATABASE_URL" -X -q -At -c \
+  "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'")
+if [[ "$warmup" == 0 ]]; then
+  mkdir -p "$out/cluster-bootstrap"
+  echo "bootstrap: one-time migration-chain warm-up on the root database" \
+    > "$out/cluster-bootstrap/README.txt"
+  for m in storage/migrations/0*.sql; do
+    psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 --single-transaction -f "$m" \
+      >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
+      || { echo "cluster bootstrap failed at $m" >&2; exit 2; }
+  done
+fi
+
 # Environment + provenance headers.
 psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt"
 git rev-parse --show-toplevel > "$out/checkout.txt"
