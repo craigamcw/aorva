@@ -166,3 +166,39 @@ blocking); the main model's scope now explicitly excludes temporal
 maturity. The legacy-frame recovery (R31-M03) is demonstrated through
 supported interfaces only (a fresh run through the full chain), with the
 legacy frame quarantined and nothing deleted.
+
+## Review 33 — retained-refusal architecture
+
+Review 33 targets the retained-refusal mechanism itself (five findings;
+each reproduced before correction; forward-only migration 037):
+
+- F1 atomicity: admission and the S7 retention are now ONE pool
+  transaction in the Rust wrapper with a savepoint (a stale-adverse
+  refusal rolls the savepoint back, retains, and commits both effects or
+  neither; a retention failure surfaces as its own error). The
+  transactional API retains on the CALLER's transaction with a
+  pre-created savepoint (PostgreSQL refuses CREATE SAVEPOINT in an
+  aborted transaction), and the caller's commit decides durability -
+  documented IN-path semantics.
+- F2 serialisation: the retention definer takes the SAME shared
+  publication lock as the acceptance path, in the same order, so a
+  retained refusal serialises with the publication boundary. Reproduced
+  before (a holder transaction did not block a retention) and refused
+  after (the retention blocks with a 1 s lock timeout, then proceeds).
+- F3 authoritative journal admission: the definer requires the committed
+  accounting event and the acceptance path's workload-binding predicates
+  before any INSERT; foreign frames are refused. Reproduced before (one
+  bogus journal row) and refused after (zero rows).
+- F4 API consistency: the transactional receipt API journals stale
+  adverses exactly like the non-transactional one, atomic with the
+  caller's commit.
+- F5/F6 temporal model: the docstring maps the model's clauses to the SQL
+  clauses (with the authority predicates documented as outside the
+  temporal slice); the TA5 duplex fault is split and TA6 (replay
+  resurrection) added; the battery is 6/6 at 523,344 states. The
+  temporal model is an explicit CI step (model job), after the main
+  model.
+
+Reproduction record: research/review33/REPRODUCTION.md; probes in both
+modes under research/review33/evidence/; archived run logs under
+~/archive/aorva-review33/probe-runs/.

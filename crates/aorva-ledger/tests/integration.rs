@@ -2979,7 +2979,7 @@ async fn revocation_and_disclosure_share_one_concurrency_boundary() {
         aorva_store::signing::receipt_envelope_for_test(&verifier_key, &payload).1
     };
     let blocked = store
-        .record_signed_receipt_in(&mut *tx_b, &revoked_envelope)
+        .record_signed_receipt_in(&mut tx_b, &revoked_envelope)
         .await;
     let blocked_err = blocked.expect_err("the revocation must BLOCK on the shared boundary");
     let message = blocked_err.to_string();
@@ -3036,7 +3036,7 @@ async fn revocation_and_disclosure_share_one_concurrency_boundary() {
     drop(tx_b);
     let mut tx_c = store.pool_ref().begin().await.unwrap();
     store
-        .record_signed_receipt_in(&mut *tx_c, &revoked_envelope)
+        .record_signed_receipt_in(&mut tx_c, &revoked_envelope)
         .await
         .unwrap_or_else(|e| {
             panic!("the revocation completes after the boundary is released: {e:?}")

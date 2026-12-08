@@ -205,3 +205,44 @@ intent. The decision, from migration 036:
 - Legacy frames (R31-M03): quarantine wording stands (S6); the RECOVERY
   demonstration through supported interfaces is delivered as a regression
   (legacy snapshot + the modern service path).
+
+### Review 33 correction (migration 037)
+
+Review 33 hardens S7's mechanical realisation (three findings, each
+reproduced against the 036-era tree before correction):
+
+1. Atomicity. Admission and retention were two separate definer calls
+   on separate implicit transactions in the wrapper; a crash between
+   them could lose the retained objection. The wrapper now runs
+   admission and retention in ONE pool transaction with a savepoint
+   (refusal, then ROLLBACK TO SAVEPOINT, then retention, then commit; a
+   retention failure propagates as its own error). The transactional
+   API (record_signed_receipt_in) retains on the CALLER's transaction:
+   the savepoint is created BEFORE the definer call (in PostgreSQL only
+   ROLLBACK TO SAVEPOINT is legal in an aborted transaction) and the
+   caller's commit decides durability - the documented IN-path
+   semantics. Regression: transactional_path_retains_stale_adverse.
+2. Serialisation. retain_refused_receipt takes the SHARED publication
+   lock (aorva_publication:<job>) before the frame lock - the same key
+   and order the acceptance path uses - so a retained refusal
+   serialises with the publication boundary exactly as an acceptance
+   does. Regression: retention_refused_while_
+   publication_boundary_holds_the_shared_lock.
+3. Authoritative journal admission. The definer now requires the
+   envelope to bind an AUTHORITATIVE frame: the committed accounting
+   event for (job, digest) must exist, and the binding (auth id, token
+   digest, reservation bounds) must match the workload - the same
+   predicates the acceptance path enforces. Non-authoritative frames
+   are refused with "journal admission refused: not an authoritative
+   frame". Regressions: journal_admission_requires_authoritative_frame;
+   before/after probes under research/review33/evidence/ (run in both
+   modes; the BEFORE run reproduces the gaps, the AFTER run shows the
+   refusals).
+4. Temporal model correspondence. The temporal model's docstring now
+   maps each mechanism clause to its implementation clause (governing
+   pick, evidence maturity, journal consult, retention savepoint flow,
+   established-verifier scope) and states which authority predicates
+   live outside the temporal slice. New mutant TA6 (replay
+   resurrection: a duplicate retention resetting the supersession
+   window) is detected via the admission-predicate-based refusal
+   property; battery 6/6 at 523,344 states / 523,343 transitions.

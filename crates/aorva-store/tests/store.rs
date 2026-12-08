@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 36,
+        versions_after, 37,
         "re-running install_schema must be a no-op"
     );
 
@@ -1772,7 +1772,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 36, "each migration must be recorded exactly once");
+    assert_eq!(rows, 37, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2689,7 +2689,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 36,
+            n, 37,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2698,7 +2698,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 36,
+            checksums, 37,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3164,7 +3164,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 36,
+        n, 37,
         "the populated v20 database reaches the current history"
     );
 
@@ -4209,6 +4209,288 @@ async fn authoritative_receipt_pick_prefers_adverse_within_epoch() {
             "{job}: the strictly-newer pass must recover the pick"
         );
     }
+}
+
+// ==================== review 33: retained-refusal architecture =============
+
+/// R33-F2 (migration 037): a retained refusal serialises with the
+/// publication boundary - it takes the SAME aorva_publication:<job> lock
+/// first, so a disclosure transaction holding that lock BLOCKS the
+/// retention. SQL-layer probe (the wrapper inherits the serialisation by
+/// construction: the definer takes the lock inside the admission
+/// transaction).
+#[tokio::test]
+async fn retention_refused_while_publication_boundary_holds_the_shared_lock() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r33-f2", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r33-f2", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r33-f2' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // A boundary transaction holds the SHARED publication lock; the
+    // retained envelope must bind the workload's ACTUAL auth/token.
+    let (w_auth, w_token): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r33-f2'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let holder = async {
+        let mut tx = s.pool_ref().begin().await.unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(\
+              hashtextextended('aorva_publication:r33-f2', 0))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // The concurrent retention on a SEPARATE connection with a 1 s lock
+        // timeout must FAIL while this transaction holds the lock.
+        let mut contender = s.pool_ref().acquire().await.unwrap();
+        sqlx::query("SET lock_timeout = '1s'")
+            .execute(&mut *contender)
+            .await
+            .unwrap();
+        let blocked: Result<i64, sqlx::Error> = sqlx::query_scalar::<_, i64>(
+            "SELECT retain_refused_receipt(\
+                  'r33-f2',$1,$2,12,12,'opacus-rdp','v','revoked',1,\
+                  $3,'\
+                  1111111111111111111111111111111111111111111111111111111111111111',\
+                  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',\
+                  'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',\
+                  'x', 1)",
+        )
+        .bind(&w_auth)
+        .bind(&digest)
+        .bind(&w_token)
+        .fetch_one(&mut *contender)
+        .await;
+        let blocked = blocked.expect_err("the retention must block on the shared lock");
+        assert!(
+            blocked
+                .to_string()
+                .contains("canceling statement due to lock timeout"),
+            "the retention must be blocked by the publication lock, got {blocked:?}"
+        );
+        drop(contender);
+        tx.rollback().await.unwrap();
+    };
+    holder.await;
+    // After the lock is released the retention proceeds through the
+    // supported definer with the workload's ACTUAL binding.
+    let retained: bool = sqlx::query_scalar::<_, bool>(
+        "SELECT retain_refused_receipt(\
+             'r33-f2',$1,$2,12,12,'opacus-rdp','v','revoked',1,\
+             $3,'\
+             1111111111111111111111111111111111111111111111111111111111111111',\
+             'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',\
+             'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',\
+             'x', 1)",
+    )
+    .bind(&w_auth)
+    .bind(&digest)
+    .bind(&w_token)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(retained, "the retention proceeds once the boundary is free");
+    let (journal_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM verification_adverse_journal WHERE job_id = 'r33-f2'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(journal_count, 1, "the retained refusal is durable");
+}
+
+/// R33-F3 (migration 037): journal admission is AUTHORITATIVE - a refused
+/// envelope is retained only when it binds a real committed frame with the
+/// workload's binding; a foreign frame is refused with the exact reason.
+#[tokio::test]
+async fn journal_admission_requires_authoritative_frame() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, _verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r33-f3", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r33-f3", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r33-f3' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // A foreign frame: NO committed event for this (job, digest).
+    let foreign: Result<bool, sqlx::Error> = sqlx::query_scalar::<_, bool>(
+        "SELECT retain_refused_receipt(\
+             'r33-foreign',\
+             'auth-r33-foreign',\
+             'dead00000000000000000000000000000000000000000000000000000000dead',\
+             1,1,'opacus-rdp','v','revoked',1,\
+             '0000000000000000000000000000000000000000000000000000000000000000','\
+             1111111111111111111111111111111111111111111111111111111111111111',\
+             'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',\
+             'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',\
+             'x', 1)",
+    )
+    .fetch_one(s.pool_ref())
+    .await;
+    let foreign_err = foreign.expect_err("a non-authoritative frame must be refused");
+    assert!(
+        foreign_err
+            .to_string()
+            .contains("not an authoritative frame"),
+        "expected the journal-admission refusal, got {foreign_err:?}"
+    );
+    // A binding mismatch against a REAL workload: the same refusal class.
+    let mismatched: Result<bool, sqlx::Error> = sqlx::query_scalar::<_, bool>(
+        "SELECT retain_refused_receipt(\
+             'r33-f3',\
+             'auth-wrong',\
+             $1,12,12,'opacus-rdp','v','revoked',1,\
+             '0000000000000000000000000000000000000000000000000000000000000000','\
+             1111111111111111111111111111111111111111111111111111111111111111',\
+             'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',\
+             'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',\
+             'x', 1)",
+    )
+    .bind(&digest)
+    .fetch_one(s.pool_ref())
+    .await;
+    let mismatched_err = mismatched.expect_err("a binding mismatch must be refused");
+    assert!(
+        mismatched_err
+            .to_string()
+            .contains("does not bind the workload"),
+        "expected the binding refusal, got {mismatched_err:?}"
+    );
+    // The correct frame is admissible (the wrapper's normal path): the
+    // binding must be the workload's ACTUAL auth_id and token digest.
+    let (w_auth, w_token): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r33-f3'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let retained: bool = sqlx::query_scalar::<_, bool>(
+        "SELECT retain_refused_receipt(\
+             'r33-f3',\
+             $1,\
+             $2,12,12,'opacus-rdp','v','revoked',1,\
+             $3,'\
+             1111111111111111111111111111111111111111111111111111111111111111',\
+             'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',\
+             'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',\
+             'x', 1)",
+    )
+    .bind(&w_auth)
+    .bind(&digest)
+    .bind(&w_token)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(retained, "an authoritative frame is journaled");
+    // Nothing bogus landed.
+    let (kept,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM verification_adverse_journal WHERE job_id IN ('r33-foreign')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(kept, 0, "the journal admits only authoritative frames");
+}
+
+/// R33-F4 (migration 036 + the review-33 consistency): the TRANSACTIONAL
+/// receipt API retains stale adverses TOO - atomic with the caller's
+/// commit. A committed call retains; a rolled-back call loses the
+/// retention with the caller's transaction (documented IN-path semantics).
+#[tokio::test]
+async fn transactional_path_retains_stale_adverse() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r33-f4", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r33-f4", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r33-f4' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r33-f4'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (db_now,): (i64,) = sqlx::query_as("SELECT extract(epoch from clock_timestamp())::bigint")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r33-f4",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    s.record_signed_receipt(&envelope("pass", (db_now + 3) as u64))
+        .await
+        .unwrap();
+    // COMMITTED caller transaction: the retention lands (API consistency).
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    let err = s
+        .record_signed_receipt_in(&mut tx, &envelope("revoked", (db_now - 5) as u64))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "the stale refusal surfaces verbatim, got {err:?}"
+    );
+    tx.commit().await.unwrap();
+    let (journal_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM verification_adverse_journal WHERE job_id = 'r33-f4'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        journal_count, 1,
+        "the transactional path retains exactly like the non-transactional one"
+    );
+    // ROLLED-BACK caller transaction: the retention is atomic with the
+    // caller's commit (documented IN-path semantics).
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    let err = s
+        .record_signed_receipt_in(&mut tx, &envelope("fail", (db_now - 5) as u64))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stale receipt"));
+    tx.rollback().await.unwrap();
+    let (journal_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM verification_adverse_journal WHERE job_id = 'r33-f4'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        journal_count, 1,
+        "a rolled-back caller transaction does not retain (its transaction governs durability)"
+    );
 }
 
 /// R31-H01 / migration 036 (policy S7, retained refusals): a verifier's

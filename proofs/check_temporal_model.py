@@ -30,6 +30,27 @@ key with a sequence beyond the frame's maximum at retention.
 The independent oracle (spec_release_ok) derives the same answer by set
 comprehension over the two histories, structurally unlike the mechanism.
 
+CORRESPONDENCE WITH THE IMPLEMENTATION (review 33). Each temporal
+mechanism clause maps to an implementation clause:
+  - the governing pick               == release_check's 035 class-aware row
+    (max by (ts, adverse-first, seq): ORDER BY verdict-class, seq DESC)
+  - the maturity test                == release_check's evidence-maturity
+    clause (verified_at <= clock_timestamp(), migration 035/policy S6)
+  - the retained-refusal consult     == release_check's journal clause
+    (verification_adverse_journal EXISTS with supersession via
+    frame_max_seq_at_retention, migration 036/policy S7)
+  - the stale-adverse retention      == the admission boundary's
+    savepoint/retention definer flow (migration 037/review 33): the
+    journal is appended on a stale refusal of a VERIFIED adverse receipt
+  - the established-verifier scope   == 036's verifier binding: only a
+    verifier that holds an accepted receipt of the frame can answer its
+    own objection
+Outside this temporal slice (enforced elsewhere, not re-modelled): the
+frame's digest authority (the 037 committed-event and workload-binding
+predicates) and the trust-root signature verification in the Rust
+boundary, which together make a foreign-key retention unreachable
+through any supported interface.
+
 Modelled fault sites (mutants) and their named properties:
   TA1 the gate ignores the journal   -> "the gate diverged from the
       temporal oracle"
@@ -41,22 +62,21 @@ Modelled fault sites (mutants) and their named properties:
       objection must block until the same verifier answers it"
   TA5 the gate treats a foreign (non-established) verifier's retained
       refusal as blocking -> "a foreign verifier's retention must not
-      block an established verifier's mature frame". (The fifth fault
-      class originally considered - resetting a retained entry on a
-      duplicate - is REALISABLE-UNDETECTABLE here and is instead covered
-      as a positive property: check_post asserts a duplicate retention is
-      a verbatim no-op.)
+      block an established verifier's mature frame"
+  TA6 replay resurrection: a duplicate retention RESETS the supersession
+      window (the stored frame maximum moves to the CURRENT acceptance
+      count) -> "a duplicate retention must be a no-op" (check_post).
 """
 
 from collections import deque
 
 CLOCK_MAX = 3
 CEIL = 1
-MAX_ACCEPTED = 2
+MAX_ACCEPTED = 3
 VERDICTS = ("pass", "adverse")
 KEYS = ("V", "W")
 
-MUTANTS = ("TA1", "TA2", "TA3", "TA4", "TA5")
+MUTANTS = ("TA1", "TA2", "TA3", "TA4", "TA5", "TA6")
 MUTANT = None
 
 EXPECTED_CATCH = {
@@ -76,6 +96,12 @@ EXPECTED_CATCH = {
     "TA5": (
         "a foreign verifier's retention must not block an established "
         "verifier's mature frame",
+        "the gate diverged from the temporal oracle",
+    ),
+    # The sixth mutant: a duplicate retention RESURRECTS the objection by
+    # resetting the supersession window to the CURRENT acceptance count.
+    "TA6": (
+        "a duplicate retention must be a no-op",
         "the gate diverged from the temporal oracle",
     ),
 }
@@ -258,11 +284,13 @@ def apply(label, state):
             seq_at = len(accepted)
             at_bound = len(dedup_journal(journal)) >= MAX_JOURNAL
             if duplicate:
-                if MUTANT == "TA5":
+                if MUTANT == "TA6":
                     # broken: a duplicate retention RESETS the supersession
-                    # window (replay resurrection).
+                    # window (replay resurrection - review 33's TA6).
                     journal = tuple(
-                        (ev, ets, seq_at, evk) if (ev, ets, evk) == (v, ts, vk) else (ev, ets, s, evk)
+                        (ev, ets, seq_at, evk)
+                        if (ev, ets, evk) == (v, ts, vk)
+                        else (ev, ets, s, evk)
                         for (ev, ets, s, evk) in dedup_journal(journal)
                     )
                 return (clock, accepted, journal)  # no-op duplicate
@@ -290,12 +318,16 @@ def check_post(label, before, after):
         before_dup = any(
             ev == v and ets == ts and evk == vk for (ev, ets, _s, evk) in journal
         )
-        refused = after == before
-        if refused:
+        # The ADMISSION predicates decide refusal - not state equality
+        # (review 33): a duplicate retention mutates the journal under the
+        # TA6 fault, so after == before would miss it.
+        latest = max((s_ts for (_, s_ts, _s, _vk) in accepted), default=None)
+        admitted = ts <= clock + CEIL and (latest is None or ts >= latest)
+        if not admitted:
             if before_dup and v == "adverse":
-                # The REPLAY-RESISTANCE property (TA5): a duplicate adverse
+                # The REPLAY-RESISTANCE property (TA6): a duplicate adverse
                 # RETENTION attempt must be a verbatim no-op.
-                assert ajournal == journal, (
+                assert ajournal == journal and aaccepted == accepted, (
                     "a duplicate retention must be a no-op"
                 )
             # A refused ADVERSE must be durably retained (TA3 catches the
@@ -309,6 +341,9 @@ def check_post(label, before, after):
                 assert fresh_or_duplicate, (
                     "a refused adverse receipt must be durably retained"
                 )
+            if v == "pass" and not before_dup:
+                # A refused PASS mutates nothing.
+                assert after == before, "a refused pass must change nothing"
     if kind == "release":
         # T1 re-checked at the release moment.
         assert release_ok(accepted, dedup_journal(journal), clock) == spec_release_ok(

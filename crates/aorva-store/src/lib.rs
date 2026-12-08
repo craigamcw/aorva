@@ -315,6 +315,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         36,
         include_str!("../../../storage/migrations/036_review32_retained_stale_adverse.sql"),
     ),
+    (
+        37,
+        include_str!("../../../storage/migrations/037_review33_retained_refusal_architecture.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -923,7 +927,20 @@ impl Store {
         let epsilon = pg_i64(r.epsilon_fixed)?;
         let delta = pg_i64(r.delta_fixed)?;
         let version = pg_i64(r.version)?;
-        let recorded: bool = match sqlx::query_scalar(
+        // Review 33 (F1): admission and the S7 retention are ATOMIC - one
+        // pool transaction with a savepoint. If the definer refuses a
+        // verified adverse receipt as stale, the savepoint is rolled back
+        // (releasing the advisory locks the definer took), the retention
+        // runs on the SAME transaction, and the commit lands BOTH effects
+        // durably or neither. The caller always sees the original refusal
+        // verbatim; a retention failure propagates as ITS OWN error (the
+        // objection is not silently lost).
+        let mut tx = self.pool.begin().await.map_err(map_db)?;
+        sqlx::query("SAVEPOINT receipt_admission")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db)?;
+        let recorded: Result<bool, sqlx::Error> = sqlx::query_scalar(
             "SELECT store_authenticated_receipt(\
                  $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
                  $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
@@ -943,22 +960,32 @@ impl Store {
         .bind(receipt_hash.clone())
         .bind(canonical.clone())
         .bind(version)
-        .fetch_one(&self.pool)
-        .await
-        {
-            Ok(v) => v,
+        .fetch_one(&mut *tx)
+        .await;
+        match recorded {
+            Ok(v) => {
+                if v {
+                    tx.commit().await.map_err(map_db)?;
+                    Ok(())
+                } else {
+                    tx.rollback().await.map_err(map_db)?;
+                    Err(Error::Invalid)
+                }
+            }
             Err(e) => {
                 // Policy S7 (migration 036, R31-H01): an authentication-
                 // verified ADVERSE receipt refused for the stale reason is
-                // RETAINED durably (the journal keeps the verbatim
-                // authenticated envelope; the caller still sees this exact
-                // refusal). Only the Rust path retains: the signature has
-                // been verified against the trusted verifier key, so the
-                // journal cannot be poisoned.
+                // RETAINED durably on the SAME transaction (the journal
+                // keeps the verbatim authenticated envelope). Only the Rust
+                // path retains: the signature has been verified against the
+                // trusted verifier key, so the journal cannot be poisoned.
                 let message = e.to_string();
-                if message.contains("stale receipt")
-                    && matches!(r.verdict.as_str(), "fail" | "revoked")
-                {
+                let verdict_adverse = matches!(r.verdict.as_str(), "fail" | "revoked");
+                if message.contains("stale receipt") && verdict_adverse {
+                    sqlx::query("ROLLBACK TO SAVEPOINT receipt_admission")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_db)?;
                     sqlx::query_scalar::<_, bool>(
                         "SELECT retain_refused_receipt(\
                              $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
@@ -979,31 +1006,26 @@ impl Store {
                     .bind(receipt_hash)
                     .bind(canonical)
                     .bind(version)
-                    .fetch_one(&self.pool)
+                    .fetch_one(&mut *tx)
                     .await
                     .map_err(map_db)?;
+                    tx.commit().await.map_err(map_db)?;
+                    return Err(map_db(e));
                 }
-                return Err(map_db(e));
+                tx.rollback().await.map_err(map_db)?;
+                Err(map_db(e))
             }
-        };
-        if recorded {
-            Ok(())
-        } else {
-            Err(Error::Invalid)
         }
     }
 
     /// The same authoritative ingestion, executed INSIDE a caller-owned
     /// transaction (review 15: the shared revocation/publication boundary is
     /// exercised deterministically by the ledger integration tests).
-    pub async fn record_signed_receipt_in<'e, E>(
+    pub async fn record_signed_receipt_in(
         &self,
-        executor: E,
+        executor: &mut sqlx::PgConnection,
         envelope_json: &str,
-    ) -> Result<(), Error>
-    where
-        E: sqlx::PgExecutor<'e>,
-    {
+    ) -> Result<(), Error> {
         let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
             return Err(Error::NotConfigured);
         };
@@ -1020,7 +1042,18 @@ impl Store {
         if r.job.is_empty() || r.auth_id.is_empty() {
             return Err(Error::Invalid);
         }
-        let recorded: bool = sqlx::query_scalar(
+        let sig_hex = hex_envelope_sig(envelope_json)?;
+        let receipt_hash = signing::digest_hex(canonical.as_bytes());
+        let verified_epoch = i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?;
+        // A savepoint BEFORE the definer call: in PostgreSQL a savepoint
+        // cannot be created inside an aborted transaction, and the definer
+        // raises on refusal; ROLLBACK TO SAVEPOINT is the only command that
+        // rescues the caller's transaction after that exception.
+        sqlx::query("SAVEPOINT r33_admission")
+            .execute(&mut *executor)
+            .await
+            .map_err(map_db)?;
+        let recorded: bool = match sqlx::query_scalar(
             "SELECT store_authenticated_receipt(\
                  $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
                  $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
@@ -1033,16 +1066,72 @@ impl Store {
         .bind(&r.accountant)
         .bind(&r.verifier_id)
         .bind(&r.verdict)
-        .bind(i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?)
+        .bind(verified_epoch)
         .bind(&r.token_digest)
-        .bind(verifier_vk_hex)
-        .bind(hex_envelope_sig(envelope_json)?)
-        .bind(signing::digest_hex(canonical.as_bytes()))
+        .bind(verifier_vk_hex.clone())
+        .bind(sig_hex.clone())
+        .bind(receipt_hash.clone())
         .bind(canonical.clone())
         .bind(pg_i64(r.version)?)
-        .fetch_one(executor)
+        .fetch_one(&mut *executor)
         .await
-        .map_err(map_db)?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // Review 33 (F4): the transactional API is CONSISTENT with
+                // the non-transactional one - a stale-refused verified
+                // adverse receipt is retained HERE TOO, on the CALLER's
+                // transaction (documented semantics: the retention is
+                // atomic with the caller's commit; a caller that rolls
+                // back both loses the retention, because its transaction
+                // governs durability - the non-transactional API retains
+                // unconditionally in its own atomic transaction). The
+                // savepoint already exists (created before the definer
+                // call); only the ROLLBACK TO below is legal in the
+                // aborted transaction.
+                let message = e.to_string();
+                let verdict_adverse = matches!(r.verdict.as_str(), "fail" | "revoked");
+                if message.contains("stale receipt") && verdict_adverse {
+                    // The definer's exception poisons the caller's
+                    // transaction: ROLLBACK TO SAVEPOINT is legal in an
+                    // aborted transaction and restores it, so the retention
+                    // runs inside the caller's transaction (its commit
+                    // decides durability).
+                    sqlx::query("ROLLBACK TO SAVEPOINT r33_admission")
+                        .execute(&mut *executor)
+                        .await
+                        .map_err(map_db)?;
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT retain_refused_receipt(\
+                             $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
+                             $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
+                    )
+                    .bind(&r.job)
+                    .bind(&r.auth_id)
+                    .bind(&r.evidence_digest)
+                    .bind(pg_i64(r.epsilon_fixed)?)
+                    .bind(pg_i64(r.delta_fixed)?)
+                    .bind(&r.accountant)
+                    .bind(&r.verifier_id)
+                    .bind(&r.verdict)
+                    .bind(verified_epoch)
+                    .bind(&r.token_digest)
+                    .bind(verifier_vk_hex)
+                    .bind(sig_hex)
+                    .bind(receipt_hash)
+                    .bind(canonical)
+                    .bind(pg_i64(r.version)?)
+                    .fetch_one(&mut *executor)
+                    .await
+                    .map_err(map_db)?;
+                }
+                return Err(map_db(e));
+            }
+        };
+        sqlx::query("RELEASE SAVEPOINT r33_admission")
+            .execute(&mut *executor)
+            .await
+            .map_err(map_db)?;
         if recorded {
             Ok(())
         } else {

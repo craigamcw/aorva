@@ -262,12 +262,36 @@ verifier set).
 
 Formal verification: the temporal dimension (skew, maturity, retention,
 supersession, foreign-verifier rule, replay resistance) is covered by the
-SEPARATE focused model (31728 states, 5/5 mutants: TA1 journal-blind gate,
-TA2 maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
-TA5 foreign blocking); the main model's verified scope explicitly excludes
+SEPARATE focused model (523344 states after review 33; 6/6 mutants: TA1 journal-blind gate, TA2
+maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
+TA5 foreign blocking, TA6 replay resurrection); the main model's verified scope explicitly excludes
 temporal maturity. Legacy frames (R31-M03): the regression
 legacy_frame_quarantined_then_recovered_via_supported_interfaces
 demonstrates the 033-upgrade quarantine (nothing deleted) and the
 supported recovery (a fresh run through the full service chain); the
 lifecycle has NO supported re-settlement of a committed job, and the
 original legacy frame remains quarantined.
+
+## Review 33: retained-refusal architecture and temporal-model extensions
+
+The temporal model's docstring now maps each mechanism clause to its
+implementation clause - the governing pick to 035's class-aware pick, the
+maturity test to 035's evidence-maturity clause, the retained-refusal
+consult to 036's journal clause, the retention to 037's
+savepoint/definer flow, the established-verifier scope to 036's binding -
+and states which authority predicates live OUTSIDE the temporal slice
+(the 037 committed-event and workload-binding predicates on the retention
+definer; the Rust boundary's trust-root signature verification). The
+mutant battery grows to 6/6: the TA5 duplex fault (foreign blocking plus
+duplicate-reset) is split into the foreign-gate fault alone (TA5) and
+replay resurrection (TA6 - a duplicate retention resetting the stored
+frame maximum to the CURRENT acceptance count), detected through refusal
+decided by the admission predicates rather than by state equality, with
+MAX_ACCEPTED raised to 3 so a duplicate can reach the definer after
+further acceptances (523344 states / 523343 transitions). The temporal
+model now runs as an explicit step in the CI model job. The retained
+refusal itself is architecturally hardened by migration 037: shared
+publication-lock serialisation, authoritative journal admission, and
+atomic admission-plus-retention in the Rust wrapper (one savepoint
+transaction; the transactional API retains inside the caller's
+transaction).

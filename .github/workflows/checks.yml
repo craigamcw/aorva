@@ -83,6 +83,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 proofs/check_model.py
+      # Review 33: the temporal model is an explicit CI step (its mutation
+      # battery must stay fully detected on every push).
+      - run: python3 proofs/check_temporal_model.py
   guard:
     runs-on: ubuntu-latest
     steps:
