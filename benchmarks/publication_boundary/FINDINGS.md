@@ -146,3 +146,23 @@ release or authorisation attempt. Model record: 1,363,376 states /
   issuance (S11) and the permit's receipt-hash binding (F14-B) are NOT
   modeled and are documented as implemented-and-tested at the SQL boundary;
   no refinement claim beyond that scope.
+
+## Review 32 — temporal revocation closure (policy S7)
+
+The R31-H01 gap (reproduced: a within-ceiling future-dated pass matures
+into releasability while the verifier's current-dated adverse receipt was
+discarded by monotonicity; a mature pass likewise outranks an older-dated
+legitimate adverse) is closed by RETAINED REFUSALS (migration 036): the
+Rust admission boundary journals the verbatim authenticated envelope of any
+signature-verified adverse receipt refused for the stale reason, and the
+release gate refuses while such an objection — from an ESTABLISHED frame
+verifier — is unsuperseded. Supersession: the verifier's own later-accepted
+receipt, the supported recovery interface. The signed receipt protocol is
+unchanged; trade-offs (verifier retry duty, key rotation, multi-verifier
+frames) are recorded in policy S7. The temporal dimension is verified by
+the separate focused model (31728 states; 5/5 mutants: journal-blind gate,
+maturity-blind gate, discarded refusal, key-blind supersession, foreign
+blocking); the main model's scope now explicitly excludes temporal
+maturity. The legacy-frame recovery (R31-M03) is demonstrated through
+supported interfaces only (a fresh run through the full chain), with the
+legacy frame quarantined and nothing deleted.

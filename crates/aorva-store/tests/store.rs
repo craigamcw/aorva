@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 35,
+        versions_after, 36,
         "re-running install_schema must be a no-op"
     );
 
@@ -1772,7 +1772,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 35, "each migration must be recorded exactly once");
+    assert_eq!(rows, 36, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2689,7 +2689,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 35,
+            n, 36,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2698,7 +2698,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 35,
+            checksums, 36,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3164,7 +3164,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 35,
+        n, 36,
         "the populated v20 database reaches the current history"
     );
 
@@ -4211,6 +4211,560 @@ async fn authoritative_receipt_pick_prefers_adverse_within_epoch() {
     }
 }
 
+/// R31-H01 / migration 036 (policy S7, retained refusals): a verifier's
+/// current-dated adverse receipt, refused stale against a future-dated
+/// pass, is RETAINED durably and blocks release; the verifier's own
+/// later-accepted receipt (same key, higher frame sequence) supersedes the
+/// objection. Dates are DATABASE-derived with controlled margins
+/// (R31-M02): the only sleep is the bounded maturity wait, and every
+/// refusal asserts its exact reason plus the durable post-state.
+#[tokio::test]
+async fn outdated_revocation_retained_not_discarded() {
+    // R31-H01 seq B (migration 036, policy S7): an ALREADY-MATURE pass,
+    // then a legitimately issued but OLDER-dated adverse receipt. The
+    // refusal is retained; the frame is blocked; a NEWER accepted adverse
+    // subsequently prevents eligibility. DATABASE-derived dates, deterministic.
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r32-h01b", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(
+        &s, operator, "r32-h01b", CFG_A, POLICY, RES_E, RES_D, ART_OK,
+    )
+    .await
+    .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r32-h01b' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r32-h01b'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (db_now,): (i64,) = sqlx::query_as("SELECT extract(epoch from clock_timestamp())::bigint")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r32-h01b",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    s.record_signed_receipt(&envelope("pass", (db_now - 10) as u64))
+        .await
+        .expect("the already-mature pass is admitted");
+    let eligible: bool = sqlx::query("SELECT release_check('r32-h01b', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(eligible, "the mature pass is release-eligible");
+    let err = s
+        .record_signed_receipt(&envelope("revoked", (db_now - 20) as u64))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "the older-dated revocation must be refused stale, got {err:?}"
+    );
+    let (journal_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM verification_adverse_journal WHERE job_id = 'r32-h01b'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(journal_count, 1, "the refused adverse receipt is retained");
+    let eligible: bool = sqlx::query("SELECT release_check('r32-h01b', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(
+        !eligible,
+        "the retained objection blocks release even though the pass is mature"
+    );
+    // The NEWER accepted adverse prevents subsequent eligibility: the pick
+    // becomes the revocation and the gate stays closed.
+    s.record_signed_receipt(&envelope("revoked", (db_now - 2) as u64))
+        .await
+        .expect("the verifier's newer adverse receipt is accepted");
+    let (pick,): (String,) =
+        sqlx::query_as("SELECT verdict FROM authoritative_receipt('r32-h01b')")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    let eligible: bool = sqlx::query("SELECT release_check('r32-h01b', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert_eq!(
+        pick, "revoked",
+        "the accepted adverse evidence governs the frame"
+    );
+    assert!(
+        !eligible,
+        "the accepted adverse evidence prevents subsequent eligibility"
+    );
+    // Durable post-state: the retained objection remains journaled (history
+    // preserved); exactly one revocation was ACCEPTED.
+    let (journal_count, accepted_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM verification_adverse_journal WHERE job_id = 'r32-h01b'), \
+         (SELECT count(*) FROM verification_receipt WHERE job_id = 'r32-h01b' AND verdict = 'revoked')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        (journal_count, accepted_count),
+        (1, 1),
+        "the journal keeps history; acceptance is exactly-once"
+    );
+}
+
+#[tokio::test]
+async fn legacy_frame_quarantined_then_recovered_via_supported_interfaces() {
+    // R31-M03: a migration-033 snapshot carries a far-future PASS accepted by
+    // the THEN-supported interface (033's definer had no ceiling). After the
+    // upgrade the frame is QUARANTINED (release refused; nothing deleted),
+    // and the documented recovery is demonstrated THROUGH the supported
+    // store interfaces: reserve -> verified reconcile under a fresh evidence
+    // digest -> a current signed pass -> release eligibility on the new
+    // frame. No administrative state manipulation is used as the recovery.
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let verifier = SigningKey::from_bytes(&[0x7A; 32]);
+    let url = legacy_snapshot(&admin, 33).await;
+    let store = Store::connect_with_config(
+        &url,
+        4,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: aorva_store::signing::vk_hex(
+                &SigningKey::from_bytes(&[0x61; 32]).verifying_key(),
+            ),
+            verifier_vk_hex: Some(aorva_store::signing::vk_hex(&verifier.verifying_key())),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    // The legacy job, seeded through the 033-era definer (the interface that
+    // was supported at that revision; its function then had no ceiling).
+    // The accounting seed needs the workload first (FK); the legacy digest
+    // is a hash-format placeholder for the historical committed event.
+    sqlx::raw_sql(
+        "INSERT INTO privacy_domain(id,policy,cap_e,cap_d,spent_e,spent_d) \
+         VALUES('population-v1','policy-a',120000000000,12000000000000,0,0)",
+    )
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let (workload_id,): (String,) = sqlx::query_as(
+        "INSERT INTO workload(id,domain_id,config_digest,policy,e,d,state,artifact_digest,auth_id,token_digest) \
+         VALUES('r32-legacy','population-v1',$1,'policy-a',$4,$5,'committed',$2,'auth-r32-legacy',$3) RETURNING id",
+    )
+    .bind(CFG_A)
+    .bind(ART_OK)
+    .bind(&"e".repeat(64))
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(workload_id, "r32-legacy");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO accounting_event(job_id,event,evidence_digest,reported_e,reported_d) \
+         VALUES('r32-legacy','committed','{}',{},{}); \
+         INSERT INTO ledger_designation(id,ledger_id) VALUES(1,'main') \
+         ON CONFLICT(id) DO UPDATE SET ledger_id='main';",
+        "e".repeat(64),
+        RES_E as i64,
+        RES_D as i64
+    ))
+    .execute(store.pool_ref())
+    .await
+    .unwrap();
+    let (legacy_digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r32-legacy' AND event = 'committed'",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let legacy_pass_at: i64 = 4102444800; // the year 2100: the legacy defect
+    let (canonical, _) = aorva_store::signing::receipt_envelope_for_test(
+        &verifier,
+        &aorva_store::signing::ReceiptPayload {
+            accountant: "opacus-rdp".into(),
+            auth_id: "auth-r32-legacy".into(),
+            delta_fixed: RES_D,
+            evidence_digest: legacy_digest.clone(),
+            epsilon_fixed: RES_E,
+            job: "r32-legacy".into(),
+            token_digest: "e".repeat(64),
+            verifier_id: "r32-verifier".into(),
+            verified_at: legacy_pass_at as u64,
+            verdict: "pass".into(),
+            version: 1,
+        },
+    );
+    let legacy_sig =
+        hex_encode(&ed25519_dalek::Signer::sign(&verifier, canonical.as_bytes()).to_bytes());
+    let legacy_ok: bool = sqlx::query_scalar::<_, bool>(
+        "SELECT store_authenticated_receipt(\
+             $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
+             $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
+    )
+    .bind("r32-legacy")
+    .bind("auth-r32-legacy")
+    .bind(&legacy_digest)
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .bind("opacus-rdp")
+    .bind("r32-verifier")
+    .bind("pass")
+    .bind(legacy_pass_at)
+    .bind("e".repeat(64))
+    .bind(aorva_store::signing::vk_hex(&verifier.verifying_key()))
+    .bind(legacy_sig)
+    .bind(aorva_store::signing::digest_hex(canonical.as_bytes()))
+    .bind(canonical)
+    .bind(1i64)
+    .fetch_one(store.pool_ref())
+    .await
+    .expect("the legacy far-future pass is accepted by the 033-era interface");
+    assert!(legacy_ok, "the legacy acceptance succeeds");
+    store
+        .install_schema()
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    // Quarantined: the governing legacy receipt is future-dated; the gate
+    // refuses; NOTHING is deleted.
+    let eligible: bool = sqlx::query("SELECT release_check('r32-legacy', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(
+        !eligible,
+        "the legacy far-future frame must be quarantined after the upgrade"
+    );
+    let (receipts_after_upgrade,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM verification_receipt WHERE job_id = 'r32-legacy'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(
+        receipts_after_upgrade, 1,
+        "the accepted receipt is preserved"
+    );
+    // Recovery through supported interfaces: the legacy frame itself has NO
+    // supported re-settlement (the lifecycle cannot re-reserve a committed
+    // job), so the documented recovery is a FRESH RUN: a new job identity
+    // taken through the full supported chain (reserve -> verified reconcile
+    // -> authenticated receipt) that CAN publish, while the legacy frame
+    // stays quarantined with its history intact.
+    store
+        .reserve("r32-recovery", CFG_A, RES_E, RES_D)
+        .await
+        .unwrap();
+    let operator = SigningKey::from_bytes(&[0x61; 32]);
+    chain_reconcile(
+        &store,
+        operator,
+        "r32-recovery",
+        CFG_A,
+        POLICY,
+        RES_E,
+        RES_D,
+        ART_OK,
+    )
+    .await
+    .unwrap();
+    let (fresh_digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r32-recovery' AND event = 'committed' \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    assert_ne!(
+        fresh_digest, legacy_digest,
+        "the recovery run creates a FRESH evidence frame"
+    );
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r32-recovery'",
+    )
+    .fetch_one(store.pool_ref())
+    .await
+    .unwrap();
+    let (db_now,): (i64,) = sqlx::query_as("SELECT extract(epoch from clock_timestamp())::bigint")
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap();
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: auth_id.clone(),
+        delta_fixed: RES_D,
+        evidence_digest: fresh_digest.clone(),
+        epsilon_fixed: RES_E,
+        job: "r32-recovery".into(),
+        token_digest: token_digest.clone(),
+        verifier_id: "r32-verifier".into(),
+        verified_at: (db_now - 1) as u64,
+        verdict: "pass".into(),
+        version: 1,
+    };
+    let (fresh_canonical, _) = aorva_store::signing::receipt_envelope_for_test(&verifier, &payload);
+    s_record_envelope(
+        store.pool_ref(),
+        &verifier,
+        "r32-recovery",
+        &fresh_digest,
+        &auth_id,
+        &token_digest,
+        (db_now - 1) as u64,
+        &fresh_canonical,
+    )
+    .await;
+    let eligible: bool = sqlx::query("SELECT release_check('r32-recovery', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(
+        eligible,
+        "the fresh run is releasable through the supported interfaces"
+    );
+    // The legacy frame REMAINS quarantined and its history intact.
+    let legacy_eligible: bool = sqlx::query("SELECT release_check('r32-legacy', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(store.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    let (legacy_receipts,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM verification_receipt WHERE job_id = 'r32-legacy'")
+            .fetch_one(store.pool_ref())
+            .await
+            .unwrap();
+    assert!(
+        !legacy_eligible && legacy_receipts == 1,
+        "the legacy frame stays quarantined with nothing deleted"
+    );
+}
+
+async fn s_record_envelope(
+    pool: &sqlx::PgPool,
+    verifier: &SigningKey,
+    job: &str,
+    digest: &str,
+    auth_id: &str,
+    token_digest: &str,
+    verified_at: u64,
+    canonical: &str,
+) {
+    // The recovery receipt through the authenticated interface: the payload
+    // verifies under the trusted verifier key, exactly as the wrapper binds
+    // it (the same definer, same columns).
+    let payload = aorva_store::signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: auth_id.into(),
+        delta_fixed: RES_D,
+        evidence_digest: digest.into(),
+        epsilon_fixed: RES_E,
+        job: job.into(),
+        token_digest: token_digest.into(),
+        verifier_id: "r32-verifier".into(),
+        verified_at,
+        verdict: "pass".into(),
+        version: 1,
+    };
+    assert_eq!(
+        aorva_store::signing::receipt_canonical(&payload),
+        canonical,
+        "the recorded envelope is verbatim"
+    );
+    let sig = hex_encode(&ed25519_dalek::Signer::sign(verifier, canonical.as_bytes()).to_bytes());
+    let recorded: bool = sqlx::query_scalar::<_, bool>(
+        "SELECT store_authenticated_receipt(\
+             $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
+             $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
+    )
+    .bind(job)
+    .bind(auth_id)
+    .bind(digest)
+    .bind(RES_E as i64)
+    .bind(RES_D as i64)
+    .bind("opacus-rdp")
+    .bind("r32-verifier")
+    .bind("pass")
+    .bind(verified_at as i64)
+    .bind(token_digest)
+    .bind(aorva_store::signing::vk_hex(&verifier.verifying_key()))
+    .bind(sig)
+    .bind(aorva_store::signing::digest_hex(canonical.as_bytes()))
+    .bind(canonical)
+    .bind(1i64)
+    .fetch_one(pool)
+    .await
+    .expect("the recovery receipt is recorded");
+    assert!(recorded, "acceptance must succeed");
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn stale_adverse_revocation_retained_and_blocks_release() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r32-h01", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r32-h01", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r32-h01' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r32-h01'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // DATABASE-derived clock with controlled margins (R31-M02): the pass is
+    // dated 3 s ahead of the database clock; the adverse receipt 5 s behind.
+    // The only sleep is the bounded maturity wait.
+    let (db_now,): (i64,) = sqlx::query_as("SELECT extract(epoch from clock_timestamp())::bigint")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    let pass_at = (db_now + 3) as u64;
+    let adverse_at = (db_now - 5) as u64;
+    let envelope = |verdict: &str, verified_at: u64| {
+        signed_envelope_at(
+            &verifier,
+            "r32-h01",
+            &digest,
+            &auth_id,
+            &token_digest,
+            verdict,
+            verified_at,
+        )
+    };
+    s.record_signed_receipt(&envelope("pass", pass_at))
+        .await
+        .expect("a within-ceiling future-dated pass is admitted");
+    let err = s
+        .record_signed_receipt(&envelope("revoked", adverse_at))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("stale receipt"),
+        "the older-dated adverse receipt must be refused stale, got {err:?}"
+    );
+    // The refusal's durable side effect (policy S7, migration 036): the
+    // SAME authenticated envelope is journaled under its receipt hash.
+    let (j_hash, j_verdict): (String, String) = sqlx::query_as(
+        "SELECT receipt_hash, verdict FROM verification_adverse_journal WHERE job_id = 'r32-h01'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .expect("the refused adverse receipt must be durably retained");
+    assert_eq!(
+        j_verdict, "revoked",
+        "the retained objection is the adverse receipt"
+    );
+    assert!(
+        !j_hash.is_empty(),
+        "the retained row carries the envelope's receipt hash"
+    );
+    let (accepted_hashes,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM verification_receipt WHERE job_id = 'r32-h01' AND verdict = 'revoked'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        accepted_hashes, 0,
+        "no revocation is accepted: only retained"
+    );
+    // The bounded maturity wait: after it, the pass has matured - but the
+    // verifier's retained objection keeps the frame release-blocked
+    // (immediate, durable, fail-closed).
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let eligible: bool = sqlx::query("SELECT release_check('r32-h01', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(
+        !eligible,
+        "after maturity the frame must stay release-blocked while the verifier's retained adverse objection stands"
+    );
+    // Legitimate recovery through the SUPPORTED interface (policy S7): the
+    // verifier's own later-accepted receipt - same key, higher frame
+    // sequence - supersedes the objection.
+    s.record_signed_receipt(&envelope("revoked", pass_at))
+        .await
+        .expect("the verifier's re-issued adverse receipt (strictly newer) is accepted");
+    let (pick,): (String,) = sqlx::query_as("SELECT verdict FROM authoritative_receipt('r32-h01')")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(pick, "revoked", "the re-issued adverse evidence governs");
+    let eligible: bool = sqlx::query("SELECT release_check('r32-h01', $1, $2, $3) AS ok")
+        .bind(ART_OK)
+        .bind(CFG_A)
+        .bind(POLICY)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap()
+        .get("ok");
+    assert!(
+        !eligible,
+        "the accepted adverse verdict keeps the gate closed"
+    );
+}
+
 /// R30-H02 / migration 035 (policy S6, evidence maturity): a receipt
 /// authorises a release only FROM its own verification date onward; the
 /// R30-H02 skew window (pass at now+120) is refused at the gate, and the
@@ -4365,8 +4919,9 @@ async fn effective_verdict_is_conservative_and_shared() {
         .unwrap()
         .get("ok");
     assert!(!eligible, "the gate must share the conservative pick");
-    // O3 recovery: a STRICTLY newer pass re-opens the frame.
-    s.record_signed_receipt(&envelope("pass", now + 1))
+    // O3 recovery: a STRICTLY newer pass re-verifies the frame. The date
+    // margin is large enough that the test cannot outlive it (R31-M02).
+    s.record_signed_receipt(&envelope("pass", now + 120))
         .await
         .unwrap();
     let (pick,): (String,) =

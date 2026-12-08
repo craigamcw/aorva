@@ -79,12 +79,15 @@ gate now agree on it — but never changes the acceptance event count.
 
 ## S5. Limitations recorded with the policy
 
-- A pre-034 frame whose max verified_at is beyond the ceiling keeps that
-  history (migrations are forward-only); new receipts in that frame must carry
-  timestamps at-or-after it, which now has a BOUNDED remaining lifetime
-  (the frame un-bricks when the clock reaches its max). The policy documents
-  this as the residual, and the ordering makes the eventual recovery
-  deterministic.
+- [REVIEWED-BY-S6/S7] A pre-034 frame whose max verified_at is beyond the
+  ceiling keeps that history (migrations are forward-only); new receipts in
+  that frame must carry timestamps at-or-after it, which now has a BOUNDED
+  remaining lifetime for POST-034-accepted receipts and is UNBOUNDED for
+  legacy frames; S6's maturity clause makes the legacy frame QUARANTINED
+  (release-blocked, nothing deleted) and S7 records the supported recovery:
+  a FRESH RUN through the full service chain (the lifecycle cannot
+  re-reserve a committed job). The wording here predates S6/S7 for the
+  legacy case and is superseded by them
 - Cross-frame effects are out of scope by S1; the release gate's other
   predicates (artifact/config/policy binding) do the cross-artifact pinning.
 - The verifier's key remains the trust root for verdicts; acceptance ordering
@@ -135,3 +138,70 @@ guarantees. The decision, effective from migration 035:
   removed: a revocation stamped before the govern receipt's date is refused
   and must be re-issued with a date at-or-after it. The manuscript must
   state this as revocation latency, not immediate revocation.
+
+## S7. Review-32 policy: retained-refusal semantics for authenticated stale adverse evidence (R31-H01)
+
+The reproduction (review 31): a within-ceiling future-dated PASS matures and
+release re-opens, while the verifier's current-dated adverse receipt — refused
+by frame monotonicity — was DISCARDED. The timestamp-ordered accepted-evidence
+guarantee is correct for the ACCEPTED frame but loses the verifier's adverse
+intent. The decision, from migration 036:
+
+- RETAINED REFUSALS (the protocol decision): when the Rust admission boundary
+  refuses a SIGNATURE-VERIFIED adverse receipt (verdict `fail` or `revoked`)
+  for the stale-receipt reason, the SAME authenticated envelope is durably
+  retained by a forward-only definer (`retain_refused_receipt`) into
+  `verification_adverse_journal`: receipt hash (unique, primary key),
+  frame identity, verifier key, verdict, the full canonical bytes, the
+  signature, the receipt's own date, the retention time and the frame's
+  maximum accepted sequence at retention. The caller still receives the
+  original stale-refusal error verbatim; retention is a durability side
+  effect, not a second decision.
+- RELEASE GATE (immediate enforcement): `release_check` additionally refuses
+  while the frame has an UNSUPERSEDED retained refusal. The block is
+  immediate at submission time, durable, and fail-closed: no retry timer, no
+  deletion, no timeout lifts it.
+- TRUST: only Rust-verified adverses are retained (the envelope signature is
+  verified against the trusted verifier key in configuration BEFORE the SQL
+  definer is consulted); the SQL boundary never retains unverified rows, so
+  a third party cannot poison the journal. A foreign-verifier journal row
+  (a key absent from the accepted frame) is retained for audit but does NOT
+  block: only an objection from an ESTABLISHED frame verifier governs.
+- REPLAY RESISTANCE: retention is keyed by the receipt hash; an identical
+  replay of already-retained bytes is a no-op duplicate. Distinct
+  re-signatures (distinct hashes) retain separately, each still unsuperseded
+  until the verifier's own later-accepted receipt answers them.
+- SUPERSESSION (legitimate recovery, same supported interface): a retained
+  refusal stops blocking when the frame LATER ACCEPTS a receipt signed by
+  the SAME verifier key with a sequence beyond the frame's maximum at
+  retention — i.e. the verifier's own later statement re-verifies (or
+  re-confirms) the frame after its earlier stale-dated objection. The
+  journal row is NEVER deleted (history, audit, and the transparency
+  argument; only its blocking effect is superseded). This is the supported
+  recovery interface: the verifier resubmits through `record_signed_receipt`
+  once its own clock has caught up; NO administrative path exists or is
+  needed.
+- WHAT REMAINS TIMESTAMP-ORDERED: the accepted frame (admission
+  monotonicity and the ceiling are unchanged). Retention adds an
+  out-of-band fail-closed layer: adverse intent is enforced from its
+  submission time even though its STAMP is stale. The two mechanisms are
+  deliberately distinct and documented as such.
+- TRADE-OFFS STATED (per the directive, before implementation):
+  - Immediate adverse-evidence enforcement IS achieved without changing the
+    signed receipt wire protocol (the retained row is the verbatim
+    authenticated envelope; no new fields, no new signatures, no
+    re-issuance requirement).
+  - Residual 1 (false-positive blocking): a verifier that habitually stamps
+    stale-dated adverses blocks its own frames until it resubmits with a
+    date the admission accepts. This is fail-closed by design; the remedy is
+    a supported retry, not operator intervention.
+  - Residual 2 (verifier-key governance): revoking or rotating a verifier
+    key does not by itself unblock retained objections (the blocker is the
+    verifier's own later receipt). Rotation procedures must include a
+    closing receipt; documented, not invented here.
+  - Residual 3 (multi-verifier frames): only vks established in the accepted
+    frame block; a new verifier's first stale objection is audit-only. A
+    frame's verifier set is exactly its accepted receipts' keys.
+- Legacy frames (R31-M03): quarantine wording stands (S6); the RECOVERY
+  demonstration through supported interfaces is delivered as a regression
+  (legacy snapshot + the modern service path).

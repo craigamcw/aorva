@@ -30,3 +30,11 @@ both detected by their named properties:
 Abstract reachable states, transitions, states with frozen domain:
 1363376 7885536 408256
 Mutation battery detected: 18/18
+
+review 32: the main model is unchanged in scope (its TEMPORAL exclusion is
+stated in the docstring); the focused TEMPORAL model
+(proofs/check_temporal_model.py) is the time-dimension verification:
+31728 31727 (states, transitions)
+Temporal mutation battery detected: 5/5 (TA1 journal-blind gate, TA2
+maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
+TA5 foreign blocking)

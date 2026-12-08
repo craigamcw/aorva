@@ -23,6 +23,7 @@ if ! git diff --quiet "$review29" HEAD -- \
   ':(exclude)benchmarks/publication_boundary/**' \
   ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
   ':(exclude)storage/migrations/035_review30_receipt_selection_and_currency.sql' \
+  ':(exclude)storage/migrations/036_review32_retained_stale_adverse.sql' \
   ':(exclude)storage/schema.sql' \
   ':(exclude)crates/aorva-store/src/lib.rs' \
   ':(exclude)crates/aorva-store/tests/store.rs' \
@@ -31,6 +32,9 @@ if ! git diff --quiet "$review29" HEAD -- \
   ':(exclude)docs/FORMAL_REFINEMENT.md' \
   ':(exclude)research/review29/**' \
   ':(exclude)research/review30/**' \
+  ':(exclude)research/review32/**' \
+  ':(exclude)proofs/check_temporal_model.py' \
+  ':(exclude)research/review29/REVOCATION_POLICY.md' \
   ':(exclude)README.md' \
   ':(exclude)docs/RESEARCH_EVIDENCE_MATRIX.md' \
   ':(exclude)examples/private-training/run_binding_pipeline.py'; then

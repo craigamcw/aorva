@@ -226,6 +226,26 @@ SET search_path = pg_catalog, public, pg_temp AS $$
     -- release only FROM its own verification date onward (fail-closed
     -- while the governing receipt is future-dated).
     AND l.verified_at <= clock_timestamp()
+    -- Review 32 (036, policy S7): an UNSUPERSEDED retained adverse refusal
+    -- by an ESTABLISHED frame verifier blocks release until the verifier's
+    -- own later-accepted receipt (same key, higher frame sequence) answers
+    -- it. Journal rows are never deleted.
+    AND NOT EXISTS (
+      SELECT 1 FROM public.verification_adverse_journal j
+       WHERE j.job_id = release_check.job
+         AND j.evidence_digest = (SELECT evidence_digest FROM committed)
+         AND j.verdict IN ('fail', 'revoked')
+         AND j.verifier_vk IN (
+           SELECT DISTINCT r2.verifier_vk
+             FROM public.verification_receipt r2
+            WHERE r2.job_id = release_check.job
+              AND r2.evidence_digest = (SELECT evidence_digest FROM committed))
+         AND NOT EXISTS (
+           SELECT 1 FROM public.verification_receipt r3
+            WHERE r3.job_id = j.job_id
+              AND r3.evidence_digest = j.evidence_digest
+              AND r3.verifier_vk = j.verifier_vk
+              AND r3.seq > j.frame_max_seq_at_retention))
     AND NOT EXISTS (
       SELECT 1 FROM public.verification_receipt r
        WHERE r.job_id = release_check.job
@@ -280,3 +300,52 @@ SET search_path = pg_catalog, public, pg_temp AS $$
 $$;
 
 -- The store's reconcile implementation reads authoritative state (read-only)
+
+-- Review 32 (036, policy S7): the journal of signature-verified adverse
+-- receipts the frame's monotonicity REFUSED. Append-only; written ONLY by
+-- the Rust admission boundary after its signature verification (third
+-- parties cannot poison it); retention keyed by receipt hash (replay
+-- resistant); supersession is a later-accepted same-frame receipt by the
+-- SAME verifier key with a sequence beyond the frame's maximum at
+-- retention.
+CREATE TABLE verification_adverse_journal (
+  receipt_hash text PRIMARY KEY CHECK (receipt_hash ~ '^[0-9a-f]{64}$'),
+  job_id text NOT NULL,
+  evidence_digest text NOT NULL CHECK (evidence_digest ~ '^[0-9a-f]{64}$'),
+  verifier_vk text NOT NULL CHECK (verifier_vk ~ '^[0-9a-f]{64}$'),
+  verdict text NOT NULL CHECK (verdict IN ('fail', 'revoked')),
+  receipt_canonical text NOT NULL,
+  receipt_sig text NOT NULL CHECK (receipt_sig ~ '^[0-9a-f]{128}$'),
+  verified_at timestamptz NOT NULL,
+  frame_max_seq_at_retention bigint NOT NULL,
+  retained_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON verification_adverse_journal FROM PUBLIC;
+GRANT SELECT ON verification_adverse_journal TO aorva_verify;
+ALTER TABLE verification_adverse_journal OWNER TO aorva_owner;
+CREATE FUNCTION retain_refused_receipt(
+  job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric,
+  p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint,
+  p_token_digest text, p_verifier_vk text, p_receipt_sig text,
+  p_receipt_hash text, p_receipt_canonical text, p_protocol_version bigint)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER OWNER aorva_owner
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF p_verdict NOT IN ('fail', 'revoked') THEN
+    RAISE EXCEPTION 'only adverse receipts are retained';
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('aorva_receipt:' || job || ':' || p_digest, 0));
+  INSERT INTO verification_adverse_journal (
+    receipt_hash, job_id, evidence_digest, verifier_vk, verdict,
+    receipt_canonical, receipt_sig, verified_at,
+    frame_max_seq_at_retention)
+  VALUES (
+    p_receipt_hash, job, p_digest, p_verifier_vk, p_verdict,
+    p_receipt_canonical, p_receipt_sig, to_timestamp(p_verified_at),
+    COALESCE((SELECT MAX(seq) FROM public.verification_receipt
+      WHERE job_id = job AND evidence_digest = p_digest), 0))
+  ON CONFLICT (receipt_hash) DO NOTHING;
+  RETURN true;
+END;
+$$;

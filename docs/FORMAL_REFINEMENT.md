@@ -233,3 +233,41 @@ per-workload single artifact dimension.
   repeat permit issuance (the S11 SQL property) or the permit's receipt-hash
   binding (F14-B newer-PASS invalidation); both are implemented and tested
   at the SQL boundary and documented in benchmarks/publication_boundary.
+  Review 32 adds the temporal-scope statement: the main model verifies at a
+  single logical instant; admission skew, evidence maturity, time
+  progression and retained-refusal semantics are NOT claimable from it and
+  are verified by the SEPARATE focused temporal model
+  proofs/check_temporal_model.py (an independent oracle and a 5/5 mutant
+  battery over maturity, retention, replay resistance, verifier-key
+  supersession and the foreign-verifier rule).
+
+## Review 32: temporal revocation (policy S7) and the focused temporal model
+
+The R31-H01 gap: a verifier's stale-dated adverse receipt was discarded by
+frame monotonicity, so a future-dated pass matured into releasability and a
+mature pass outranked an older-dated adverse. The policy decision (S7,
+written before the protocol change): immediate adverse-evidence enforcement
+WITHOUT changing the signed receipt wire protocol, via retained refusals -
+the Rust admission boundary durably journals the verbatim authenticated
+envelope of any signature-verified adverse receipt refused for the stale
+reason (append-only; keyed by receipt hash; replay-resistant; written after
+signature verification, so third parties cannot poison it), and
+release_check (migration 036) refuses while an UNSUPERSEDED retained refusal
+by an ESTABLISHED frame verifier stands. Supersession: the verifier's own
+later-accepted receipt (same key, higher frame sequence) - the supported
+recovery interface. Trade-offs recorded in S7 (habitually-stale verifiers
+block their own frames until they resubmit; verifier-key rotation needs a
+closing receipt; multi-verifier frames govern through their established
+verifier set).
+
+Formal verification: the temporal dimension (skew, maturity, retention,
+supersession, foreign-verifier rule, replay resistance) is covered by the
+SEPARATE focused model (31728 states, 5/5 mutants: TA1 journal-blind gate,
+TA2 maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
+TA5 foreign blocking); the main model's verified scope explicitly excludes
+temporal maturity. Legacy frames (R31-M03): the regression
+legacy_frame_quarantined_then_recovered_via_supported_interfaces
+demonstrates the 033-upgrade quarantine (nothing deleted) and the
+supported recovery (a fresh run through the full service chain); the
+lifecycle has NO supported re-settlement of a committed job, and the
+original legacy frame remains quarantined.

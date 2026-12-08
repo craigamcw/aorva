@@ -72,6 +72,13 @@ transition (actual preconditions and postconditions asserted):
      blocks any not-yet-egressed artifact and cannot undo an egress that
      already happened.
 
+  TEMPORAL SCOPE (review 32, R31-M01): this model verifies at a single
+  logical instant with a fixed clock; it does NOT represent admission skew,
+  evidence maturity, time progression, or retained-refusal (journal)
+  semantics, and makes NO temporal-maturity claim. Those properties are
+  verified by the separate focused temporal model at
+  proofs/check_temporal_model.py (its own oracle + 5 mutants).
+
   Model-to-SQL correspondence scope (review 30, explicit): the model's
   publication dimension tracks ONE publication lifecycle per workload -
   one permit at a time, consumed by its delivery. Bounded REPEAT permit
@@ -1171,7 +1178,9 @@ def invariants(state, indep):
     # R30-H04/M02: every WORKLOAD is covered (range(JOBS), never a literal
     # prefix) and the release-eligibility gate is independently specified:
     # the mechanism's eligible() must equal the oracle-side spec_eligible()
-    # in every reachable state for every binding variant.
+    # for every workload AND every supported binding variant (review 32
+    # R31-L02: the comparison covers BINDINGS explicitly, not just the
+    # default binding).
     for j in range(JOBS):
         mine = effective_verdict(receipts, j)
         oracle = spec_effective_verdict(receipts, j)
@@ -1179,10 +1188,11 @@ def invariants(state, indep):
             "the mechanism's effective verdict diverged from the "
             f"specification oracle (job {j}): {mine} vs {oracle}"
         )
-        assert eligible(state, j) == spec_eligible(state, j), (
-            f"the mechanism's release eligibility diverged from the "
-            f"specification oracle (job {j})"
-        )
+        for binding in BINDINGS:
+            assert eligible(state, j, binding) == spec_eligible(state, j, binding), (
+                f"the mechanism's release eligibility diverged from the "
+                f"specification oracle (job {j}, binding {binding})"
+            )
         frame = [r for r in receipts if r[0] == j]
         adverse = [r[2] for r in frame if r[1] in ("fail", "revoked")]
         passing = [r[2] for r in frame if r[1] == "pass"]
