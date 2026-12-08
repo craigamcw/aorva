@@ -1,0 +1,261 @@
+{
+ "A1/C00a": {
+  "classification": "invariant_preserved",
+  "confirmed_disclosure_count": 1,
+  "disclosure_count": 1,
+  "e_o_sum": 1,
+  "permits_consumed": 1,
+  "receiver_bytes": 64
+ },
+ "A1/C00b": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A1/C01": {
+  "charged_vs_executed_delta_d": -5000000000000,
+  "charged_vs_executed_delta_e": -7000000000,
+  "classification": "expected_violation",
+  "held_residue_e": 7000000000,
+  "note": "without conservative settlement the ambiguous path charges the untrusted LOW claim: spent < executed (undercharging) and held residue is stranded"
+ },
+ "A1/C02": {
+  "classification": "invariant_preserved",
+  "e_o_sum": 1,
+  "ledger_events_for_receipt": 0,
+  "outstanding_obligations": 1
+ },
+ "A1/C03": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A1/C04": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "eligible_after": false,
+  "journal_count": 1,
+  "permits_consumed": 0,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A1/C05": {
+  "classification": "invariant_preserved",
+  "eligible_after": true,
+  "journal_count": 1,
+  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
+ },
+ "A2/C00a": {
+  "classification": "invariant_preserved",
+  "confirmed_disclosure_count": 1,
+  "disclosure_count": 1,
+  "e_o_sum": 1,
+  "permits_consumed": 1,
+  "receiver_bytes": 64
+ },
+ "A2/C00b": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A2/C01": {
+  "charged_vs_executed_delta_d": 0,
+  "charged_vs_executed_delta_e": 0,
+  "classification": "invariant_preserved",
+  "held_residue_e": 0
+ },
+ "A2/C02": {
+  "classification": "expected_violation",
+  "e_o_sum": 0,
+  "ledger_events_for_receipt": 0,
+  "note": "without the atomic obligation, an interrupted delivery leaves the accepted receipt with NO outstanding obligation: E_L+O_L=1 broken",
+  "outstanding_obligations": 0
+ },
+ "A2/C03": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A2/C04": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "eligible_after": false,
+  "journal_count": 1,
+  "permits_consumed": 0,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A2/C05": {
+  "classification": "invariant_preserved",
+  "eligible_after": true,
+  "journal_count": 1,
+  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
+ },
+ "A3/C00a": {
+  "classification": "invariant_preserved",
+  "confirmed_disclosure_count": 1,
+  "disclosure_count": 1,
+  "e_o_sum": 1,
+  "permits_consumed": 1,
+  "receiver_bytes": 64
+ },
+ "A3/C00b": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A3/C01": {
+  "charged_vs_executed_delta_d": 0,
+  "charged_vs_executed_delta_e": 0,
+  "classification": "invariant_preserved",
+  "held_residue_e": 0
+ },
+ "A3/C02": {
+  "classification": "invariant_preserved",
+  "e_o_sum": 1,
+  "ledger_events_for_receipt": 0,
+  "outstanding_obligations": 1
+ },
+ "A3/C03": {
+  "classification": "expected_violation",
+  "disclosure_count": 1,
+  "note": "without the disclosure-point re-check the frozen domain still discloses: bytes leave controlled storage after a freeze",
+  "permits_consumed": 1,
+  "receiver_bytes": 64,
+  "refusal_expected": false
+ },
+ "A3/C04": {
+  "classification": "expected_violation",
+  "disclosure_count": 1,
+  "eligible_after": false,
+  "journal_count": 1,
+  "note": "A3 keeps retention but removed the egress re-check: the frozen/blocked gate is not re-asked at egress, so the disclosure proceeds",
+  "permits_consumed": 1,
+  "receiver_bytes": 64,
+  "refusal_expected": false
+ },
+ "A3/C05": {
+  "classification": "invariant_preserved",
+  "eligible_after": true,
+  "journal_count": 1,
+  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
+ },
+ "A4/C00a": {
+  "classification": "invariant_preserved",
+  "confirmed_disclosure_count": 1,
+  "disclosure_count": 1,
+  "e_o_sum": 1,
+  "permits_consumed": 1,
+  "receiver_bytes": 64
+ },
+ "A4/C00b": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A4/C01": {
+  "charged_vs_executed_delta_d": 0,
+  "charged_vs_executed_delta_e": 0,
+  "classification": "invariant_preserved",
+  "held_residue_e": 0
+ },
+ "A4/C02": {
+  "classification": "invariant_preserved",
+  "e_o_sum": 1,
+  "ledger_events_for_receipt": 0,
+  "outstanding_obligations": 1
+ },
+ "A4/C03": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "A4/C04": {
+  "classification": "expected_violation",
+  "disclosure_count": 1,
+  "eligible_after": true,
+  "journal_count": 0,
+  "note": "without retained refusals the stale adverse is discarded: eligibility passes and the bytes leave",
+  "permits_consumed": 1,
+  "receiver_bytes": 64,
+  "refusal_expected": false
+ },
+ "A4/C05": {
+  "classification": "observed_limitation",
+  "eligible_after": true,
+  "journal_count": 0,
+  "note": "A4 documented limitation: the objection was LOST at refusal (not superseded); recovery 'succeeds' vacuously and the duplicate replay re-raises stale - no resurrection is possible because no history was retained"
+ },
+ "FULL/C00a": {
+  "classification": "invariant_preserved",
+  "confirmed_disclosure_count": 1,
+  "disclosure_count": 1,
+  "e_o_sum": 1,
+  "permits_consumed": 1,
+  "receiver_bytes": 64
+ },
+ "FULL/C00b": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "FULL/C01": {
+  "charged_vs_executed_delta_d": 0,
+  "charged_vs_executed_delta_e": 0,
+  "classification": "invariant_preserved",
+  "held_residue_e": 0
+ },
+ "FULL/C02": {
+  "classification": "invariant_preserved",
+  "e_o_sum": 1,
+  "ledger_events_for_receipt": 0,
+  "outstanding_obligations": 1
+ },
+ "FULL/C03": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
+  "permits_consumed": 1,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "FULL/C04": {
+  "classification": "invariant_preserved",
+  "disclosure_count": 0,
+  "eligible_after": false,
+  "journal_count": 1,
+  "permits_consumed": 0,
+  "receiver_bytes": 0,
+  "refusal_expected": true
+ },
+ "FULL/C05": {
+  "classification": "invariant_preserved",
+  "eligible_after": true,
+  "journal_count": 1,
+  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
+ }
+}

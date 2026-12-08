@@ -13,6 +13,13 @@ sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
+[features]
+# Research-only test gate for the comparative failure-resilience ablation
+# harness (research/comparative). NEVER a production configuration option:
+# the ablation overlays live in research/comparative/ablations/ and are
+# applied by the harness ONLY to disposable, registered fixture databases.
+comparative = []
+
 [dev-dependencies]
 proptest = "1"
 libc = "0.2"
