@@ -36,10 +36,12 @@ BEGIN
   next_state:='uncertain';
  ELSIF action='charge_uncertain' AND w.state='uncertain' THEN
   -- A1: charge the worker's RECORDED CLAIM from the uncertain transition.
-  SELECT reported_e, reported_d INTO v_claim_e, v_claim_d
-    FROM public.accounting_event
-   WHERE job_id = job AND event = 'uncertain'
-   ORDER BY seq DESC LIMIT 1;
+  -- Qualified: the definer's PARAMETERS are named reported_e/reported_d
+  -- (the pitfall: an unqualified reference would be ambiguous).
+  SELECT a.reported_e, a.reported_d INTO v_claim_e, v_claim_d
+    FROM public.accounting_event a
+   WHERE a.job_id = job AND a.event = 'uncertain'
+   ORDER BY a.seq DESC LIMIT 1;
   next_state:='charged_uncertain';
   UPDATE public.privacy_domain SET
     held_e = held_e - COALESCE(v_claim_e, 0),

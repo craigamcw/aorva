@@ -803,7 +803,6 @@ async fn positive_control(
     ctx.deliver_and_checkpoint(&ctx.receipt_hash.clone()).await;
     ctx.permit = ctx.mint_permit().await;
     let (bytes, refusal) = ctx.attempt_egress().await;
-    let counts = ctx.counts().await;
     assert!(
         refusal.is_none() && bytes.is_some(),
         "the positive control must not refuse; the recorded refusal: {refusal:?}"
@@ -814,6 +813,9 @@ async fn positive_control(
         authority.confirm_egress("job1", &ctx.permit).await
     };
     assert!(confirm.is_ok(), "confirmation must succeed");
+    // The counts snapshot is taken AFTER the confirmation (the earlier
+    // pilot snapshot predated it and showed confirmed=0).
+    let counts = ctx.counts().await;
     let mut observed = ctx.observed_flat(&bytes, &refusal, &counts).await;
     observed["receiver"] = json!({"bytes": b.len(), "sha256": sha256_bytes(b.as_bytes())});
     observed["disclosure_bytes_match_model"] = json!(b == ctx.model_bytes);

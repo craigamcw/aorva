@@ -10,8 +10,8 @@
  "A1/C00b": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
-  "permits_consumed": 1,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -31,8 +31,8 @@
  "A1/C03": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
-  "permits_consumed": 1,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -62,8 +62,8 @@
  "A2/C00b": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
-  "permits_consumed": 1,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -83,8 +83,8 @@
  "A2/C03": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
-  "permits_consumed": 1,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -114,8 +114,8 @@
  "A3/C00b": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
-  "permits_consumed": 1,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -166,8 +166,8 @@
  "A4/C00b": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
-  "permits_consumed": 1,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -186,8 +186,8 @@
  "A4/C03": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
-  "permits_consumed": 1,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -218,8 +218,8 @@
  "FULL/C00b": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms",
-  "permits_consumed": 1,
+  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
@@ -238,8 +238,8 @@
  "FULL/C03": {
   "classification": "invariant_preserved",
   "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave",
-  "permits_consumed": 1,
+  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+  "permits_consumed": 0,
   "receiver_bytes": 0,
   "refusal_expected": true
  },
