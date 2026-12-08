@@ -39,9 +39,11 @@ mechanism clause maps to an implementation clause:
   - the retained-refusal consult     == release_check's journal clause
     (verification_adverse_journal EXISTS with supersession via
     frame_max_seq_at_retention, migration 036/policy S7)
-  - the stale-adverse retention      == the admission boundary's
-    savepoint/retention definer flow (migration 037/review 33): the
-    journal is appended on a stale refusal of a VERIFIED adverse receipt
+  - the stale-adverse retention      == migration 038's consolidated
+    authoritative admission (admit_signed_receipt): a stale refusal of a
+    VERIFIED adverse receipt RETAINS within the same continuously-locked
+    decision (no savepoint; review 36 correction - the pre-038 flow text
+    referenced the retired savepoint mechanism)
   - the established-verifier scope   == 036's verifier binding: only a
     verifier that holds an accepted receipt of the frame can answer its
     own objection
@@ -50,6 +52,20 @@ frame's digest authority (the 037 committed-event and workload-binding
 predicates) and the trust-root signature verification in the Rust
 boundary, which together make a foreign-key retention unreachable
 through any supported interface.
+
+REMAINING BOUNDED ABSTRACTIONS (review 36). Replay identity in this
+model is keyed on the receipt's (verdict, ts, verifier key); the
+implementation's journal keys by the VERBATIM receipt hash with
+structured duplicate outcomes (038's retained_duplicate) - coarser and
+finer at once in abstraction terms: the model's key is a projection
+(same-key same-timestamp replays ARE the identity across both), and
+hash-collision identity is outside the temporal slice (the hash is
+SHA-256 over the canonical bytes). Both accepted and retained histories
+are BOUNDED (MAX_ACCEPTED = 3, MAX_JOURNAL = 2): bounded-model-checking
+censors the retention assertion at the journal bound, and every claim
+here is under those bounds. The model assumes complete committed
+operations; it does not prove PostgreSQL transaction atomicity (see the
+scope assumption below).
 
 Modelled fault sites (mutants) and their named properties:
   TA1 the gate ignores the journal   -> "the gate diverged from the

@@ -20,6 +20,14 @@ Five independent state dimensions, as of review 15 (the publication dimension re
      in-reservation bounds - it need NOT be settled; auth_id binds at start
      (007), so the faithful precondition is the post-start states
      running / uncertain / committed / charged_uncertain.
+     SCOPE NARROWED BY MIGRATION 038 (review 36): from 038 the SQL layer also
+     requires the COMMITTED authoritative frame (the settled accounting
+     event), so post-038 admission is settled-only. This model KEEPS the
+     pre-038 abstract allowance and deliberately does NOT represent 038's
+     committed-frame requirement: the ordering properties verified here
+     (caps, ceiling, monotonicity, lifecycle) are unaffected, and the SQL
+     enforcement is exercised by the 038 admission regressions ("not an
+     authoritative frame"). No full SQL refinement is claimed.
   3. Ledger delivery: per accepted receipt, pending / in_flight /
      committed. pending and in_flight both count as the outstanding
      obligation O_L(r), so E_L(r) + O_L(r) = 1 continuously, including

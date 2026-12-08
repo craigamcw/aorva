@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 38,
+        versions_after, 39,
         "re-running install_schema must be a no-op"
     );
 
@@ -1781,7 +1781,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 38, "each migration must be recorded exactly once");
+    assert_eq!(rows, 39, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2711,7 +2711,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 38,
+            n, 39,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2720,7 +2720,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 38,
+            checksums, 39,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2811,13 +2811,24 @@ async fn privileged_functions_keep_catalog_security_invariants() {
             &["aorva_app", "aorva_verify"],
         ),
         (
+            // Review 36 (migration 039): the legacy admission definer is
+            // internal-only from 039 (its restricted-role EXECUTE is
+            // revoked - owner-only, the empty runtime expectation below);
+            // the supported entry point is admit_signed_receipt.
             "store_authenticated_receipt",
             "job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric, p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint, p_token_digest text, p_verifier_vk text, p_receipt_sig text, p_receipt_hash text, p_receipt_canonical text, p_protocol_version bigint",
-            &["aorva_verify"],
+            &[],
         ),
         (
             "append_receipt_ledger_event",
             "p_ledger text, p_receipt_hash text, p_leaf_payload text, p_event_canonical text",
+            &["aorva_verify"],
+        ),
+        (
+            // The unified authoritative admission (migration 038): the
+            // restricted verifier boundary's ONLY receipt entry point.
+            "admit_signed_receipt",
+            "job text, p_auth_id text, p_digest text, p_eps numeric, p_delta numeric, p_accountant text, p_verifier text, p_verdict text, p_verified_at bigint, p_token_digest text, p_verifier_vk text, p_receipt_sig text, p_receipt_hash text, p_receipt_canonical text, p_protocol_version bigint",
             &["aorva_verify"],
         ),
     ];
@@ -3207,7 +3218,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 38,
+        n, 39,
         "the populated v20 database reaches the current history"
     );
 
@@ -4744,6 +4755,178 @@ async fn sql_admission_refuses_invalid_versions_bounds_and_nonstale_journal_requ
             .contains("receipt bound outside the reservation"),
         "expected the reservation-bound refusal, got {oversized:?}"
     );
+}
+
+// ==================== review 36: legacy admission authority ==================
+
+/// R35-M01 (migration 039): the LEGACY admission definer
+/// (store_authenticated_receipt, an inheritance from 034's grant) loses its
+/// restricted-role EXECUTE: aorva_verify can reach ONLY the unified 038
+/// boundary, so legacy receipt admission cannot bypass retained-adverse
+/// handling - the reachable entry point (admit_signed_receipt) retains and
+/// is demonstrated doing so as the restricted role.
+#[tokio::test]
+async fn restricted_role_cannot_reach_legacy_admission() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let (_db, s, operator, verifier) = fresh_db(&admin, 60_000_000_000, 50_000_000_000_000).await;
+    s.reserve("r36-a", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator, "r36-a", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (digest,): (String,) = sqlx::query_as(
+        "SELECT evidence_digest FROM accounting_event WHERE job_id = 'r36-a' AND event = 'committed'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let (auth_id, token_digest): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(auth_id, ''), COALESCE(token_digest, '') FROM workload WHERE id='r36-a'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    // Seed a mature pass (admin path; then every check runs as the
+    // RESTRICTED role within its transaction).
+    let now = stdx_now();
+    s.record_signed_receipt(&signed_envelope_at(
+        &verifier,
+        "r36-a",
+        &digest,
+        &auth_id,
+        &token_digest,
+        "pass",
+        now,
+    ))
+    .await
+    .unwrap();
+    let stale_revocation = signed_envelope_at(
+        &verifier,
+        "r36-a",
+        &digest,
+        &auth_id,
+        &token_digest,
+        "revoked",
+        now - 30,
+    );
+    let (_, _, stale_hash) = envelope_identity(&stale_revocation, &verifier);
+    // The restricted role's probes: each denied call ABORTS its transaction
+    // (PostgreSQL semantics), so every probe runs on its OWN transaction.
+    // 1. The LEGACY admission definer is NOT callable by the restricted role.
+    {
+        let mut tx = s.pool_ref().begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE aorva_verify")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let legacy: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT store_authenticated_receipt(\
+                 'r36-a',$1,$2,1::numeric,1::numeric,'opacus-rdp','v','revoked',\
+                 1::bigint,$3,'\
+                 1111111111111111111111111111111111111111111111111111111111111111',\
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',\
+                 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',\
+                 'x',1::bigint)",
+        )
+        .bind(&auth_id)
+        .bind(&digest)
+        .bind(&token_digest)
+        .fetch_one(&mut *tx)
+        .await;
+        let legacy_err = legacy.expect_err(
+            "the legacy admission definer must not be reachable by the restricted role",
+        );
+        assert!(
+            legacy_err
+                .to_string()
+                .contains("permission denied for function store_authenticated_receipt"),
+            "expected the legacy permission denial, got {legacy_err:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    // 2. The journal-insertion definer is internal-only (038/036): also
+    //    unreachable, so no retained-adverse handling can be bypassed.
+    {
+        let mut tx = s.pool_ref().begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE aorva_verify")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let journal_writer: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT retain_refused_receipt(\
+                 'r36-a',$1,$2,1::numeric,1::numeric,'opacus-rdp','v','revoked',\
+                 1::bigint,$3,'\
+                 1111111111111111111111111111111111111111111111111111111111111111',\
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',\
+                 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',\
+                 'x',1::bigint)",
+        )
+        .bind(&auth_id)
+        .bind(&digest)
+        .bind(&token_digest)
+        .fetch_one(&mut *tx)
+        .await;
+        let journal_err = journal_writer.expect_err(
+            "the journal-insertion definer must not be reachable by the restricted role",
+        );
+        assert!(
+            journal_err
+                .to_string()
+                .contains("permission denied for function retain_refused_receipt"),
+            "expected the journal-writer permission denial, got {journal_err:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    // 3. The SUPPORTED unified definer IS reachable and it RETAINS the stale
+    //    adverse receipt (as the restricted role): no bypass of retained-
+    //    adverse handling exists through any restricted-callable entry.
+    {
+        let mut tx = s.pool_ref().begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE aorva_verify")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let retained: String = sqlx::query_scalar(
+            "SELECT admit_signed_receipt('r36-a',$1,$2,$3::numeric,$4::numeric,'opacus-rdp','v','revoked',$5::bigint,$6,$7,$8,$9,$10,1::bigint)",
+        )
+        .bind(&auth_id)
+        .bind(&digest)
+        .bind(RES_E as i64)
+        .bind(RES_D as i64)
+        .bind(now as i64 - 30)
+        .bind(&token_digest)
+        .bind(aorva_store::signing::vk_hex(&verifier.verifying_key()))
+        .bind("c".repeat(128))
+        .bind(&stale_hash)
+        .bind("x")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the unified definer is callable by the restricted role");
+        assert_eq!(
+            retained, "retained_new",
+            "the restricted role's only receipt entry point retains stale adverses"
+        );
+        tx.commit().await.unwrap();
+    }
+    // The durable post-state: the journal holds the objection under the
+    // envelope's ACTUAL receipt hash; the frame is blocked.
+    let (journal_hash, journal_count): (String, i64) = sqlx::query_as(
+        "SELECT receipt_hash, count(*) OVER () FROM verification_adverse_journal WHERE job_id = 'r36-a'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(
+        journal_hash, stale_hash,
+        "the retained hash is the envelope's hash"
+    );
+    assert_eq!(journal_count, 1, "the restricted path retained durably");
+    let eligible = s
+        .release_check("r36-a", ART_OK, CFG_A, POLICY)
+        .await
+        .unwrap();
+    assert!(!eligible, "the restricted-role retention blocks release");
 }
 
 // ==================== review 33: retained-refusal architecture =============

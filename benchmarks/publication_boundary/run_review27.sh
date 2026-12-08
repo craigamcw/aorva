@@ -26,6 +26,7 @@ if ! git diff --quiet "$review29" HEAD -- \
   ':(exclude)storage/migrations/036_review32_retained_stale_adverse.sql' \
   ':(exclude)storage/migrations/037_review33_retained_refusal_architecture.sql' \
   ':(exclude)storage/migrations/038_review35_authoritative_admission.sql' \
+  ':(exclude)storage/migrations/039_review36_legacy_admission_revoke.sql' \
   ':(exclude)storage/schema.sql' \
   ':(exclude)crates/aorva-store/src/lib.rs' \
   ':(exclude)crates/aorva-store/tests/store.rs' \
@@ -53,6 +54,7 @@ git diff --quiet "$review29" HEAD -- 'storage/migrations/*.sql' \
   ':(exclude)storage/migrations/036_review32_retained_stale_adverse.sql' \
   ':(exclude)storage/migrations/037_review33_retained_refusal_architecture.sql' \
   ':(exclude)storage/migrations/038_review35_authoritative_admission.sql' \
+  ':(exclude)storage/migrations/039_review36_legacy_admission_revoke.sql' \
   || { echo 'Historical migrations edited' >&2; exit 2; }
 # And the review-30 write set extends the research record only: docs, the
 # evidence probes, the model and the corrected SQL boundary.

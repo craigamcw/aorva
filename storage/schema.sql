@@ -129,6 +129,9 @@ CREATE TABLE verification_receipt (
 CREATE INDEX verification_receipt_job_digest
   ON verification_receipt(job_id, evidence_digest);
 
+-- The receipt-ingestion definer (historical, internal-only since migration
+-- 039 review 36): its restricted-role EXECUTE is revoked; the supported
+-- path is admit_signed_receipt (038).
 -- The authoritative receipt ingestion path: SECURITY DEFINER, hardened
 -- search path (pg_temp explicitly last), locked per receipt scope so
 -- monotonicity validation and sequence allocation happen atomically with the
