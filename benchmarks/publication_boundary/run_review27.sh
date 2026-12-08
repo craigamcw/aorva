@@ -45,6 +45,7 @@ fi
 git diff --quiet "$review29" HEAD -- 'storage/migrations/*.sql' \
   ':(exclude)storage/migrations/034_review29_receipt_ordering.sql' \
   ':(exclude)storage/migrations/035_review30_receipt_selection_and_currency.sql' \
+  ':(exclude)storage/migrations/036_review32_retained_stale_adverse.sql' \
   || { echo 'Historical migrations edited' >&2; exit 2; }
 # And the review-30 write set extends the research record only: docs, the
 # evidence probes, the model and the corrected SQL boundary.
