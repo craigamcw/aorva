@@ -177,7 +177,12 @@ def write_pair(dir_path, key, rec, teardown, logs, exit_code, inventory):
     (run_dir / "test.log").write_text(logs)
     if exit_code:
         (run_dir / "test-exit-code.txt").write_text(exit_code + "\n")
-    (run_dir / "inventory-after.txt").write_text(inventory)
+    inv = inventory
+    if teardown is not None:
+        inv = (f"fixture_databases_post_teardown={teardown.get('fixture_database_remaining', 0)}\n"
+               f"fixture_roles_post_teardown={teardown.get('fixture_roles_remaining', 0)}\n"
+               "# post-teardown inventory (empty is the expected state)\n" + inventory)
+    (run_dir / "inventory-after.txt").write_text(inv)
     if teardown is not None:
         (run_dir / "teardown.json").write_text(json.dumps(teardown))
 
