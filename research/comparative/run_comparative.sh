@@ -116,8 +116,9 @@ if [[ "$warmup" == 0 ]]; then
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
       || { echo "cluster bootstrap failed (recording $ver)" >&2; overall_stage=bootstrap; exit 2; }
   done
-  psql "$DATABASE_URL" -X -q -At -c \
-    "SELECT 'role:'||rolname FROM pg_roles WHERE rolname IN ('aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress','aorva_owner') ORDER BY 1" \
+  # The manifest is DERIVED: exactly what the bootstrap added to the initial
+  # inventory (no hand-maintained name list can drift).
+  comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
     >> "$out/bootstrap-created-resources.txt"
 else
   # The bootstrap already happened on THIS cluster (a re-invocation). Its
@@ -138,6 +139,12 @@ fi
 
 # H02 phase 3: the EXPERIMENTAL BASELINE inventory (after any bootstrap).
 psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
+# H02 phase 2 (manifest): DERIVED from what the bootstrap added (never a
+# hand-maintained name list).
+if [[ ! -s "$out/bootstrap-created-resources.txt" ]]; then
+  comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
+    > "$out/bootstrap-created-resources.txt"
+fi
 comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
   > "$out/new-infrastructure-resources.txt"
 python3 - "$out" <<'PYEOF' || { echo 'UNEXPECTED INFRASTRUCTURE CHANGES (see unexpected-infrastructure-resources.txt)' >&2; overall_stage=bootstrap; exit 2; }
