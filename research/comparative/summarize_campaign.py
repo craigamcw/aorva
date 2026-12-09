@@ -277,12 +277,17 @@ def main() -> int:
             failures.append(f"{rep}: missing verification-report.json")
             continue
         data = json.loads(report.read_text())
-        pairs_reported = sorted({row["pair"] for row in data.get("rows", [])
-                                 if row.get("pair") != "expectation-schema"})
+        report_rows = [row for row in data.get("rows", [])
+                       if row.get("pair") != "expectation-schema"]
+        pairs_reported = sorted({row["pair"] for row in report_rows})
         if len(pairs_reported) != 35:
             failures.append(
                 f"{rep}: the oracle report records {len(pairs_reported)} unique pairs != 35"
                 + (f" ({pairs_reported[:4]}...)" if pairs_reported else ""))
+        if len(report_rows) != 35:
+            failures.append(
+                f"{rep}: the oracle report carries {len(report_rows)} pair rows != 35 "
+                "(a duplicated or missing pair)")
         if data.get("failures") != 0:
             failures.append(f"{rep}: the oracle report carries {data.get('failures')} failures")
         run_dirs = sorted((d / "runs").glob("*/*/run-*.json")) if (d / "runs").is_dir() else []
