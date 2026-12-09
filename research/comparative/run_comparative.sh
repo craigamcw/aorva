@@ -98,6 +98,14 @@ if [[ "$warmup" == 0 ]]; then
     >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
     || { echo "cluster bootstrap failed (registry table)" >&2; overall_stage=bootstrap; exit 2; }
   for m in storage/migrations/0*.sql; do
+    ver=$(basename "$m" | sed 's/^0*\([0-9]*\)_.*/\1/')
+    applied=$(psql "$DATABASE_URL" -X -q -At \
+      -c "SELECT COUNT(*) FROM schema_migrations WHERE version = $ver" 2>/dev/null || echo 0)
+    if [[ "$applied" != 0 ]]; then
+      echo "skip $m (already recorded in schema_migrations)" \
+        >> "$out/cluster-bootstrap/migrations.log"
+      continue
+    fi
     psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 --single-transaction -f "$m" \
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
       || { echo "cluster bootstrap failed at $m" >&2; overall_stage=bootstrap; exit 2; }
