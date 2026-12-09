@@ -1730,6 +1730,7 @@ async fn recovery_and_replay(
     let mut observed = ctx.observed_flat(&eg, &None, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["recovery_receipt_hash"] = json!(recovery);
+    observed["replay_outcome"] = json!(format!("{replay_outcome:?}"));
     observed["baseline_snapshot"] = ctx.accounting_baseline.clone();
     observed["recovery_timeline"] = json!([
         stage_before,

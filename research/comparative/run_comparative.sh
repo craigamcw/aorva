@@ -238,8 +238,10 @@ comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-final.txt"
 # recorded, finalised by the trap, never a silent early exit).
 overall_stage=oracle
 python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
-overall_stage=oracle-exit
+# PIPESTATUS is valid only IMMEDIATELY after the pipeline (any assignment
+# resets it): the capture must move before any stage bookkeeping.
 oracle_exit=${PIPESTATUS[0]}
+overall_stage=oracle-exit
 overall_stage=complete
 if [[ "$oracle_exit" == 0 && ! -s "$out/new-residual-resources.txt" ]]; then
   trap - EXIT
