@@ -287,14 +287,22 @@ for f in research/comparative/verify_results.py \
   cp "$f" "$out/sources/" \
     || { echo "the sources bundle copy FAILED for $f" >&2; overall_stage=setup; exit 2; }
 done
-sha256sum research/comparative/ablations/A1.sql \
+# REVIEW 46 (3): the fingerprint manifest covers the harness, the overlays,
+# the oracle + self-tests, the expectations table AND BOTH RUNNERS plus the
+# summarizer (the fingerprint-coverage checks are only as strong as this
+# list; the review-46 confirmatory attempt 1 exposed the missing runner
+# entries here, and every attempted repetition was preserved).
+sha256sum crates/aorva-ledger/tests/comparative.rs \
+          research/comparative/ablations/A1.sql \
           research/comparative/ablations/A2.sql \
           research/comparative/ablations/A3.sql \
           research/comparative/ablations/A4.sql \
           research/comparative/EXPECTED_OUTCOMES.json \
           research/comparative/verify_results.py \
           research/comparative/oracle_tests.py \
-          crates/aorva-ledger/tests/comparative.rs \
+          research/comparative/run_comparative.sh \
+          research/comparative/run_campaign.sh \
+          research/comparative/summarize_campaign.py \
           > "$out/sources-manifest.txt" \
   || { echo 'the sources manifest generation FAILED' >&2; overall_stage=setup; exit 2; }
 
