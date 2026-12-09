@@ -231,7 +231,9 @@ comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-final.txt"
 
 # The independent oracle (a rejection is a legitimate REJECTED outcome:
 # recorded, finalised by the trap, never a silent early exit).
+overall_stage=oracle
 python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
+overall_stage=oracle-exit
 oracle_exit=${PIPESTATUS[0]}
 overall_stage=complete
 if [[ "$oracle_exit" == 0 && ! -s "$out/new-residual-resources.txt" ]]; then

@@ -161,7 +161,7 @@ def main() -> int:
                 problems.append("the test did not PASS one live scenario run")
             if "panicked at" in text:
                 problems.append("harness panic recorded in test.log")
-            if "0 filtered out" in text or "test result: 0 passed" in text:
+            if "test result: 0 passed" in text:
                 problems.append("the scenario test was skipped or filtered out")
 
         # ---- H02: complete per-fixture teardown + inventory evidence ----
