@@ -241,6 +241,14 @@ for cfg in "${configs[@]}"; do
     psql "$DATABASE_URL" -X -q -At -c \
       "SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_cmp_%') ORDER BY 1" \
       | LC_ALL=C sort > "$run_dir/inventory-after.txt" 2>/dev/null
+    # The measured teardown summary is joined from the harness's OWN probe
+    # (both remaining-resource counts); empty is the affirmative recorded
+    # post-teardown state, never a missing file.
+    if [[ -f "$run_dir/teardown.json" ]]; then
+      python3 -c 'import json,sys; from pathlib import Path; d=Path(sys.argv[1]); td=json.loads((d/"teardown.json").read_text()); inv=(d/"inventory-after.txt"); inv.write_text(
+        "fixture_databases_post_teardown=%d\nfixture_roles_post_teardown=%d\n# post-teardown inventory (empty listing is the expected, recorded state)\n%s"
+        % (td["fixture_database_remaining"], td["fixture_roles_remaining"], inv.read_text()))' "$run_dir"
+    fi
   done
 done
 
