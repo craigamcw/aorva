@@ -46,6 +46,15 @@ SCENARIOS = ["C00a", "C00b", "C01", "C02", "C03", "C04", "C05"]
 REQUIRED_PAIRS = {f"{c}/{s}" for c in CONFIGS for s in SCENARIOS}
 
 
+def req(obj, key):
+    """A required recorded field: returns (present, value). Absence is itself
+    a failure (review 41 H01: nothing compares equal merely because both
+    sides are missing)."""
+    if not isinstance(obj, dict) or key not in obj or obj[key] is None:
+        return False, None
+    return True, obj[key]
+
+
 def fail(rows, failures, pair, problem):
     failures += 1
     rows.append({
@@ -76,7 +85,7 @@ def main() -> int:
     failures = 0
 
     # ---- schema (review 40 H01): metadata / history / pairs separated ----
-    if spec.get("schema") != "comparative-expectations-v2":
+    if spec.get("schema") != "comparative-expectations-v2.1":
         print(f"expectation schema mismatch: {spec.get('schema')!r} != comparative-expectations-v2")
         return 2
     meta = spec.get("metadata")
@@ -164,7 +173,32 @@ def main() -> int:
             if "test result: 0 passed" in text:
                 problems.append("the scenario test was skipped or filtered out")
 
-        # ---- H02: complete per-fixture teardown + inventory evidence ----
+        # ---- H02 (review 41): mandatory receipt + binary evidence ----
+        present_ar, ar = req(rec, "accepted_receipts")
+        if not present_ar:
+            problems.append("missing accepted_receipts inventory (empty lists are allowed only where justified)")
+        present_aj, aj = req(rec, "adverse_journal")
+        if not present_aj:
+            problems.append("missing adverse_journal inventory")
+        expected_receipts = exp.get("receipts", {})
+        if present_ar and expected_receipts.get("accepted") is not None:
+            want_n = expected_receipts["accepted"]
+            if len(ar) != want_n:
+                problems.append(
+                    f"accepted receipt cardinality {len(ar)} != expected {want_n}")
+            hashes_in_inventory = sorted(x.get("receipt_hash", "") for x in ar)
+            if want_n == 0 and hashes_in_inventory != []:
+                problems.append("a justified-empty scenario recorded receipts")
+        if present_aj and expected_receipts.get("journal") is not None:
+            want_j = expected_receipts["journal"]
+            if len(aj) != want_j:
+                problems.append(
+                    f"adverse journal cardinality {len(aj)} != expected {want_j}")
+            for item in aj:
+                seq = item.get("retention_sequence")
+                if seq is None:
+                    problems.append("a journal entry lacks its retention sequence")
+        # ---- H02 (review 39): complete per-fixture teardown + inventory evidence ----
         td_file = pair_dir / "teardown.json"
         if not td_file.exists():
             problems.append("missing teardown.json")
@@ -191,7 +225,14 @@ def main() -> int:
                         problems.append(
                             f"the per-pair post-teardown inventory does not record {marker}")
 
-        # ---- M03/M05: receiver evidence, digests re-derived from RAW bytes ----
+        # ---- M03/M05: receiver evidence, digests re-derived from RAW bytes.
+        # The retained binary is read DIRECTLY from the recorded directory
+        # (the supplied path string is never trusted). ----
+        recv_file = pair_dir / "receiver" / "received.bin"
+        recv_present = recv_file.exists()
+        if not recv_present:
+            problems.append("the receiver's retained artifact file is missing "
+                            "from the recorded run directory (receiver/received.bin)")
         receiver = rec.get("receiver")
         if not isinstance(receiver, dict) or receiver.get("bytes") is None:
             problems.append("missing receiver evidence (byte count)")
@@ -208,6 +249,17 @@ def main() -> int:
                 if receiver.get("sha256") != recalced:
                     problems.append(
                         f"receiver sha256 does not re-derive from the raw bytes ({recalced})")
+            # review 41 H02: the FILE is the primary evidence - its byte count
+            # and digest are derived independently of the JSON summary.
+            if recv_present:
+                file_bytes = recv_file.read_bytes()
+                file_digest = hashlib.sha256(file_bytes).hexdigest()
+                if len(file_bytes) != rb:
+                    problems.append(
+                        f"receiver/received.bin holds {len(file_bytes)} bytes but the record claims {rb}")
+                if file_digest != receiver.get("sha256"):
+                    problems.append(
+                        "receiver/received.bin's digest does not match the recorded sha256")
                 got = observed.get("receiver_bytes")
                 if got is not None and got != rb:
                     problems.append(f"observed receiver_bytes {got} != receiver.bytes {rb}")
@@ -266,7 +318,8 @@ def main() -> int:
             else:
                 problems.append("a journal entry lacks its canonical evidence")
 
-        # ---- M03: C01 settlements derived from snapshots + constants ----
+        # ---- M01 (review 41): BOTH accounting dimensions derived from the
+        # snapshots + constants; applicable invariants enforced ----
         if key.endswith("/C01"):
             initial = rec.get("accounting_initial")
             boundary = rec.get("accounting_boundary")
@@ -277,10 +330,16 @@ def main() -> int:
                         for f in ("held_e", "held_d", "spent_e", "spent_d")):
                     problems.append(
                         f"the {name} accounting snapshot is not a complete numeric snapshot")
+                    continue
+                for f in ("held_e", "held_d", "spent_e", "spent_d"):
+                    if not isinstance(snap[f], int) or isinstance(snap[f], bool):
+                        problems.append(
+                            f"the {name} accounting snapshot's {f} is not numeric")
             if isinstance(initial, dict) and isinstance(final, dict) \
-                    and initial.get("spent_e") is not None \
-                    and final.get("spent_e") is not None:
+                    and initial.get("spent_e") is not None                     and final.get("spent_e") is not None                     and initial.get("spent_d") is not None                     and final.get("spent_d") is not None:
+                # settlement differences in BOTH dimensions
                 charged_e = final["spent_e"] - initial["spent_e"]
+                charged_d = final["spent_d"] - initial["spent_d"]
                 want_delta_e = exp.get("charged_vs_executed_delta_e")
                 if want_delta_e is not None:
                     derived = charged_e - fixture.get("executed_exposure_e", 0)
@@ -288,48 +347,141 @@ def main() -> int:
                         mismatches.append({
                             "field": "charged_vs_executed_delta_e (oracle-derived)",
                             "expected": want_delta_e, "observed": derived})
-                residue_e = final.get("held_e")
-                if residue_e is not None and exp.get("held_residue_e") is not None \
-                        and residue_e != exp.get("held_residue_e"):
-                    mismatches.append({
-                        "field": "held_residue_e (oracle-derived)",
-                        "expected": exp.get("held_residue_e"), "observed": residue_e})
+                want_delta_d = exp.get("charged_vs_executed_delta_d")
+                if want_delta_d is not None:
+                    derived = charged_d - fixture.get("executed_exposure_d", 0)
+                    if derived != want_delta_d:
+                        mismatches.append({
+                            "field": "charged_vs_executed_delta_d (oracle-derived)",
+                            "expected": want_delta_d, "observed": derived})
+                # held residues in BOTH dimensions
+                for dim, field in (("e", "held_residue_e"), ("d", "held_residue_d")):
+                    residue = final.get("held_" + dim)
+                    if residue is not None and exp.get(field) is not None \
+                            and residue != exp.get(field):
+                        mismatches.append({
+                            "field": field + " (oracle-derived)",
+                            "expected": exp.get(field), "observed": residue})
+                # invariants: settlement never DECREASES the spent exposure and
+                # holds are non-negative
+                if final["spent_e"] < initial["spent_e"]:
+                    problems.append("invariant violated: spent_e decreased across settlement")
+                if final["spent_d"] < initial["spent_d"]:
+                    problems.append("invariant violated: spent_d decreased across settlement")
+                if final["held_e"] < 0 or final["held_d"] < 0:
+                    problems.append("invariant violated: a negative held exposure")
 
-        # ---- M02: the C05 timeline, independently re-derived ----
+        # ---- M02 (review 41 H01): the C05 timeline, independently
+        # re-derived with STRICT required fields ----
         if key.endswith("/C05"):
+            timeline_exp = exp.get("timeline", {})
             stages = observed.get("recovery_timeline")
             if not isinstance(stages, list) or len(stages) != 4:
                 problems.append("the C05 stage timeline must contain exactly four stages")
+                stages = []
             else:
                 names = [s.get("stage") for s in stages]
                 want = ["before_stale_adverse", "after_stale_adverse",
                         "after_recovery", "after_replay"]
                 if names != want:
                     problems.append(f"unexpected stage sequence: {names}")
-                idx = {s.get("stage"): s for s in stages}
+                idx = {}
+                for s in stages:
+                    for field in ("eligible", "journal", "journal_hashes",
+                                  "accepted_receipt_hashes", "accepted_receipts",
+                                  "obligations_by_receipt", "outstanding_obligations",
+                                  "ledger_events"):
+                        ok_present, _ = req(s, field)
+                        if not ok_present:
+                            problems.append(
+                                f"stage {s.get('stage')!r} lacks the required field {field!r}")
+                    idx[s.get("stage")] = s
                 before = idx.get("before_stale_adverse", {})
                 after_adv = idx.get("after_stale_adverse", {})
                 after_rec = idx.get("after_recovery", {})
                 after_replay = idx.get("after_replay", {})
-                if before.get("journal") not in ([], None):
-                    problems.append("the pre-admission stage must not retain anything")
-                if after_adv.get("journal_hashes") and \
-                        len(after_adv["journal_hashes"]) != 1:
-                    problems.append(
-                        "the after-adverse stage must retain at most one envelope")
-                # the oracle re-derives the replay no-op property
-                unchanged = (after_rec.get("journal_hashes") == after_replay.get("journal_hashes")
-                             and after_rec.get("journal") == after_replay.get("journal")
+                # expected per-stage eligibility (review 41 H01)
+                want_elig = timeline_exp.get("stage_eligibility", {})
+                for stage_name, want_el in want_elig.items():
+                    stage = idx.get(stage_name, {})
+                    ok_present, got_el = req(stage, "eligible")
+                    if not ok_present:
+                        continue  # already reported as a missing required field
+                    if got_el != want_el:
+                        mismatches.append({
+                            "field": f"timeline[{stage_name}].eligible",
+                            "expected": want_el, "observed": got_el})
+                # the recorded journal identities at the adverse and replay
+                # stages must match the REQUIRED retention cardinalities
+                want_hashes = timeline_exp.get("required_adverse_journal_hashes")
+                if want_hashes is not None:
+                    # BEFORE the adverse admission the journal is always empty
+                    # (the retention happens with the adverse admission);
+                    # from after_stale_adverse onward the journal holds the
+                    # required retention (0 under A4).
+                    for stage_name, want in (("before_stale_adverse", 0),
+                                             ("after_stale_adverse", want_hashes),
+                                             ("after_recovery", want_hashes),
+                                             ("after_replay", want_hashes)):
+                        stage = idx.get(stage_name, {})
+                        ok_present, hashes = req(stage, "journal_hashes")
+                        if not ok_present:
+                            continue
+                        if len(hashes) != want:
+                            problems.append(
+                                f"stage {stage_name} journal cardinality {len(hashes)} "
+                                f"!= expected {want}")
+                # expected adverse admission: derived from the recorded stage
+                # evidence (the after-adverse journal cardinality), matching
+                # the retention mechanism the configuration applies
+                adverse_class = timeline_exp.get("adverse_admission")
+                recovery_class = timeline_exp.get("recovery_admission")
+                ok_p, adv_hashes = req(after_adv, "journal_hashes")
+                if adverse_class in ("RetainedNew", "refused") and ok_p:
+                    retained_count = len(adv_hashes or [])
+                    if adverse_class == "RetainedNew" and retained_count != want_hashes:
+                        mismatches.append({
+                            "field": "adverse_admission (oracle-derived)",
+                            "expected": f"the adverse envelope retained ({want_hashes} journal row)",
+                            "observed": f"{retained_count} journal rows at the after-adverse stage"})
+                    if adverse_class == "refused" and retained_count != 0:
+                        mismatches.append({
+                            "field": "adverse_admission (oracle-derived)",
+                            "expected": "the adverse envelope refused (no durable state)",
+                            "observed": f"{retained_count} journal rows at the after-adverse stage"})
+                recovery_class_text = str(rec.get("admission_outcome", ""))
+                recovery_class = timeline_exp.get("recovery_admission")
+                if recovery_class and f"recovery: {recovery_class}" not in recovery_class_text:
+                    mismatches.append({
+                        "field": "recovery_admission", "expected": recovery_class,
+                        "observed": recovery_class_text})
+                # accepted receipt identities UNCHANGED on identical replay: the
+                # inventory lists (hashes AND canonical entries) must equal
+                for field in ("accepted_receipt_hashes", "obligations_by_receipt",
+                              "accepted_receipts", "journal", "journal_hashes"):
+                    _, rec_values = req(after_rec, field)
+                    _, play_values = req(after_replay, field)
+                    if rec_values != play_values:
+                        problems.append(
+                            f"REPLAY CHANGED STATE: {field} differs between recovery and replay")
+                if after_rec.get("journal_hashes") != after_replay.get("journal_hashes"):
+                    problems.append("REPLAY CHANGED STATE: journal identities changed on replay")
+                # accepted receipt identities at the adverse stage must be the
+                # SAME ACCEPTED RECEIPTS as before (retention is not acceptance)
+                if after_adv.get("accepted_receipt_hashes", None) is not None \
+                        and before.get("accepted_receipt_hashes", None) is not None:
+                    if after_adv["accepted_receipt_hashes"] != before["accepted_receipt_hashes"]:
+                        problems.append(
+                            "an adverse retention must NOT change the accepted-receipt inventory")
+                # the oracle re-derives the no-op property; the supplied boolean
+                # must match the derived one
+                unchanged = (after_rec.get("journal") == after_replay.get("journal")
                              and after_rec.get("obligations_by_receipt")
                              == after_replay.get("obligations_by_receipt")
                              and after_rec.get("outstanding_obligations")
                              == after_replay.get("outstanding_obligations")
                              and after_rec.get("ledger_events")
                              == after_replay.get("ledger_events"))
-                if not unchanged:
-                    problems.append(
-                        "REPLAY CHANGED STATE: journal identities, retention sequence, "
-                        "obligations or ledger events differ between recovery and replay")
                 if observed.get("replay_state_unchanged") is not unchanged:
                     mismatches.append({
                         "field": "replay_state_unchanged (oracle-derived)",
@@ -357,9 +509,16 @@ def main() -> int:
                       "held_residue_e", "held_residue_d")
         for field, want in exp.items():
             if field in ("classification", "note", "refusal_class",
-                         "independent_derivation", "replay_outcome_class"):
+                         "independent_derivation", "replay_outcome_class",
+                         "receipts", "timeline", "expected_adverse_journal"):
                 continue
-            assert field in comparable, f"expectation field {field!r} is not a recorded observation"
+            if field not in comparable:
+                # A schema-conformance failure, not a comparison failure: an
+                # expectation key outside the recorded-observation whitelist
+                # cannot be validated against evidence and must fail loudly.
+                problems.append(
+                    f"the pair record contains a non-comparable field {field!r}")
+                continue
             got = observed.get(field, "<absent>")
             if got != want:
                 mismatches.append({"field": field, "expected": want, "observed": got})
@@ -382,25 +541,48 @@ def main() -> int:
     for m in sorted(REQUIRED_PAIRS - seen_pairs):
         failures = fail(rows, failures, m, "no run record")
 
-    # ---- H01: cluster residuals against BOTH baselines ----
-    final_residuals = out_dir / "new-residual-resources.txt"
-    if final_residuals.exists() and final_residuals.read_text().strip():
-        failures = fail(rows, failures, "cluster",
-                        "new residual resources against the experimental baseline "
-                        "(see new-residual-resources.txt)")
-    infra_residuals = out_dir / "new-infrastructure-resources.txt"
-    if infra_residuals.exists():
-        entry_set = set(infra_residuals.read_text().split())
-        bootstrap_file = out_dir / "bootstrap-created-resources.txt"
-        if not bootstrap_file.exists():
+    # ---- review 41 H03: the cluster inventories are the PRIMARY evidence;
+    # additions and removals are derived DIRECTLY from them and compared with
+    # the supplied residual summaries. Missing files and unexplained
+    # differences fail. ----
+    inv_initial = out_dir / "inventory-cluster-initial.txt"
+    inv_baseline = out_dir / "inventory-cluster-baseline.txt"
+    inv_final = out_dir / "inventory-cluster-final.txt"
+    residuals_file = out_dir / "new-residual-resources.txt"
+    bootstrap_file = out_dir / "bootstrap-created-resources.txt"
+    for path, name in ((inv_initial, "initial"), (inv_baseline, "experimental-baseline"),
+                       (inv_final, "final"), (residuals_file, "residual summary"),
+                       (bootstrap_file, "bootstrap manifest")):
+        if not path.exists():
             failures = fail(rows, failures, "cluster",
-                            "infrastructure-level resources recorded without a bootstrap manifest")
-        else:
-            bootstrap_set = set(bootstrap_file.read_text().split())
-            if entry_set - bootstrap_set:
-                failures = fail(rows, failures, "cluster",
-                                "cluster-level resources NOT listed in the recorded bootstrap manifest: "
-                                + " ".join(sorted(entry_set - bootstrap_set)))
+                            f"missing the {name} cluster inventory/manifest evidence")
+    if inv_baseline.exists() and inv_final.exists() and residuals_file.exists():
+        additions = sorted(set(inv_final.read_text().splitlines())
+                           - set(inv_baseline.read_text().splitlines()))
+        removals = sorted(set(inv_baseline.read_text().splitlines())
+                          - set(inv_final.read_text().splitlines()))
+        supplied = {l for l in residuals_file.read_text().splitlines() if l.strip()}
+        # the supplied residual summary must match the DERIVED additions exactly
+        if set(additions) != supplied:
+            failures = fail(rows, failures, "cluster",
+                            f"the derived baseline->final additions {additions} do not match "
+                            f"the supplied residual summary {sorted(supplied)}")
+        if removals:
+            failures = fail(rows, failures, "cluster",
+                            f"unexplained REMOVALS from the cluster between the "
+                            f"experimental baseline and the final inventory: {removals}")
+    if inv_initial.exists() and inv_baseline.exists() and bootstrap_file.exists():
+        infra_adds = sorted(set(inv_baseline.read_text().splitlines())
+                            - set(inv_initial.read_text().splitlines()))
+        manifest = set(bootstrap_file.read_text().splitlines())
+        if set(infra_adds) - manifest:
+            failures = fail(rows, failures, "cluster",
+                            "infrastructure additions NOT covered by the recorded bootstrap "
+                            "manifest: " + " ".join(sorted(set(infra_adds) - manifest)))
+        if set(inv_initial.read_text().splitlines()) - set(inv_baseline.read_text().splitlines()):
+            failures = fail(rows, failures, "cluster",
+                            "PRE-EXISTING resources disappeared between the initial and "
+                            "experimental-baseline inventories")
 
     report = {
         "runner": "verify_results.py (independent oracle)",

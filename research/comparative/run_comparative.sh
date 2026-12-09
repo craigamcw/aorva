@@ -69,9 +69,11 @@ finalise() {
   printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\nstage=%s\noverall_exit=%s\noracle_exit=%s\noracle_self_test=%s\n' \
     "$mode" "$revision" "$branch" "$dirty" "$overall_stage" "${1:-1}" \
     "$oracle_exit" "$oracle_self_test" > "$out/provenance-final.txt"
-  # Relative-path checksums over everything recorded so far.
+  # Relative-path checksums over everything recorded so far. Failures are
+  # NEVER suppressed: a manifest that cannot be written must surface as a
+  # failure (review 41 M02).
   (cd "$out" && find . -type f ! -name SHA256SUMS -print0 \
-    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS) 2>/dev/null || true
+    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 }
 trap 'rc=$?; finalise "$rc" || true' EXIT
 
@@ -81,12 +83,18 @@ git rev-parse --show-toplevel > "$out/checkout.txt"
 printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\n%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
 
 # H02 phase 1: the INITIAL inventory (pre-existing resources, verbatim).
-INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_rt_%' OR rolname LIKE 'aorva_bench_%' OR rolname LIKE 'aorva_cmp_%' OR (rolname LIKE 'aorva_%' AND rolname NOT IN ('aorva_owner','aorva_main','aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress'))) ORDER BY 1"
+# ALL relevant Aorva infrastructure roles are inventoried (no name
+# exclusions; the bootstrap manifest separates recorded infrastructure from
+# fixture changes).
+INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE rolname LIKE 'aorva_%' ORDER BY 1"
 psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-initial.txt" 2>/dev/null
 
-# H02 phase 2: the recorded one-time bootstrap, with its manifest.
+# H02 phase 2: the recorded one-time bootstrap, with its manifest. The
+# EXPERIMENTAL BASELINE inventory is captured BEFORE any comparison uses it
+# (review 41 H03 ordering defect).
 warmup=$(psql "$DATABASE_URL" -X -q -At -c "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'" 2>/dev/null || echo 1)
 : > "$out/bootstrap-created-resources.txt"
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
 if [[ "$warmup" == 0 ]]; then
   mkdir -p "$out/cluster-bootstrap"
   echo "bootstrap: one-time migration-chain warm-up on the root database (per-cluster NOLOGIN service-group identities, race-safe against re-runs)" \
@@ -137,14 +145,12 @@ else
     | grep -E '^role:' >> "$out/bootstrap-created-resources.txt" 2>/dev/null || true
 fi
 
-# H02 phase 3: the EXPERIMENTAL BASELINE inventory (after any bootstrap).
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
-# H02 phase 2 (manifest): DERIVED from what the bootstrap added (never a
-# hand-maintained name list).
-if [[ ! -s "$out/bootstrap-created-resources.txt" ]]; then
-  comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
-    > "$out/bootstrap-created-resources.txt"
-fi
+# H02 phase 2' (manifest): DERIVED from what the bootstrap added to the
+# initial inventory (never a hand-maintained name list); on a pre-existing
+# cluster the same computation records the pre-existing infrastructure and
+# the baseline simply equals it.
+comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
+  > "$out/bootstrap-created-resources.txt"
 comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
   > "$out/new-infrastructure-resources.txt"
 python3 - "$out" <<'PYEOF' || { echo 'UNEXPECTED INFRASTRUCTURE CHANGES (see unexpected-infrastructure-resources.txt)' >&2; overall_stage=bootstrap; exit 2; }
