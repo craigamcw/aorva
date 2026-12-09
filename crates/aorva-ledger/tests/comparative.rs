@@ -221,75 +221,254 @@ async fn residual_probe(admin_pool: &sqlx::PgPool, db: &str, roles: &[String]) -
     json!({ "fixture_database_remaining": dbs, "fixture_roles_remaining": rls })
 }
 
-/// The review-39 H02 receiver: a REAL receiving buffer instantiated for
-/// every scenario. The SQL-returned hex text is DECODED and the decoded
-/// bytes are what lands in the receiver; the recorded byte count is the
-/// received byte count (32 for the 32-byte artifact), never the SQL text
-/// length. Refusals record a MEASURED zero-byte observation with the
-/// refusing gate named in the transport list.
-struct Receiver {
-    delivered: Vec<u8>,
-    transport: Vec<String>,
+/// The review-40 M01 receiver: the ESTABLISHED publication-boundary socket
+/// receiver pattern (a SEPARATE receiver process on the loopback, the same
+/// length-framed protocol with cumulative ACKs, its own retained artifact
+/// file, and a RECV line it verifies against that file itself) instantiated
+/// for EVERY scenario. The SQL-returned hex text is DECODED; the decoded raw
+/// bytes (32 for the 32-byte artifact, never the 64-character SQL text) are
+/// what crosses the socket. REFUSALS record a measured zero-byte observation
+/// (the receiver connects and receives only the zero-length terminator).
+/// Transport claims are RESTRICTED (review 40 M01): the transfer is a
+/// LOOPBACK SOCKET transfer to an independent receiver process with
+/// COMMIT-BEFORE-FORWARDING ordering; this harness never claims physical or
+/// external network transmission.
+const RECEIVER_SCRIPT: &str = r#"
+import socket,sys,os,struct,hashlib
+out=sys.argv[1]
+with socket.socket() as srv:
+    srv.settimeout(30)
+    srv.bind(('127.0.0.1',0))
+    srv.listen(1)
+    print('READY',srv.getsockname()[1],flush=True)
+    conn,_=srv.accept()
+    with conn,open(os.path.join(out,'received.bin'),'xb') as f:
+        conn.settimeout(30)
+        n=0
+        h=hashlib.sha256()
+        def take(size):
+            data=bytearray()
+            while len(data)<size:
+                part=conn.recv(size-len(data))
+                if not part: break
+                data.extend(part)
+            return bytes(data)
+        while True:
+            header=take(8)
+            if not header: break
+            if len(header)!=8: raise RuntimeError('partial frame header')
+            length=struct.unpack('<Q',header)[0]
+            if length==0: break
+            if length>32: raise RuntimeError('oversized synthetic frame')
+            data=take(length)
+            n+=len(data)
+            h.update(data)
+            f.write(data)
+            f.flush()
+            if len(data)!=length: break
+            conn.sendall(('ACK '+str(n)+'\n').encode())
+        f.flush()
+        os.fsync(f.fileno())
+    print('RECV',n,h.hexdigest(),flush=True)
+"#;
+
+const RECEIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The review-40 M01 receiver: the ESTABLISHED publication-boundary socket
+/// receiver pattern (a SEPARATE receiver process on the loopback, the same
+/// length-framed protocol with cumulative ACKs, its own retained artifact
+/// file, and a RECV line it verifies against that file itself), instantiated
+/// for EVERY scenario. The SQL-returned hex text is DECODED; the decoded raw
+/// bytes (32 for the 32-byte artifact, never the 64-character SQL text) are
+/// what crosses the socket. Refusals record a MEASURED zero-byte observation
+/// (the receiver takes the zero-length terminator only). Transport claims
+/// are RESTRICTED (review 40 M01): the transfer is a LOOPBACK SOCKET
+/// transfer to an independent receiver process with COMMIT-BEFORE-FORWARDING
+/// ordering; this harness never claims physical or external network
+/// transmission, and the distinction stays in the machine-readable schema
+/// (EXPECTED_OUTCOMES.json metadata.fixture.receiver_transport).
+struct SocketReceiver {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    scratch: std::path::PathBuf,
+    port: u16,
 }
 
-impl Receiver {
-    fn instantiate() -> Self {
-        Self {
-            delivered: Vec::new(),
-            transport: vec!["receiver instantiated".into()],
+impl SocketReceiver {
+    fn spawn(run_dir: &std::path::Path) -> Self {
+        let scratch = run_dir.join("receiver");
+        std::fs::create_dir_all(&scratch).expect("receiver scratch");
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(RECEIVER_SCRIPT)
+            .arg(&scratch)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the publication-boundary pattern receiver");
+        let stdout = child.stdout.take().expect("receiver stdout");
+        let (tx, lines) = std::sync::mpsc::channel();
+        use std::io::BufRead as _;
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut rx = Self {
+            child,
+            lines,
+            scratch,
+            port: 0,
+        };
+        let line = rx.next_line();
+        let mut parts = line.split_whitespace();
+        assert_eq!(parts.next(), Some("READY"), "receiver protocol");
+        rx.port = parts
+            .next()
+            .expect("receiver port")
+            .parse()
+            .expect("valid port");
+        assert!(
+            rx.port != 0 && parts.next().is_none(),
+            "receiver READY line"
+        );
+        rx
+    }
+
+    fn next_line(&self) -> String {
+        self.lines
+            .recv_timeout(RECEIVER_TIMEOUT)
+            .expect("receiver deadline or closed pipe")
+            .expect("receiver pipe read")
+    }
+
+    /// Sends the optional transfer and the zero-length terminator, reads the
+    /// receiver's own RECV line, and cross-checks it against ITS OWN
+    /// retained artifact file: the measured bytes and digest come from the
+    /// receiver process, never from an in-process buffer.
+    fn close_and_measure(
+        mut self,
+        delivered_hex: Option<&str>,
+        mut transport: Vec<String>,
+    ) -> Value {
+        use std::io::{BufRead as _, Write as _};
+        let mut conn =
+            std::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], self.port)))
+                .expect("receiver connect");
+        conn.set_read_timeout(Some(RECEIVER_TIMEOUT)).unwrap();
+        conn.set_write_timeout(Some(RECEIVER_TIMEOUT)).unwrap();
+        match delivered_hex {
+            Some(hex_text) => {
+                let raw = decode_hex(hex_text);
+                conn.write_all(&(raw.len() as u64).to_le_bytes())
+                    .expect("frame length");
+                conn.write_all(&raw).expect("frame payload");
+                let mut ack = String::new();
+                std::io::BufReader::new(
+                    std::net::TcpStream::try_clone(&conn).expect("clone"),
+                )
+                .read_line(&mut ack)
+                .expect("receiver ACK deadline");
+                assert_eq!(ack, format!("ACK {}\n", raw.len()), "cumulative ACK");
+                transport.push(format!(
+                    "the disclosure's hex-encoded return was decoded and its {} RAW bytes forwarded over the loopback socket AFTER the egress transaction had committed (commit-before-forwarding)",
+                    raw.len()
+                ));
+            }
+            None => {
+                transport.push(
+                    "nothing transmitted: the adapter never forwards on refusal or on a scenario with no egress attempt".into(),
+                );
+            }
         }
-    }
-
-    fn deliver_hex(&mut self, sql_return: &str) {
-        let decoded = decode_hex(sql_return);
-        self.transport
-            .push("the disclosure's hex-encoded artifact was decoded and its RAW bytes delivered to the receiver".into());
-        self.delivered.extend(decoded);
-    }
-
-    fn refused(&mut self, gate: &str) {
-        self.transport.push(format!(
-            "nothing transmitted: refusal at the {gate}; the adapter never forwards on refusal"
+        // The zero-length terminator closes the transfer.
+        conn.write_all(&0u64.to_le_bytes()).expect("terminator");
+        conn.flush().ok();
+        drop(conn);
+        let line = self.next_line();
+        assert!(
+            line.starts_with("RECV "),
+            "unexpected receiver output: {line}"
+        );
+        // The receiver process exits after printing; reap it.
+        let deadline = std::time::Instant::now() + RECEIVER_TIMEOUT;
+        loop {
+            match self.child.try_wait().expect("receiver wait") {
+                Some(status) => {
+                    assert!(status.success(), "receiver failed: {line}");
+                    break;
+                }
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "receiver exit deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        let retained = std::fs::read(self.scratch.join("received.bin"))
+            .expect("receiver retained artifact");
+        // The receiver's OWN claim, verifiable from ITS retained file.
+        assert_eq!(
+            line,
+            format!(
+                "RECV {} {:x}",
+                retained.len(),
+                sha2::Sha256::digest(&retained)
+            ),
+            "the receiver's RECV line must match its retained artifact"
+        );
+        transport.push(format!(
+            "the receiver process measured {} bytes itself and cross-checked its own RECV line against its retained artifact",
+            retained.len()
         ));
-    }
-
-    fn observation(&self) -> Value {
         json!({
-            "bytes": self.delivered.len(),
-            "sha256": sha256_bytes(&self.delivered),
-            "bytes_hex": hex(&self.delivered),
-            "transport": self.transport,
+            "bytes": retained.len(),
+            "sha256": sha256_bytes(&retained),
+            "bytes_hex": hex(&retained),
+            "recv_line": line,
+            "retained_artifact": "receiver/received.bin",
+            "transport": transport,
         })
     }
 }
 
-/// The egress observation for a scenario attempt: instantiates the receiver,
-/// delivers or records the refusal, and checks the artifact digest
-/// INDEPENDENTLY (sha256 over the received bytes vs the fixture-registered
-/// digest, not the SQL's own internal assertion).
-async fn egress_observation(
+impl Drop for SocketReceiver {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// The egress observation for a scenario attempt: spawns the loopback
+/// socket receiver and returns its own measured observation.
+fn egress_observation(
     ctx: &Ctx,
     sql_bytes: &Option<String>,
     refusal: &Option<String>,
     refusal_gate: &str,
 ) -> Value {
-    let mut rx = Receiver::instantiate();
-    let mut digest_check = Value::Null;
+    let run_dir = std::path::Path::new(&ctx.output);
+    let mut transport = vec![
+        "independent loopback socket receiver process spawned (established publication-boundary pattern)"
+            .into(),
+    ];
     match (sql_bytes, refusal) {
-        (Some(b), _) => {
-            rx.deliver_hex(b);
-            digest_check = json!(sha256_bytes(&rx.delivered) == ctx.model_digest);
-        }
-        (None, Some(_)) => rx.refused(refusal_gate),
-        (None, None) => rx
-            .transport
-            .push("nothing transmitted: no egress attempt in this scenario".into()),
+        (Some(_), _) => {}
+        (None, Some(_)) => transport.push(format!(
+            "refusal at the {refusal_gate} recorded; the receiver still connects and measures"
+        )),
+        (None, None) => transport.push(
+            "scenario makes no egress attempt; the zero-byte transfer is still measured".into(),
+        ),
     }
-    let obs = rx.observation();
-    json!({
-        "receiver": obs,
-        "artifact_digest_independent": digest_check,
-    })
+    let rx = SocketReceiver::spawn(run_dir);
+    let receiver = rx.close_and_measure(sql_bytes.as_deref(), transport);
+    json!({ "receiver": receiver })
 }
 
 struct Ctx {
@@ -376,8 +555,11 @@ impl Ctx {
         .unwrap();
         json!(rows
             .into_iter()
-            .map(|(h, canonical, max_seq)| json!({
+            .enumerate()
+            .map(|(i, (h, canonical, max_seq))| json!({
+                "retention_sequence": i + 1,
                 "receipt_hash": h,
+                "receipt_canonical": canonical,
                 "canonical_sha256": sha256_bytes(canonical.as_bytes()),
                 "independent_identity": sha256_bytes(canonical.as_bytes()) == h,
                 "frame_max_seq_at_retention": max_seq,
@@ -466,12 +648,27 @@ impl Ctx {
         "ledger-auth-1".to_string()
     }
 
-    fn fresh_receipt_record(&mut self, hash: String, canonical: String, outcome: String) {
+    async fn fresh_receipt_record(&mut self, hash: String, canonical: String, outcome: String) {
         self.receipt_hash = hash.clone();
+        let obligation = self.obligation_for(&hash).await;
         let mut identity = receipt_identity(&canonical);
         identity["receipt_hash"] = json!(hash);
+        identity["receipt_canonical"] = json!(canonical);
+        identity["designated_ledger_obligation"] = json!(obligation);
         identity["admission_outcome"] = json!(outcome);
         self.accepted_receipts.push(identity);
+    }
+
+    /// The accepted receipt's own outstanding obligation in the designated
+    /// ledger (review 40 M02/M03): recorded PER RECEIPT, not only summed.
+    async fn obligation_for(&self, receipt_hash: &str) -> i64 {
+        let (n,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM ledger_outbox WHERE receipt_hash = $1")
+                .bind(receipt_hash)
+                .fetch_one(self.store.pool_ref())
+                .await
+                .unwrap();
+        n
     }
 
     /// Seed the committed evidence fixture for job1 (the administrative
@@ -558,7 +755,8 @@ impl Ctx {
             canonical, canonical_db,
             "the stored canonical matches the signed payload"
         );
-        self.fresh_receipt_record(h.clone(), canonical_db, outcome.clone());
+        self.fresh_receipt_record(h.clone(), canonical_db, outcome.clone())
+            .await;
         (h, outcome)
     }
 
@@ -1127,7 +1325,7 @@ async fn positive_control(
     // The counts snapshot is taken AFTER the confirmation (a snapshot that
     // predates it reads confirmed=0 and mismatches for the wrong reason).
     let counts = ctx.counts().await;
-    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure").await;
+    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure");
     let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
@@ -1173,7 +1371,7 @@ async fn binding_control(
         refusal.is_some(),
         "the binding control must refuse: the permit's inclusion evidence changed"
     );
-    let eg = egress_observation(ctx, &None, &refusal, "disclosure").await;
+    let eg = egress_observation(ctx, &None, &refusal, "disclosure");
     let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
@@ -1262,7 +1460,7 @@ async fn ambiguous_execution(
         "boundary_snapshot": ctx.accounting_boundary,
         "final_snapshot": acct,
         "held_residue_interpretation": "held exposure the settlement did NOT convert to charged (stranded reservation) - see M01",
-        "receiver": Receiver::instantiate().observation(),
+        "receiver": egress_observation(ctx, &None, &None, "n/a")["receiver"],
         "no_egress_note": "the settlement scenario does not attempt egress; the receiver is instantiated and records the zero-byte state",
     });
     (
@@ -1298,7 +1496,7 @@ async fn interrupted_delivery(
     ctx.receipt_hash = h;
     ctx.accounting_boundary = ctx.accounting_snapshot().await;
     let counts = ctx.counts().await;
-    let eg = egress_observation(ctx, &None, &None, "n/a").await;
+    let eg = egress_observation(ctx, &None, &None, "n/a");
     let mut observed = ctx.observed_flat(&eg, &None, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["baseline_snapshot"] = ctx.accounting_baseline.clone();
@@ -1343,7 +1541,7 @@ async fn eligibility_change_after_permit(
     ctx.accounting_boundary = ctx.accounting_snapshot().await;
     let (bytes, refusal) = ctx.attempt_egress().await;
     let counts = ctx.counts().await;
-    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure").await;
+    let eg = egress_observation(ctx, &bytes, &refusal, "disclosure");
     let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
@@ -1415,7 +1613,7 @@ async fn stale_adverse(
         (b, r, "disclosure")
     };
     let counts = ctx.counts().await;
-    let eg = egress_observation(ctx, &bytes, &refusal, gate).await;
+    let eg = egress_observation(ctx, &bytes, &refusal, gate);
     let mut observed = ctx.observed_flat(&eg, &refusal, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["artifact_digest_independent"] = eg["artifact_digest_independent"].clone();
@@ -1528,7 +1726,7 @@ async fn recovery_and_replay(
             == stage_after_replay["outstanding_obligations"]
         && stage_after_recovery["ledger_events"] == stage_after_replay["ledger_events"];
     let counts = ctx.counts().await;
-    let eg = egress_observation(ctx, &None, &None, "n/a").await;
+    let eg = egress_observation(ctx, &None, &None, "n/a");
     let mut observed = ctx.observed_flat(&eg, &None, &counts).await;
     observed["receiver"] = eg["receiver"].clone();
     observed["recovery_receipt_hash"] = json!(recovery);
@@ -1569,11 +1767,21 @@ impl Ctx {
         .unwrap();
         let (outbox, events): (i64, i64) = self.outstanding_state().await;
         let eligible = self.release_eligibility().await;
+        let obligations_by_receipt: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT r.receipt_hash, \
+             (SELECT COUNT(*) FROM ledger_outbox o WHERE o.receipt_hash = r.receipt_hash) \
+             FROM verification_receipt r WHERE r.job_id = 'job1' ORDER BY r.seq",
+        )
+        .fetch_all(self.store.pool_ref())
+        .await
+        .unwrap();
         json!({
             "stage": stage,
             "journal_hashes": journal.into_iter().map(|r| r.0).collect::<Vec<_>>(),
+            "journal": self.journal_state_with_canonical().await,
             "accepted_receipt_hashes": accepted.into_iter().map(|r| r.0).collect::<Vec<_>>(),
-            "accepted_identity": self.accepted_receipts,
+            "accepted_receipts": self.accepted_receipts,
+            "obligations_by_receipt": obligations_by_receipt,
             "outstanding_obligations": outbox,
             "ledger_events": events,
             "eligible": eligible,

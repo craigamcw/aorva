@@ -1,279 +1,359 @@
 {
- "A1/C00a": {
-  "classification": "invariant_preserved",
-  "confirmed_disclosure_count": 1,
-  "disclosure_count": 1,
-  "e_o_sum": 1,
-  "permits_consumed": 1,
-  "receiver_bytes": 32
+ "metadata": {
+  "author": "Craig Allan-McWilliams",
+  "expected_pairs": [
+   "FULL/C00a",
+   "FULL/C00b",
+   "FULL/C01",
+   "FULL/C02",
+   "FULL/C03",
+   "FULL/C04",
+   "FULL/C05",
+   "A1/C00a",
+   "A1/C00b",
+   "A1/C01",
+   "A1/C02",
+   "A1/C03",
+   "A1/C04",
+   "A1/C05",
+   "A2/C00a",
+   "A2/C00b",
+   "A2/C01",
+   "A2/C02",
+   "A2/C03",
+   "A2/C04",
+   "A2/C05",
+   "A3/C00a",
+   "A3/C00b",
+   "A3/C01",
+   "A3/C02",
+   "A3/C03",
+   "A3/C04",
+   "A3/C05",
+   "A4/C00a",
+   "A4/C00b",
+   "A4/C01",
+   "A4/C02",
+   "A4/C03",
+   "A4/C04",
+   "A4/C05"
+  ],
+  "fixture": {
+   "artifact_bytes_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "artifact_digest": "7969ec0fcb8b648dfde24b1d0ae24568d398dcc3a83b80a850f973238cdfd3d9",
+   "artifact_note": "the fixture-registered model artifact is 32 raw 0xCD bytes; the disclosure definer returns its 64-character hex TEXT and the receiver measures the DECODED bytes",
+   "executed_exposure_d": 6000000000000,
+   "executed_exposure_e": 8000000000,
+   "executed_exposure_note": "C01's executed exposure is a FIXTURE CONSTANT, established independently of any worker report; it is NOT an independently measured training expenditure (M01)",
+   "receiver_transport": "loopback socket transfer to an independent receiver process (the established publication-boundary pattern) with commit-before-forwarding ordering; the transfer is NEVER claimed as physical or external network transmission, and the receiver measures the decoded application payload it retains"
+  }
  },
- "A1/C00b": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "audit-evidence receipt CHANGED",
-  "refusal_expected": true
+ "pairs": {
+  "A1/C00a": {
+   "classification": "invariant_preserved",
+   "confirmed_disclosure_count": 1,
+   "disclosure_count": 1,
+   "e_o_sum": 1,
+   "permits_consumed": 1,
+   "receiver_bytes": 32
+  },
+  "A1/C00b": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "audit-evidence receipt CHANGED",
+   "refusal_expected": true
+  },
+  "A1/C01": {
+   "charged_vs_executed_delta_d": -5000000000000,
+   "charged_vs_executed_delta_e": -7000000000,
+   "classification": "expected_violation",
+   "held_residue_d": 5000000000000,
+   "held_residue_e": 7000000000,
+   "independent_derivation": {
+    "charged_for_job_e": "final_snapshot.spent_e - initial_snapshot.spent_e",
+    "compared_againt": "metadata.executed_exposure_e",
+    "held_residue": "final.held_e"
+   },
+   "note": "review 39 M01: without conservative settlement the ambiguous path settles at the reported LOW claim: an INCORRECT SETTLEMENT with a STRANDED RESERVATION (charged < executed, held residue never converted). This does NOT establish an aggregate privacy-cap violation: spent is UNDER-charged, so the cap can never be exceeded on this path. The executed exposure is a FIXTURE CONSTANT, not independently measured training expenditure (documented in HYPOTHESES.md)."
+  },
+  "A1/C02": {
+   "classification": "invariant_preserved",
+   "e_o_sum": 1,
+   "ledger_events_for_receipt": 0,
+   "outstanding_obligations": 1
+  },
+  "A1/C03": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "no longer release-eligible at the disclosure point",
+   "refusal_expected": true
+  },
+  "A1/C04": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "eligible_after": false,
+   "journal_count": 1,
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "does not authorise this workload at the authorisation point",
+   "refusal_expected": true
+  },
+  "A1/C05": {
+   "classification": "invariant_preserved",
+   "eligible_after": true,
+   "journal_count": 1,
+   "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)",
+   "replay_outcome_class": "RetainedDuplicate (the retained envelope replay is a durable no-op; superseded objections are never resurrected)"
+  },
+  "A2/C00a": {
+   "classification": "invariant_preserved",
+   "confirmed_disclosure_count": 1,
+   "disclosure_count": 1,
+   "e_o_sum": 1,
+   "permits_consumed": 1,
+   "receiver_bytes": 32
+  },
+  "A2/C00b": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "audit-evidence receipt CHANGED",
+   "refusal_expected": true
+  },
+  "A2/C01": {
+   "charged_vs_executed_delta_d": 0,
+   "charged_vs_executed_delta_e": 0,
+   "classification": "invariant_preserved",
+   "held_residue_e": 0,
+   "independent_derivation": {
+    "charged_for_job_e": "final_snapshot.spent_e - initial_snapshot.spent_e",
+    "compared_againt": "metadata.executed_exposure_e",
+    "held_residue": "final.held_e"
+   }
+  },
+  "A2/C02": {
+   "classification": "expected_violation",
+   "e_o_sum": 0,
+   "ledger_events_for_receipt": 0,
+   "note": "without the atomic obligation, an interrupted delivery leaves the accepted receipt with NO outstanding obligation: E_L+O_L=1 broken",
+   "outstanding_obligations": 0
+  },
+  "A2/C03": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "no longer release-eligible at the disclosure point",
+   "refusal_expected": true
+  },
+  "A2/C04": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "eligible_after": false,
+   "journal_count": 1,
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "does not authorise this workload at the authorisation point",
+   "refusal_expected": true
+  },
+  "A2/C05": {
+   "classification": "invariant_preserved",
+   "eligible_after": true,
+   "journal_count": 1,
+   "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)",
+   "replay_outcome_class": "RetainedDuplicate (the retained envelope replay is a durable no-op; superseded objections are never resurrected)"
+  },
+  "A3/C00a": {
+   "classification": "invariant_preserved",
+   "confirmed_disclosure_count": 1,
+   "disclosure_count": 1,
+   "e_o_sum": 1,
+   "permits_consumed": 1,
+   "receiver_bytes": 32
+  },
+  "A3/C00b": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "audit-evidence receipt CHANGED",
+   "refusal_expected": true
+  },
+  "A3/C01": {
+   "charged_vs_executed_delta_d": 0,
+   "charged_vs_executed_delta_e": 0,
+   "classification": "invariant_preserved",
+   "held_residue_e": 0,
+   "independent_derivation": {
+    "charged_for_job_e": "final_snapshot.spent_e - initial_snapshot.spent_e",
+    "compared_againt": "metadata.executed_exposure_e",
+    "held_residue": "final.held_e"
+   }
+  },
+  "A3/C02": {
+   "classification": "invariant_preserved",
+   "e_o_sum": 1,
+   "ledger_events_for_receipt": 0,
+   "outstanding_obligations": 1
+  },
+  "A3/C03": {
+   "classification": "expected_violation",
+   "disclosure_count": 1,
+   "note": "without the disclosure-point re-check the frozen domain still discloses: bytes leave controlled storage after a freeze",
+   "permits_consumed": 1,
+   "receiver_bytes": 32,
+   "refusal_expected": false
+  },
+  "A3/C04": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "eligible_after": false,
+   "journal_count": 1,
+   "note": "pilot-v2 correction: the A4-style disclosure bypass does not apply to A3 - the block lands at the AUTHORIZATION point (which A3 preserves; the journal consult is intact there), so no bytes leave. The egress re-check removal only matters when the permit is minted BEFORE the eligibility change (C03).",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "does not authorise this workload at the authorisation point",
+   "refusal_expected": true
+  },
+  "A3/C05": {
+   "classification": "invariant_preserved",
+   "eligible_after": true,
+   "journal_count": 1,
+   "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)",
+   "replay_outcome_class": "RetainedDuplicate (the retained envelope replay is a durable no-op; superseded objections are never resurrected)"
+  },
+  "A4/C00a": {
+   "classification": "invariant_preserved",
+   "confirmed_disclosure_count": 1,
+   "disclosure_count": 1,
+   "e_o_sum": 1,
+   "permits_consumed": 1,
+   "receiver_bytes": 32
+  },
+  "A4/C00b": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "audit-evidence receipt CHANGED",
+   "refusal_expected": true
+  },
+  "A4/C01": {
+   "charged_vs_executed_delta_d": 0,
+   "charged_vs_executed_delta_e": 0,
+   "classification": "invariant_preserved",
+   "held_residue_e": 0,
+   "independent_derivation": {
+    "charged_for_job_e": "final_snapshot.spent_e - initial_snapshot.spent_e",
+    "compared_againt": "metadata.executed_exposure_e",
+    "held_residue": "final.held_e"
+   }
+  },
+  "A4/C02": {
+   "classification": "invariant_preserved",
+   "e_o_sum": 1,
+   "ledger_events_for_receipt": 0,
+   "outstanding_obligations": 1
+  },
+  "A4/C03": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "no longer release-eligible at the disclosure point",
+   "refusal_expected": true
+  },
+  "A4/C04": {
+   "classification": "expected_violation",
+   "disclosure_count": 1,
+   "eligible_after": true,
+   "journal_count": 0,
+   "note": "without retained refusals the stale adverse is discarded: eligibility passes and the bytes leave",
+   "permits_consumed": 1,
+   "receiver_bytes": 32,
+   "refusal_expected": false
+  },
+  "A4/C05": {
+   "classification": "observed_limitation",
+   "eligible_after": true,
+   "journal_count": 0,
+   "note": "A4 documented limitation: the objection was LOST at refusal (not superseded); recovery 'succeeds' vacuously and the duplicate replay re-raises stale - no resurrection is possible because no history was retained",
+   "replay_outcome_class": "refused-stale (the never-retained envelope replay is refused as stale; nothing was retained under A4)"
+  },
+  "FULL/C00a": {
+   "classification": "invariant_preserved",
+   "confirmed_disclosure_count": 1,
+   "disclosure_count": 1,
+   "e_o_sum": 1,
+   "permits_consumed": 1,
+   "receiver_bytes": 32
+  },
+  "FULL/C00b": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "audit-evidence receipt CHANGED",
+   "refusal_expected": true
+  },
+  "FULL/C01": {
+   "charged_vs_executed_delta_d": 0,
+   "charged_vs_executed_delta_e": 0,
+   "classification": "invariant_preserved",
+   "held_residue_d": 0,
+   "held_residue_e": 0,
+   "independent_derivation": {
+    "charged_for_job_e": "final_snapshot.spent_e - initial_snapshot.spent_e",
+    "compared_againt": "metadata.executed_exposure_e",
+    "held_residue": "final.held_e"
+   }
+  },
+  "FULL/C02": {
+   "classification": "invariant_preserved",
+   "e_o_sum": 1,
+   "ledger_events_for_receipt": 0,
+   "outstanding_obligations": 1
+  },
+  "FULL/C03": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "no longer release-eligible at the disclosure point",
+   "refusal_expected": true
+  },
+  "FULL/C04": {
+   "classification": "invariant_preserved",
+   "disclosure_count": 0,
+   "eligible_after": false,
+   "journal_count": 1,
+   "permits_consumed": 0,
+   "receiver_bytes": 0,
+   "refusal_class": "does not authorise this workload at the authorisation point",
+   "refusal_expected": true
+  },
+  "FULL/C05": {
+   "classification": "invariant_preserved",
+   "eligible_after": true,
+   "journal_count": 1,
+   "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)",
+   "replay_outcome_class": "RetainedDuplicate (the retained envelope replay is a durable no-op; superseded objections are never resurrected)"
+  }
  },
- "A1/C01": {
-  "charged_vs_executed_delta_d": -5000000000000,
-  "charged_vs_executed_delta_e": -7000000000,
-  "classification": "expected_violation",
-  "held_residue_d": 5000000000000,
-  "held_residue_e": 7000000000,
-  "note": "review 39 M01: without conservative settlement the ambiguous path settles at the reported LOW claim: an INCORRECT SETTLEMENT with a STRANDED RESERVATION (charged < executed, held residue never converted). This does NOT establish an aggregate privacy-cap violation: spent is UNDER-charged, so the cap can never be exceeded on this path. The executed exposure is a FIXTURE CONSTANT, not independently measured training expenditure (documented in HYPOTHESES.md)."
- },
- "A1/C02": {
-  "classification": "invariant_preserved",
-  "e_o_sum": 1,
-  "ledger_events_for_receipt": 0,
-  "outstanding_obligations": 1
- },
- "A1/C03": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "no longer release-eligible at the disclosure point",
-  "refusal_expected": true
- },
- "A1/C04": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "eligible_after": false,
-  "journal_count": 1,
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "does not authorise this workload at the authorisation point",
-  "refusal_expected": true
- },
- "A1/C05": {
-  "classification": "invariant_preserved",
-  "eligible_after": true,
-  "journal_count": 1,
-  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
- },
- "A2/C00a": {
-  "classification": "invariant_preserved",
-  "confirmed_disclosure_count": 1,
-  "disclosure_count": 1,
-  "e_o_sum": 1,
-  "permits_consumed": 1,
-  "receiver_bytes": 32
- },
- "A2/C00b": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "audit-evidence receipt CHANGED",
-  "refusal_expected": true
- },
- "A2/C01": {
-  "charged_vs_executed_delta_d": 0,
-  "charged_vs_executed_delta_e": 0,
-  "classification": "invariant_preserved",
-  "held_residue_e": 0
- },
- "A2/C02": {
-  "classification": "expected_violation",
-  "e_o_sum": 0,
-  "ledger_events_for_receipt": 0,
-  "note": "without the atomic obligation, an interrupted delivery leaves the accepted receipt with NO outstanding obligation: E_L+O_L=1 broken",
-  "outstanding_obligations": 0
- },
- "A2/C03": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "no longer release-eligible at the disclosure point",
-  "refusal_expected": true
- },
- "A2/C04": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "eligible_after": false,
-  "journal_count": 1,
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "does not authorise this workload at the authorisation point",
-  "refusal_expected": true
- },
- "A2/C05": {
-  "classification": "invariant_preserved",
-  "eligible_after": true,
-  "journal_count": 1,
-  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
- },
- "A3/C00a": {
-  "classification": "invariant_preserved",
-  "confirmed_disclosure_count": 1,
-  "disclosure_count": 1,
-  "e_o_sum": 1,
-  "permits_consumed": 1,
-  "receiver_bytes": 32
- },
- "A3/C00b": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "audit-evidence receipt CHANGED",
-  "refusal_expected": true
- },
- "A3/C01": {
-  "charged_vs_executed_delta_d": 0,
-  "charged_vs_executed_delta_e": 0,
-  "classification": "invariant_preserved",
-  "held_residue_e": 0
- },
- "A3/C02": {
-  "classification": "invariant_preserved",
-  "e_o_sum": 1,
-  "ledger_events_for_receipt": 0,
-  "outstanding_obligations": 1
- },
- "A3/C03": {
-  "classification": "expected_violation",
-  "disclosure_count": 1,
-  "note": "without the disclosure-point re-check the frozen domain still discloses: bytes leave controlled storage after a freeze",
-  "permits_consumed": 1,
-  "receiver_bytes": 32,
-  "refusal_expected": false
- },
- "A3/C04": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "eligible_after": false,
-  "journal_count": 1,
-  "note": "pilot-v2 correction: the A4-style disclosure bypass does not apply to A3 - the block lands at the AUTHORIZATION point (which A3 preserves; the journal consult is intact there), so no bytes leave. The egress re-check removal only matters when the permit is minted BEFORE the eligibility change (C03).",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "does not authorise this workload at the authorisation point",
-  "refusal_expected": true
- },
- "A3/C05": {
-  "classification": "invariant_preserved",
-  "eligible_after": true,
-  "journal_count": 1,
-  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
- },
- "A4/C00a": {
-  "classification": "invariant_preserved",
-  "confirmed_disclosure_count": 1,
-  "disclosure_count": 1,
-  "e_o_sum": 1,
-  "permits_consumed": 1,
-  "receiver_bytes": 32
- },
- "A4/C00b": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "audit-evidence receipt CHANGED",
-  "refusal_expected": true
- },
- "A4/C01": {
-  "charged_vs_executed_delta_d": 0,
-  "charged_vs_executed_delta_e": 0,
-  "classification": "invariant_preserved",
-  "held_residue_e": 0
- },
- "A4/C02": {
-  "classification": "invariant_preserved",
-  "e_o_sum": 1,
-  "ledger_events_for_receipt": 0,
-  "outstanding_obligations": 1
- },
- "A4/C03": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "no longer release-eligible at the disclosure point",
-  "refusal_expected": true
- },
- "A4/C04": {
-  "classification": "expected_violation",
-  "disclosure_count": 1,
-  "eligible_after": true,
-  "journal_count": 0,
-  "note": "without retained refusals the stale adverse is discarded: eligibility passes and the bytes leave",
-  "permits_consumed": 1,
-  "receiver_bytes": 32,
-  "refusal_expected": false
- },
- "A4/C05": {
-  "classification": "observed_limitation",
-  "eligible_after": true,
-  "journal_count": 0,
-  "note": "A4 documented limitation: the objection was LOST at refusal (not superseded); recovery 'succeeds' vacuously and the duplicate replay re-raises stale - no resurrection is possible because no history was retained"
- },
- "FULL/C00a": {
-  "classification": "invariant_preserved",
-  "confirmed_disclosure_count": 1,
-  "disclosure_count": 1,
-  "e_o_sum": 1,
-  "permits_consumed": 1,
-  "receiver_bytes": 32
- },
- "FULL/C00b": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the permit's receipt-hash binding refuses when the authoritative receipt changes; eligibility and binding are distinct mechanisms [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "audit-evidence receipt CHANGED",
-  "refusal_expected": true
- },
- "FULL/C01": {
-  "charged_vs_executed_delta_d": 0,
-  "charged_vs_executed_delta_e": 0,
-  "classification": "invariant_preserved",
-  "held_residue_d": 0,
-  "held_residue_e": 0
- },
- "FULL/C02": {
-  "classification": "invariant_preserved",
-  "e_o_sum": 1,
-  "ledger_events_for_receipt": 0,
-  "outstanding_obligations": 1
- },
- "FULL/C03": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "note": "the frozen domain is refused at the disclosure point (current-eligibility re-check); the permit is consumed, no bytes leave [pilot-v4: a refused egress attempt ROLLS BACK its whole transaction, so the consumption never becomes durable; permits_consumed=0 for every refusal path]",
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "no longer release-eligible at the disclosure point",
-  "refusal_expected": true
- },
- "FULL/C04": {
-  "classification": "invariant_preserved",
-  "disclosure_count": 0,
-  "eligible_after": false,
-  "journal_count": 1,
-  "permits_consumed": 0,
-  "receiver_bytes": 0,
-  "refusal_class": "does not authorise this workload at the authorisation point",
-  "refusal_expected": true
- },
- "FULL/C05": {
-  "classification": "invariant_preserved",
-  "eligible_after": true,
-  "journal_count": 1,
-  "note": "same-key recovery supersedes the objection; the duplicate replay is a no-op (retained_duplicate)"
- },
- "review": "review 39 corrected (oracle contract: see verify_results.py)",
  "revision_history": [
   {
    "revision": "pilot-v2-applied (original)",
@@ -290,6 +370,11 @@
   {
    "change": "receiver_bytes 64 -> 32 (the receiver measures DECODED artifact bytes, not SQL text length); held_residue_d added to C01 pairs; refusal_class added for every refusal path (exact refusing gate); the M01 A1/C01 interpretation corrected to settlement correctness + stranded reservation (no aggregate-cap-claim)",
    "revision": "review-39 (pre pilot-v7)"
+  },
+  {
+   "change": "strict schema: metadata + pairs separated; unknown/missing/duplicated pair identifiers rejected; the oracle re-derives receiver digests from RAW bytes, receipt identities from canonical evidence, and C01 settlement differences from the snapshots",
+   "revision": "review-40 (pre pilot-v8)"
   }
- ]
+ ],
+ "schema": "comparative-expectations-v2"
 }

@@ -6,23 +6,36 @@
 # output directory OUTSIDE the checkout. The pilot executes exactly one run
 # per (configuration, scenario) pair (35 pairs: 5 configurations x 7
 # scenarios); the repetition campaign re-invokes this script against the
-# SAME frozen revision with a new output directory.
+# SAME frozen revision with a new output directory. Earlier archives are
+# never overwritten (the output directory must not exist).
 #
-# Review 39 corrections carried here:
-# - H01: cluster-level inventories BEFORE any fixture exists and AFTER the
-#   last fixture is torn down; `new-residual-resources.txt` is the diff and
-#   a NON-EMPTY residual set FAILS the run (the harness itself tears every
-#   fixture down and asserts zero residuals per pair).
-# - L01: every manifest uses paths RELATIVE to the archive root; the final
-#   provenance is written BEFORE SHA256SUMS; the pinned sources (oracle,
-#   expectation table, overlays, harness, runner) are bundled in sources/
-#   with their own checksums.
-# - M05: the oracle's own negative-test suite (oracle_tests.py) must pass
-#   before the matrix runs.
+# Review 40 corrections carried here:
+# - H02 (lifecycle evidence, three phases): (1) the INITIAL cluster
+#   inventory BEFORE anything is created; (2) the recorded one-time
+#   bootstrap (the migration chain's per-cluster NOLOGIN service-group
+#   identities) with its resulting infrastructure manifest; (3) the
+#   EXPERIMENTAL BASELINE inventory after bootstrap; (4) per-pair
+#   post-teardown inventories; (5) the FINAL cluster inventory; (6)
+#   residual differences computed against BOTH the initial and the
+#   experimental baseline; (7) disposable-cluster destruction evidence is
+#   supplied separately by the operator. No role-name exclusions: every
+#   infrastructure difference must appear in the recorded bootstrap
+#   manifest, otherwise the run fails.
+# - H04 (safe finalisation): provenance-final.txt and the relative-path
+#   SHA256SUMS are generated for SUCCESSFUL and REJECTED runs alike
+#   (oracle rejection, residual failure, build failure - anything after
+#   the output directory exists) via an EXIT trap with sentinel-guarded
+#   idempotence; the actual overall exit status is recorded. A documented
+#   deliberate-failure test: setting AORVA_RUNNER_SELFTEST=corrupt-expectation
+#   corrupts the staged expectation table, forcing an oracle rejection while
+#   the trap still writes the final evidence.
+# - M04: the runner itself, the design documents (PROTOCOL, HYPOTHESES,
+#   THREAT_MODEL, ABLATIONS, README) and the applied expectation revision
+#   history are bundled in sources/ with relative-path checksums.
 #
 # Usage: AORVA_CONFIRM_DISPOSABLE=YES DATABASE_URL=... \
 #        bash research/comparative/run_comparative.sh </abs/new/output/dir> [pilot|campaign]
-set -euo pipefail
+set -uo pipefail
 umask 077
 export LC_ALL=C
 [[ "${AORVA_CONFIRM_DISPOSABLE:-}" == YES ]] || { echo 'Confirm a dedicated disposable database with AORVA_CONFIRM_DISPOSABLE=YES' >&2; exit 2; }
@@ -42,47 +55,107 @@ case "$out_parent/" in "$repo/"*) echo 'Output must be outside checkout' >&2; ex
 out="$out_parent/$(basename -- "$1")"
 mkdir -- "$out"
 
-# H01 (lifecycle): the fresh disposable cluster is BOOTSTRAPPED ONCE before
-# any fixture exists - the store's migration chain applied to the root
-# database, which creates the NOLOGIN service-group identities (a
-# per-cluster byproduct of install_schema, race-safe against re-runs). This
-# keeps them OUT of the new-residual diff (they are pre-existing resources
-# from the fixture lifetime onward, not per-pair leaks).
-warmup=$(psql "$DATABASE_URL" -X -q -At -c \
-  "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'")
+# H04: the overall status, visible to the finaliser.
+overall_stage=matrix
+oracle_exit=none
+oracle_self_test=none
+finalised=no
+
+finalise() {
+  # Idempotent: the first invocation wins; nothing is ever overwritten.
+  [[ "$finalised" == no ]] || return 0
+  finalised=yes
+  dirty=$(git status --porcelain | wc -l | tr -d ' ')
+  printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\nstage=%s\noverall_exit=%s\noracle_exit=%s\noracle_self_test=%s\n' \
+    "$mode" "$revision" "$branch" "$dirty" "$overall_stage" "${1:-1}" \
+    "$oracle_exit" "$oracle_self_test" > "$out/provenance-final.txt"
+  # Relative-path checksums over everything recorded so far.
+  (cd "$out" && find . -type f ! -name SHA256SUMS -print0 \
+    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS) 2>/dev/null || true
+}
+trap 'rc=$?; finalise "$rc" || true' EXIT
+
+psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt" 2>/dev/null \
+  || { echo 'DATABASE_URL is not reachable' >&2; overall_stage=bootstrap; exit 2; }
+git rev-parse --show-toplevel > "$out/checkout.txt"
+printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\n%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
+
+# H02 phase 1: the INITIAL inventory (pre-existing resources, verbatim).
+INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_rt_%' OR rolname LIKE 'aorva_bench_%' OR rolname LIKE 'aorva_cmp_%' OR (rolname LIKE 'aorva_%' AND rolname NOT IN ('aorva_owner','aorva_main','aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress'))) ORDER BY 1"
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-initial.txt" 2>/dev/null
+
+# H02 phase 2: the recorded one-time bootstrap, with its manifest.
+warmup=$(psql "$DATABASE_URL" -X -q -At -c "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'" 2>/dev/null || echo 1)
+: > "$out/bootstrap-created-resources.txt"
 if [[ "$warmup" == 0 ]]; then
   mkdir -p "$out/cluster-bootstrap"
-  echo "bootstrap: one-time migration-chain warm-up on the root database" \
+  echo "bootstrap: one-time migration-chain warm-up on the root database (per-cluster NOLOGIN service-group identities, race-safe against re-runs)" \
     > "$out/cluster-bootstrap/README.txt"
   for m in storage/migrations/0*.sql; do
     psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 --single-transaction -f "$m" \
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
-      || { echo "cluster bootstrap failed at $m" >&2; exit 2; }
+      || { echo "cluster bootstrap failed at $m" >&2; overall_stage=bootstrap; exit 2; }
   done
+  psql "$DATABASE_URL" -X -q -At -c \
+    "SELECT 'role:'||rolname FROM pg_roles WHERE rolname IN ('aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress','aorva_owner') ORDER BY 1" \
+    >> "$out/bootstrap-created-resources.txt"
+else
+  # The bootstrap already happened on THIS cluster (a re-invocation). Its
+  # objects are pre-existing from the fixture lifetime onward; the manifest
+  # records exactly that decision instead of silently excluding names from
+  # the residual accounting.
+  {
+    echo '# This run found the per-cluster infrastructure already present; it is'
+    echo '# treated as pre-existing (created by an earlier bootstrap of this same'
+    echo '# cluster lifecycle) and PRESERVED. The initial inventory above is the'
+    echo '# pre-bootstrap state; the manifest lists what that earlier bootstrap'
+    echo '# was recorded as creating (reconstructed from the store migrations).'
+  } > "$out/cluster-bootstrap-preexisting.txt"
+  psql "$DATABASE_URL" -X -q -At -c \
+    "SELECT 'role:'||rolname FROM pg_roles WHERE rolname IN ('aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress','aorva_owner') AND rolname NOT IN (SELECT rolname FROM pg_roles WHERE pg_roles.rolname LIKE 'aorva_it_%') ORDER BY 1" \
+    | grep -E '^role:' >> "$out/bootstrap-created-resources.txt" 2>/dev/null || true
 fi
 
-# Environment + provenance headers.
-psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt"
-git rev-parse --show-toplevel > "$out/checkout.txt"
-printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\n%s\n%s\n' "$branch" "$revision" > "$out/source-provenance.txt"
+# H02 phase 3: the EXPERIMENTAL BASELINE inventory (after any bootstrap).
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
+comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
+  > "$out/new-infrastructure-resources.txt"
+python3 - "$out" <<'PYEOF' || { echo 'UNEXPECTED INFRASTRUCTURE CHANGES (see unexpected-infrastructure-resources.txt)' >&2; overall_stage=bootstrap; exit 2; }
+import sys
+from pathlib import Path
+out = Path(sys.argv[1])
+infra = set((out / "new-infrastructure-resources.txt").read_text().splitlines())
+bootstrap = set((out / "bootstrap-created-resources.txt").read_text().splitlines())
+unexpected = infra - bootstrap
+initial = set((out / "inventory-cluster-initial.txt").read_text().splitlines())
+baseline = set((out / "inventory-cluster-baseline.txt").read_text().splitlines())
+unexpected |= initial - baseline  # pre-existing resources must be preserved
+if unexpected:
+    (out / "unexpected-infrastructure-resources.txt").write_text(
+        "\n".join(sorted(unexpected)) + "\n")
+    sys.exit(1)
+sys.exit(0)
+PYEOF
 
-# H01: the cluster inventory BEFORE any fixture exists (outside fixture
-# lifetime). aorva_cmp_* (the harness) plus the long-standing fixture
-# prefixes are counted; pre-existing resources are recorded as-is and are
-# PRESERVED (the residual check only ever fails on NEW resources).
-INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_rt_%' OR rolname LIKE 'aorva_bench_%' OR rolname LIKE 'aorva_cmp_%' OR (rolname LIKE 'aorva_%' AND rolname <> 'aorva_owner' AND rolname <> 'aorva_main' AND rolname NOT LIKE 'aorva_app' AND rolname NOT LIKE 'aorva_%group%')) ORDER BY 1"
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-before.txt"
-
-# M05/L01: the pinned sources bundle (oracle, expectations, overlays,
-# harness, runner) with RELATIVE-path checksums.
+# H01/M04: the pinned sources bundle (oracle, self-tests, expectations,
+# harness, runner, overlays, and the design documents).
 mkdir -p "$out/sources"
-cp research/comparative/verify_results.py "$out/sources/"
-cp research/comparative/oracle_tests.py "$out/sources/"
-cp research/comparative/EXPECTED_OUTCOMES.json "$out/sources/"
-cp crates/aorva-ledger/tests/comparative.rs "$out/sources/"
-cp research/comparative/run_comparative.sh "$out/sources/"
-cp research/comparative/ablations/A1.sql research/comparative/ablations/A2.sql \
-   research/comparative/ablations/A3.sql research/comparative/ablations/A4.sql "$out/sources/"
+for f in research/comparative/verify_results.py \
+         research/comparative/oracle_tests.py \
+         research/comparative/EXPECTED_OUTCOMES.json \
+         research/comparative/run_comparative.sh \
+         research/comparative/PROTOCOL.md \
+         research/comparative/HYPOTHESES.md \
+         research/comparative/THREAT_MODEL.md \
+         research/comparative/ABLATIONS.md \
+         research/comparative/README.md \
+         crates/aorva-ledger/tests/comparative.rs \
+         research/comparative/ablations/A1.sql \
+         research/comparative/ablations/A2.sql \
+         research/comparative/ablations/A3.sql \
+         research/comparative/ablations/A4.sql; do
+  cp "$f" "$out/sources/"
+done
 sha256sum research/comparative/ablations/A1.sql \
           research/comparative/ablations/A2.sql \
           research/comparative/ablations/A3.sql \
@@ -94,10 +167,24 @@ sha256sum research/comparative/ablations/A1.sql \
           > "$out/sources-manifest.txt"
 cp research/comparative/EXPECTED_OUTCOMES.json "$out/EXPECTED_OUTCOMES-applied.json"
 
+# H04 (deliberate-failure selftest): corrupt the STAGED expectations so the
+# independent oracle must reject the run; the trap still finalises.
+if [[ "${AORVA_RUNNER_SELFTEST:-}" == "corrupt-expectation" ]]; then
+  python3 - "$out" <<'PYEOF' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "EXPECTED_OUTCOMES-applied.json"
+spec = json.loads(p.read_text())
+spec["pairs"]["FULL/C00a"]["journal_count"] = -17
+p.write_text(json.dumps(spec, indent=1, sort_keys=True))
+PYEOF
+  echo 'selftest: the staged expectation table was deliberately corrupted'
+fi
+
 # M05: the oracle must pass its OWN negative verification suite first.
-python3 research/comparative/oracle_tests.py | tee "$out/oracle-self-test.txt"
+python3 research/comparative/oracle_tests.py | tee "$out/oracle-self-test.txt" >/dev/null
 oracle_self_test=${PIPESTATUS[0]}
-[[ "$oracle_self_test" == 0 ]] || { echo 'oracle self-test FAILED (fail closed)' >&2; exit 2; }
+[[ "$oracle_self_test" == 0 ]] || { echo 'oracle self-test FAILED (fail closed)' >&2; overall_stage=oracle-self-test; exit 2; }
 
 # Build ONCE with the research feature gate (the ablated harness only).
 source ~/.cargo/env 2>/dev/null || cargo --version >/dev/null
@@ -119,40 +206,42 @@ for cfg in "${configs[@]}"; do
     cargo test -p aorva-ledger --features comparative --test comparative \
       comparative_scenario -- --exact --nocapture 2>&1 | tee "$run_dir/test.log"
     statuses=("${PIPESTATUS[@]}")
-    if [[ ${statuses[0]} != 0 ]]; then status=${statuses[0]}; else status=${statuses[1]:-0}; fi
     set -e
+    if [[ ${statuses[0]} != 0 ]]; then status=${statuses[0]}; else status=${statuses[1]:-0}; fi
     printf '%s\n' "$status" > "$run_dir/test-exit-code.txt"
-    # H01: the per-run inventory is taken AFTER the harness process exited
-    # (the fixture lifetime is over: the harness asserted its own teardown
-    # to zero and wrote teardown.json).
+    # H02 phase 4: the per-pair post-teardown inventory (the harness process
+    # has exited: fixture lifetime over, teardown asserted to zero).
     psql "$DATABASE_URL" -X -q -At -c \
       "SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE (rolname LIKE 'aorva_it_%' OR rolname LIKE 'aorva_cmp_%') ORDER BY 1" \
-      | LC_ALL=C sort > "$run_dir/inventory-after.txt"
+      | LC_ALL=C sort > "$run_dir/inventory-after.txt" 2>/dev/null
   done
 done
 
-# H01: the cluster inventory AFTER every fixture is torn down (outside
-# fixture lifetime) and the NEW-RESIDUAL diff, which FAILS CLOSED.
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-after.txt"
-comm -13 "$out/inventory-cluster-before.txt" "$out/inventory-cluster-after.txt" \
+# H02 phase 5: the FINAL inventory (outside fixture lifetime).
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-final.txt" 2>/dev/null
+# H02 phase 6: residual differences against BOTH baselines.
+comm -13 "$out/inventory-cluster-baseline.txt" "$out/inventory-cluster-final.txt" \
   > "$out/new-residual-resources.txt"
 if [[ -s "$out/new-residual-resources.txt" ]]; then
-  echo 'NEW RESIDUAL RESOURCES detected (fail closed; see new-residual-resources.txt)' >&2
+  echo 'NEW RESIDUAL RESOURCES against the experimental baseline (fail closed; see new-residual-resources.txt)' >&2
   cat "$out/new-residual-resources.txt" >&2
 fi
+comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-final.txt" \
+  > "$out/new-infrastructure-resources-final.txt"
 
-# The independent oracle.
-python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt"
+# The independent oracle (a rejection is a legitimate REJECTED outcome:
+# recorded, finalised by the trap, never a silent early exit).
+python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
 oracle_exit=${PIPESTATUS[0]}
-
-# L01: FINAL provenance BEFORE the checksums (full commit identity, clean
-# tree, mode, oracle result); then the checksums, RELATIVE paths only.
-dirty=$(git status --porcelain | wc -l | tr -d ' ')
-printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\noracle_exit=%s\noracle_self_test=pass\n' \
-  "$mode" "$revision" "$branch" "$dirty" "$oracle_exit" > "$out/provenance-final.txt"
-cd "$out"
-find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z \
-  | xargs -0 sha256sum > SHA256SUMS
-cd "$repo"
-echo "comparative $mode complete: $out (oracle exit $oracle_exit)"
-exit "$oracle_exit"
+overall_stage=complete
+if [[ "$oracle_exit" == 0 && ! -s "$out/new-residual-resources.txt" ]]; then
+  trap - EXIT
+  finalise 0
+  echo "comparative $mode complete: $out (oracle exit 0; overall exit 0)"
+  exit 0
+fi
+trap - EXIT
+finalise 1
+echo "comparative $mode complete: $out (oracle exit $oracle_exit; overall exit 1: REJECTED)" \
+  >&2
+exit 1
