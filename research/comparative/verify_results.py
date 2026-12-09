@@ -568,6 +568,77 @@ def main() -> int:
                             problems.append(
                                 f"stage {stage_name!r}: the obligation aggregate {outstanding} "
                                 f"does not reconcile with the per-receipt flags (sum {total})")
+                # REVIEW 44 M01: remaining recovery invariants, all
+                # expectation-free. (a) The ORIGINAL accepted receipt
+                # identities survive the recovery transition, which adds
+                # EXACTLY ONE legitimate additional accepted receipt.
+                ok_o, before_hashes = req(before, "accepted_receipt_hashes")
+                if ok_o and isinstance(before_hashes, list) and before_hashes:
+                    for stage_rec_i, stage_label_i in (
+                            (after_adv, "after_stale_adverse"),
+                            (after_rec, "after_recovery"),
+                            (after_replay, "after_replay")):
+                        ok_s, hashes_s = req(stage_rec_i, "accepted_receipt_hashes")
+                        if ok_s and isinstance(hashes_s, list):
+                            missing_original = sorted(set(before_hashes) - set(hashes_s))
+                            if missing_original:
+                                problems.append(
+                                    f"{stage_label_i}: the ORIGINAL accepted receipt identities "
+                                    f"do not survive the transition (missing {missing_original})")
+                    ok_r, recovery_hashes = req(after_rec, "accepted_receipt_hashes")
+                    if ok_r and isinstance(recovery_hashes, list):
+                        added = sorted(set(recovery_hashes) - set(before_hashes))
+                        if len(added) != 1:
+                            problems.append(
+                                "after_recovery: the recovery transition must add EXACTLY ONE "
+                                f"additional accepted receipt (added {added})")
+                # (b) the retention journal is IDENTITY-STABLE from its
+                # retention stage through recovery and replay: canonical
+                # identities reconcile with journal_hashes at every stage
+                # and (receipt_hash, retention_sequence) tuples remain
+                # unchanged across the three stages.
+                journal_snapshots = []
+                for stage_rec_j, stage_label_j in (
+                        (after_adv, "after_stale_adverse"),
+                        (after_rec, "after_recovery"),
+                        (after_replay, "after_replay")):
+                    ok_j, jour = req(stage_rec_j, "journal")
+                    ok_h, jhashes = req(stage_rec_j, "journal_hashes")
+                    if ok_j and ok_h and isinstance(jour, list) and isinstance(jhashes, list):
+                        entry_hashes = [e.get("receipt_hash") for e in jour
+                                        if isinstance(e, dict)]
+                        if entry_hashes != jhashes:
+                            problems.append(
+                                f"{stage_label_j}: the journal canonical inventory identities do "
+                                "not reconcile with the journal_hashes list")
+                        seqs = [e.get("retention_sequence") for e in jour
+                                if isinstance(e, dict)]
+                        if any(e.get("retention_sequence") is None
+                               for e in jour if isinstance(e, dict)):
+                            problems.append(
+                                f"{stage_label_j}: a journal entry lacks its retention sequence")
+                        journal_snapshots.append(
+                            (stage_label_j, tuple(jhashes), tuple(seqs)))
+                        # (c) per-receipt obligation identities and counts
+                        obligations = stage_rec_j.get("obligations_by_receipt")
+                        ok_a, accepted_here = req(stage_rec_j, "accepted_receipt_hashes")
+                        if isinstance(obligations, list) and ok_a \
+                                and isinstance(accepted_here, list):
+                            ob_keys = [e[0] for e in obligations
+                                       if isinstance(e, list) and len(e) == 2]
+                            if len(set(ob_keys)) != len(ob_keys):
+                                problems.append(
+                                    f"{stage_label_j}: duplicate per-receipt obligation "
+                                    "identities")
+                            if len(ob_keys) != len(accepted_here):
+                                problems.append(
+                                    f"{stage_label_j}: {len(ob_keys)} per-receipt obligations "
+                                    f"for {len(accepted_here)} accepted receipts at the stage")
+                stable_journals = {(h, s) for _, h, s in journal_snapshots if h or s}
+                if len(stable_journals) > 1:
+                    problems.append(
+                        "the retention journal identity/sequence set CHANGES across the "
+                        "retention -> recovery -> replay stages (must remain unchanged)")
                 ok_p, adv_hashes = req(after_adv, "journal_hashes")
                 if ok_p and adv_hashes:
                     ok_e, stage_el = req(after_adv, "eligible")

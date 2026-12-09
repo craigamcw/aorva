@@ -1,25 +1,48 @@
 #!/usr/bin/env python3
 """Aorva comparative failure-resilience — cross-repetition summary verifier.
 
-Review 42 campaign deliverable. Reads the three repetition
-directories produced by research/comparative/run_campaign.sh and
+Review 44 H03: this verifier verifies the ACTUAL repetition evidence, not
+just previously generated reports, and never mutates it. It performs every
+advertised provenance check:
 
-  1. re-derives every core integrity property the independent oracle
-     relies on, for EACH repetition (applied-expectations digest equals
-     the campaign-pinned digest; oracle reports exist with exit 0 recorded
-     in the provenance; 35 pairs recorded; teardown zero-residual probes);
-  2. verifies the per-pair CLASSIFICATION is IDENTICAL across the three
-     repetitions (determinism = repeatability evidence, NOT independent
-     statistical samples — no variance statistic is derived);
-  3. verifies the measured headline values are byte-identical where the
-     protocol requires determinism (test exit codes, teardown remaining
-     counts, receiver byte counts, journal counts, C08a/C00 exit codes)
-     and reports (without filtering) any differing pair;
+  1. exactly three repetition directories (campaign-r1/r2/r3, no extras);
+  2. exactly 35 unique expected pairs per repetition (from the oracle
+     report AND from the run directories on disk);
+  3. the producing revision is identical across repetitions AND matches
+     the campaign-pinned revision recorded in campaign-manifest.txt;
+  4. a clean recorded source state (tree_dirty_files=0 in every
+     provenance-final.txt);
+  5. identical required source fingerprints across repetitions — harness,
+     ablation overlays, oracle, oracle self-tests, expectations table and
+     BOTH runners — verified against the sources-manifest.txt files AND
+     against the archived sources/ copies where present;
+  6. complete per-repetition manifest coverage: every SHA256SUMS line
+     names an existing file whose digest actually matches (recomputed
+     here, in read-only fashion);
+  7. identical applied expectation digests: the ACTUAL applied file is
+     hashed here (the recorded digest file is NOT trusted); the real
+     applied EXPECTED_OUTCOMES-applied.json, its recorded digest, the
+     campaign expectation file and the pinned digest must all agree;
+  8. the applied expectations carry schema comparative-expectations-v2.2
+     for campaign executions;
+  9. actual per-pair measured outcomes are consistent across repetitions
+     (records loaded from each repetition's run directories and compared
+     field-by-field, EXCLUDING volatile timing and generated run/fixture
+     identifiers; everything else is compared, including recovery-timeline
+     stages, receiver evidence, admission outcomes, canonical receipt
+     evidence and accounting snapshots);
+ 10. successful recorded oracle and overall exits;
+ 11. zero INDEPENDENTLY derived residual resources: the baseline->final
+     inventory diff is recomputed from each repetition's inventory files
+     and must be empty, and pre-existing resources must be preserved.
 
-  4. verifies the campaign expectation digest matches the pinned value.
+Nothing inside the repetition directories is rewritten: revalidation is
+read-only (no report regeneration, no manifest regeneration). The ONLY
+files written are campaign-summary.json and campaign-evidence-manifest.txt
+at the campaign parent; the evidence manifest covers all repetition
+evidence and summary files.
 
 Exit codes: 0 verified; 1 verification failures; 2 infrastructure/schema.
-The verifier never rewrites repetition evidence.
 
 Usage: summarize_campaign.py <campaign-parent> <pinned-expectations-sha256>
 """
@@ -31,131 +54,342 @@ import json
 import sys
 from pathlib import Path
 
-REPETITIONS = ("campaign-r1", "campaign-r2", "campaign-r3")
+REPETITION_NAMES = ("campaign-r1", "campaign-r2", "campaign-r3")
+CAMPAIGN_SCHEMA_REQUIRED = "comparative-expectations-v2.2"
+
+# provenance fingerprint files that MUST be covered by every repetition's
+# sources-manifest.txt (harness, overlays, oracle + self-tests, the
+# expectations table and BOTH runners)
+REQUIRED_FINGERPRINT_FILES = (
+    "crates/aorva-ledger/tests/comparative.rs",
+    "research/comparative/ablations/A1.sql",
+    "research/comparative/ablations/A2.sql",
+    "research/comparative/ablations/A3.sql",
+    "research/comparative/ablations/A4.sql",
+    "research/comparative/verify_results.py",
+    "research/comparative/oracle_tests.py",
+    "research/comparative/EXPECTED_OUTCOMES.json",
+    "research/comparative/run_comparative.sh",
+    "research/comparative/run_campaign.sh",
+    "research/comparative/summarize_campaign.py",
+)
+
+# volatile record fields excluded from the cross-repetition measurement
+# identity comparison (timing, environment identity, generated run ids)
+VOLATILE_FIELDS = {"elapsed_ms", "runner_run_id", "environment"}
+
+REP_EVIDENCE_FILES = (
+    "provenance-final.txt",
+    "verification-report.json",
+    "sources-manifest.txt",
+    "applied-expectations-sha256.txt",
+    "SHA256SUMS",
+    "inventory-cluster-initial.txt",
+    "inventory-cluster-baseline.txt",
+    "inventory-cluster-final.txt",
+    "new-residual-resources.txt",
+    "bootstrap-created-resources.txt",
+    "oracle.txt",
+    "oracle-self-test.txt",
+    "EXPECTED_OUTCOMES-applied.json",
+)
 
 
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha256_file(path: Path):
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def strip_volatile(obj):
+    if isinstance(obj, dict):
+        return {k: strip_volatile(v) for k, v in sorted(obj.items())
+                if k not in VOLATILE_FIELDS}
+    if isinstance(obj, list):
+        return [strip_volatile(v) for v in obj]
+    return obj
+
+
+def parse_digest_file(path: Path):
+    for line in path.read_text().splitlines():
+        if line.startswith("applied_expectations_sha256="):
+            return line.split("=", 1)[1].strip()
+    return None
 
 
 def main() -> int:
-    parent = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    parent_arg = sys.argv[1] if len(sys.argv) > 1 else ""
     pinned_digest = sys.argv[2] if len(sys.argv) > 2 else ""
-    if parent is None or not pinned_digest:
+    if not parent_arg or not pinned_digest:
         print(__doc__)
         return 2
+    parent = Path(parent_arg)
+    if not parent.is_absolute():
+        parent = parent.resolve()
     if not parent.is_dir():
         print(f"campaign directory not found: {parent}")
         return 2
 
     failures: list[str] = []
     per_rep: dict[str, dict] = {}
+    fingerprints: dict[str, dict[str, str]] = {}
+    revisions: dict[str, str] = {}
 
+    # ---- campaign manifest: pinning, revision, repetitions ----
+    pinned_revision = None
     campaign_manifest = parent / "campaign-manifest.txt"
     if not campaign_manifest.exists():
         failures.append("missing campaign-manifest.txt")
     else:
         recorded = {}
         for line in campaign_manifest.read_text().splitlines():
-            if "=" in line and not line.startswith("#"):
+            if "=" in line and not line.lstrip().startswith("#"):
                 k, _, v = line.partition("=")
-                recorded[k] = v
+                recorded[k.strip()] = v.strip()
+        pinned_revision = recorded.get("revision")
         if recorded.get("repetitions") != "3":
-            failures.append("campaign-manifest does not record 3 repetitions")
-        per_repetition_failed = [
-            k for k in recorded if k.startswith("campaign-repetition-failed")
-        ]
-        if per_repetition_failed:
-            failures.append(f"a repetition failed: {per_repetition_failed}")
+            failures.append("campaign-manifest does not record exactly 3 repetitions")
+        if [k for k in recorded if k.startswith("campaign-repetition-failed")]:
+            failures.append("campaign-manifest records a FAILED repetition")
+        if recorded.get("expectations_sha256") != pinned_digest:
+            failures.append(
+                f"campaign-manifest expectations digest {recorded.get('expectations_sha256')} "
+                f"!= the pinned {pinned_digest}")
 
-    # the pinned expectations file itself must still hash to the recorded
-    # campaign digest
+    # ---- exactly three repetition directories ----
+    found = sorted(d.name for d in parent.iterdir()
+                   if d.is_dir() and d.name.startswith("campaign-r"))
+    if found != list(REPETITION_NAMES):
+        failures.append(f"repetition directories {found} != exactly {list(REPETITION_NAMES)}")
+
+    # ---- the pinned expectations file itself ----
     pinned_file = parent / "campaign-expectations.json"
-    if not pinned_file.exists():
+    pinned_file_digest = sha256_file(pinned_file)
+    if pinned_file_digest is None:
         failures.append("missing campaign-expectations.json (the pinned table)")
-    elif sha256_file(pinned_file) != pinned_digest:
+    elif pinned_file_digest != pinned_digest:
         failures.append(
-            f"campaign-expectations.json digest {sha256_file(pinned_file)} != pinned {pinned_digest}")
+            f"campaign-expectations.json digest {pinned_file_digest} != pinned {pinned_digest}")
 
-    for rep in REPETITIONS:
+    for rep in REPETITION_NAMES:
         d = parent / rep
         if not d.is_dir():
             failures.append(f"missing repetition directory {rep}")
             continue
-        digest_file = d / "applied-expectations-sha256.txt"
-        if not digest_file.exists():
-            failures.append(f"{rep}: missing applied-expectations-sha256.txt")
-        else:
-            applied = digest_file.read_text().strip().split("=", 1)[-1]
-            if applied != pinned_digest:
-                failures.append(
-                    f"{rep}: applied expectations {applied} != the pinned {pinned_digest}")
+
+        # -- provenance: revision, clean tree, recorded exits --
         prov = d / "provenance-final.txt"
         if not prov.exists():
             failures.append(f"{rep}: missing provenance-final.txt")
         else:
-            fields = dict(
-                line.split("=", 1) for line in prov.read_text().splitlines() if "=" in line
-            )
-            if fields.get("oracle_exit") != "0":
-                failures.append(f"{rep}: provenance oracle_exit={fields.get('oracle_exit')!r} != 0")
+            fields = dict(line.split("=", 1)
+                          for line in prov.read_text(errors="ignore").splitlines()
+                          if "=" in line)
+            revisions[rep] = fields.get("revision")
             if fields.get("overall_exit") != "0":
-                failures.append(f"{rep}: provenance overall_exit={fields.get('overall_exit')!r} != 0")
+                failures.append(
+                    f"{rep}: provenance overall_exit={fields.get('overall_exit')!r} != 0")
+            if fields.get("oracle_exit") != "0":
+                failures.append(
+                    f"{rep}: provenance oracle_exit={fields.get('oracle_exit')!r} != 0")
+            if fields.get("tree_dirty_files") != "0":
+                failures.append(
+                    f"{rep}: provenance records a DIRTY source tree "
+                    f"(tree_dirty_files={fields.get('tree_dirty_files')!r})")
             if fields.get("mode") != "campaign":
                 failures.append(f"{rep}: provenance mode={fields.get('mode')!r} != campaign")
+
+        # -- applied expectations: hash the ACTUAL file, do not trust records --
+        applied = d / "EXPECTED_OUTCOMES-applied.json"
+        applied_digest = sha256_file(applied)
+        if applied_digest is None:
+            failures.append(f"{rep}: missing EXPECTED_OUTCOMES-applied.json")
+        else:
+            digest_file = d / "applied-expectations-sha256.txt"
+            recorded_digest = parse_digest_file(digest_file) if digest_file.exists() else None
+            if recorded_digest is None:
+                failures.append(
+                    f"{rep}: the recorded applied-expectations digest is missing "
+                    "(applied-expectations-sha256.txt)")
+            elif recorded_digest != applied_digest:
+                failures.append(
+                    f"{rep}: the RECORD applied-expectations digest {recorded_digest} does not "
+                    f"match the ACTUAL applied file digest {applied_digest}")
+            if applied_digest != pinned_digest:
+                failures.append(
+                    f"{rep}: the ACTUAL applied expectation digest {applied_digest} != "
+                    f"the pinned {pinned_digest}")
+            if pinned_file_digest is not None and applied_digest != pinned_file_digest:
+                failures.append(f"{rep}: the applied table differs from the campaign file")
+            try:
+                applied_text = applied.read_text(errors="ignore")
+                schema = json.loads(applied_text)["metadata"]["schema"]
+            except Exception as exc:  # noqa: BLE001 - reported, not raised
+                failures.append(f"{rep}: the applied expectation table is unreadable ({exc})")
+            else:
+                if schema != CAMPAIGN_SCHEMA_REQUIRED:
+                    failures.append(
+                        f"{rep}: applied expectation schema {schema!r} != "
+                        f"{CAMPAIGN_SCHEMA_REQUIRED}")
+
+        # -- source fingerprints: coverage + identical across repetitions --
+        manifest_file = d / "sources-manifest.txt"
+        if not manifest_file.exists():
+            failures.append(f"{rep}: missing sources-manifest.txt")
+        else:
+            fp: dict[str, str] = {}
+            for line in manifest_file.read_text().splitlines():
+                if "  " in line:
+                    digest, _, name = line.strip().partition("  ")
+                    fp[name.strip()] = digest
+            missing = [name for name in REQUIRED_FINGERPRINT_FILES if name not in fp]
+            if missing:
+                failures.append(f"{rep}: the sources manifest does not cover {missing}")
+            fingerprints[rep] = fp
+
+        # -- per-repetition manifest coverage, hashes recounted read-only --
+        sums = d / "SHA256SUMS"
+        if not sums.exists():
+            failures.append(f"{rep}: missing SHA256SUMS (finalisation evidence)")
+        else:
+            bad: list[str] = []
+            for line in sums.read_text().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    digest, name = line.strip().split("  ", 1)
+                except ValueError:
+                    bad.append(line)
+                    continue
+                actual = sha256_file(d / name)
+                if actual is None:
+                    bad.append(f"{name} (missing)")
+                elif actual != digest:
+                    bad.append(f"{name} (digest mismatch)")
+            if bad:
+                tail = f" (+{len(bad) - 6} more)" if len(bad) > 6 else ""
+                failures.append(f"{rep}: manifest coverage/digest failures: {bad[:6]}{tail}")
+
+        # -- oracle report + exactly 35 unique pairs (report AND disk) --
         report = d / "verification-report.json"
         if not report.exists():
             failures.append(f"{rep}: missing verification-report.json")
             continue
         data = json.loads(report.read_text())
-        if data.get("failures") != 0 or data.get("pairs_recorded") != 35:
+        pairs_reported = sorted({row["pair"] for row in data.get("rows", [])
+                                 if row.get("pair") != "expectation-schema"})
+        if len(pairs_reported) != 35:
             failures.append(
-                f"{rep}: oracle report failures={data.get('failures')} "
-                f"pairs_recorded={data.get('pairs_recorded')} != (0, 35)")
-        # teardown evidence is re-read DIRECTLY from each run directory:
-        # every pair must record both remaining-resource counts zero
-        teardown_dirs = sorted((d / "runs").glob("*/*/teardown.json"))
-        recorded = len([r for r in data.get("rows", [])
-                        if r["pair"] != "expectation-schema"])
-        if len(teardown_dirs) != 35 or recorded != 35:
+                f"{rep}: the oracle report records {len(pairs_reported)} unique pairs != 35"
+                + (f" ({pairs_reported[:4]}...)" if pairs_reported else ""))
+        if data.get("failures") != 0:
+            failures.append(f"{rep}: the oracle report carries {data.get('failures')} failures")
+        run_dirs = sorted((d / "runs").glob("*/*/run-*.json")) if (d / "runs").is_dir() else []
+        disk_pairs = sorted(f"{p.parent.parent.name}/{p.parent.name}" for p in run_dirs)
+        if disk_pairs != pairs_reported:
             failures.append(
-                f"{rep}: teardown.json found {len(teardown_dirs)} / recorded pairs {recorded} != 35")
-        for td in teardown_dirs:
+                f"{rep}: the run directories on disk ({len(disk_pairs)} pairs) "
+                f"do not match the reported pairs ({len(pairs_reported)})")
+
+        # -- teardown evidence re-read directly --
+        teardowns = sorted((d / "runs").glob("*/*/teardown.json")) if (d / "runs").is_dir() else []
+        if len(teardowns) != 35:
+            failures.append(f"{rep}: teardown.json found for {len(teardowns)} pairs != 35")
+        for td in teardowns:
             rec = json.loads(td.read_text())
-            db_left = rec.get("fixture_database_remaining")
-            roles_left = rec.get("fixture_roles_remaining")
-            if db_left != 0 or roles_left != 0:
+            if rec.get("fixture_database_remaining") != 0 or \
+                    rec.get("fixture_roles_remaining") != 0:
                 failures.append(
-                    f"{rep}: {td.parent.name}: teardown residuals "
-                    f"databases={db_left} roles={roles_left}")
+                    f"{rep}: {td.parent.parent.name}/{td.parent.name}: teardown residuals "
+                    f"databases={rec.get('fixture_database_remaining')} "
+                    f"roles={rec.get('fixture_roles_remaining')}")
+
+        # -- zero INDEPENDENTLY derived residual resources --
+        fa, fb = d / "inventory-cluster-baseline.txt", d / "inventory-cluster-final.txt"
+        if not fa.exists() or not fb.exists():
+            failures.append(f"{rep}: missing baseline/final inventory evidence")
+        else:
+            additions = set(fb.read_text().splitlines()) - set(fa.read_text().splitlines())
+            removals = set(fa.read_text().splitlines()) - set(fb.read_text().splitlines())
+            fi = d / "inventory-cluster-initial.txt"
+            if fi.exists():
+                early = set(fi.read_text().splitlines()) - set(fa.read_text().splitlines())
+                if early:
+                    failures.append(
+                        f"{rep}: pre-existing resources disappeared initial->baseline: "
+                        f"{sorted(early)}")
+            if additions:
+                failures.append(
+                    f"{rep}: DERIVED baseline->final additions are NONEMPTY: {sorted(additions)}")
+            if removals:
+                failures.append(f"{rep}: DERIVED baseline->final removals: {sorted(removals)}")
+
         per_rep[rep] = data
 
-    if len(per_rep) == len(REPETITIONS):
-        # Determinism: identical per-pair outcomes across repetitions. The
-        # recorded test exit codes and the recorded classifications are the
-        # deterministic core; elapsed times are volatile and never compared.
-        for pair in sorted(row["pair"] for row in per_rep[REPETITIONS[0]].get("rows", [])):
-            classes = {rep: next(r["classification"] for r in per_rep[rep]["rows"]
-                                 if r["pair"] == pair) for rep in REPETITIONS}
-            if len(set(classes.values())) != 1:
+    # ---- revision consistency + campaign pin ----
+    if len(set(revisions.values())) != 1 and len(revisions) == len(REPETITION_NAMES):
+        failures.append(f"the producing revision differs across repetitions: {revisions}")
+    if pinned_revision and revisions:
+        differing = {r: v for r, v in revisions.items() if v != pinned_revision}
+        if differing:
+            failures.append(
+                f"repetition revisions do not match the campaign-pinned revision "
+                f"{pinned_revision}: {differing}")
+
+    # ---- fingerprint identity across repetitions ----
+    if len(fingerprints) == len(REPETITION_NAMES):
+        for name in REQUIRED_FINGERPRINT_FILES:
+            digests = {rep: fingerprints[rep].get(name) for rep in REPETITION_NAMES}
+            if len(set(digests.values())) != 1 or None in digests.values():
                 failures.append(
-                    f"{pair}: classifications differ across repetitions: {classes}")
-            # the recorded exit codes are re-read from each repetition
-            a, c = pair.split("/")
-            codes = set()
-            for rep in REPETITIONS:
-                code_file = parent / rep / "runs" / a / c / "test-exit-code.txt"
-                codes.add(code_file.read_text().strip() if code_file.exists() else "MISSING")
-            if codes != {"0"}:
-                failures.append(
-                    f"{pair}: recorded test exit codes are not uniformly zero across "
-                    f"repetitions ({sorted(codes)})")
+                    f"source fingerprint for {name} differs/missing across repetitions: "
+                    f"{digests}")
+        # the ACTUAL archived copies must match the recorded fingerprints
+        for rep in REPETITION_NAMES:
+            sources_dir = parent / rep / "sources"
+            if not sources_dir.is_dir():
+                continue
+            for path in sorted(sources_dir.iterdir()):
+                if not path.is_file():
+                    continue
+                digest = sha256_file(path)
+                recorded_name = next((name for name in fingerprints.get(rep, {})
+                                      if Path(name).name == path.name), None)
+                if recorded_name and digest != fingerprints[rep][recorded_name]:
+                    failures.append(
+                        f"{rep}: archived sources copy {path.name} differs from the "
+                        "recorded fingerprint")
+
+    # ---- cross-repetition determinism of the ACTUAL measured records ----
+    if len([r for r in REPETITION_NAMES if r in per_rep]) == len(REPETITION_NAMES):
+        canonical: dict[str, dict[str, str]] = {}
+        for rep in REPETITION_NAMES:
+            recs = {}
+            for rf in sorted((parent / rep / "runs").glob("*/*/run-*.json")):
+                recs[f"{rf.parent.parent.name}/{rf.parent.name}"] = \
+                    strip_volatile(json.loads(rf.read_text()))
+            canonical[rep] = recs
+        key_sets = {tuple(sorted(recs)) for recs in canonical.values()}
+        if len(key_sets) != 1:
+            failures.append(
+                "the per-pair record sets differ across repetitions "
+                f"({[len(recs) for recs in canonical.values()]})")
+        else:
+            for pair in sorted(next(iter(canonical.values()))):
+                bodies = {json.dumps(canonical[rep][pair], sort_keys=True)
+                          for rep in REPETITION_NAMES}
+                if len(bodies) != 1:
+                    failures.append(
+                        f"{pair}: the measured record differs across repetitions "
+                        "(volatile timing/generated identifiers excluded; the actual "
+                        "measurements must be identical)")
 
     summary = {
-        "verifier": "summarize_campaign.py (cross-repetition summary)",
-        "repetitions": len(per_rep),
-        "repetitions_verified": [r for r in REPETITIONS if r in per_rep],
+        "verifier": "summarize_campaign.py (cross-repetition summary, review 44 H03)",
+        "repetitions": [r for r in REPETITION_NAMES if r in per_rep],
         "pinned_expectations_sha256": pinned_digest,
+        "pinned_revision": pinned_revision,
         "failures": failures,
         "interpretation_note": (
             "identical outcomes across repetitions are evidence of "
@@ -164,6 +398,24 @@ def main() -> int:
     }
     out = parent / "campaign-summary.json"
     out.write_text(json.dumps(summary, indent=1, sort_keys=True))
+
+    # ---- campaign-level evidence manifest: all repetition evidence AND the
+    # summary files (written AFTER the summary so it covers it) ----
+    evidence: list[Path] = [
+        parent / "campaign-manifest.txt",
+        parent / "campaign-expectations.json",
+        parent / "campaign-summary.json",
+    ]
+    for rep in REPETITION_NAMES:
+        d = parent / rep
+        evidence.extend(d / name for name in REP_EVIDENCE_FILES)
+    lines = []
+    for f in evidence:
+        digest = sha256_file(f)
+        rel = f.relative_to(parent)
+        lines.append(f"{digest}  {rel}" if digest else f"MISSING  {rel}")
+    (parent / "campaign-evidence-manifest.txt").write_text("\n".join(lines) + "\n")
+
     print(json.dumps({"failures": len(failures), "report": str(out)}, indent=1))
     for f in failures:
         print(f"  FAILURE: {f}")

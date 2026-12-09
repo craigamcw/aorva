@@ -64,7 +64,7 @@ def make_record(cfg: str, scen: str, refusal_expected: bool):
              "journal": ([{"receipt_hash": _jhash,
                            "receipt_canonical": _jcanonical,
                            "retention_sequence": 1}] if retained else []),
-             "journal_hashes": (["j" * 64] if retained else []),
+             "journal_hashes": ([_jhash] if retained else []),
              "accepted_receipt_hashes": [_hash],
              "accepted_receipts": [{"receipt_hash": _hash,
                                     "receipt_canonical": _canonical,
@@ -76,7 +76,7 @@ def make_record(cfg: str, scen: str, refusal_expected: bool):
              "journal": ([{"receipt_hash": _jhash,
                            "receipt_canonical": _jcanonical,
                            "retention_sequence": 1}] if retained else []),
-             "journal_hashes": (["j" * 64] if retained else []),
+             "journal_hashes": ([_jhash] if retained else []),
              "accepted_receipt_hashes": [_hash, _hash2],
              "accepted_receipts": [{"receipt_hash": _hash,
                                     "receipt_canonical": _canonical,
@@ -91,7 +91,7 @@ def make_record(cfg: str, scen: str, refusal_expected: bool):
              "journal": ([{"receipt_hash": _jhash,
                            "receipt_canonical": _jcanonical,
                            "retention_sequence": 1}] if retained else []),
-             "journal_hashes": (["j" * 64] if retained else []),
+             "journal_hashes": ([_jhash] if retained else []),
              "accepted_receipt_hashes": [_hash, _hash2],
              "accepted_receipts": [{"receipt_hash": _hash,
                                     "receipt_canonical": _canonical,
@@ -442,6 +442,13 @@ def main() -> int:
     results.append(_case_h01_consistent_nonempty_residuals())
     results.append(_case_h02_timeline_canonical())
     results.append(_case_h03_recovery_replay_emptied())
+
+    # ---------------- review 44 M01: focused recovery invariants ----------------
+    results.append(_case_m01_recovery_drops_original())
+    results.append(_case_m01_recovery_adds_two())
+    results.append(_case_m01_journal_sequence_drift())
+    results.append(_case_m01_journal_hashes_mismatch())
+    results.append(_case_m01_duplicate_obligation_identity())
     return 0 if all(results) else 1
 
 
@@ -725,6 +732,80 @@ def _case_h03_recovery_replay_emptied() -> bool:
         return ok
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+
+def _expect_reject(tmp, label, needle) -> bool:
+    try:
+        code, report = run_oracle(tmp)
+        ok = code == 1 and needle in json.dumps(report)
+        print("PASS" if ok else "FAIL", f"negative (r44 M01): {label}")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _case_m01_recovery_drops_original() -> bool:
+    tmp = Path(tempfile.mkdtemp(prefix="r44-m01a-"))
+    _build(tmp)
+    def m(r):
+        tl = r["observed"]["recovery_timeline"]
+        tl[2]["accepted_receipt_hashes"] = [h for h in tl[2]["accepted_receipt_hashes"] if h != _hash]
+        tl[2]["accepted_receipts"] = [e for e in tl[2]["accepted_receipts"] if e["receipt_hash"] != _hash]
+    _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json", m)
+    return _expect_reject(tmp, "recovery drops the original receipt identity",
+                          "ORIGINAL accepted receipt identities")
+
+
+def _case_m01_recovery_adds_two() -> bool:
+    tmp = Path(tempfile.mkdtemp(prefix="r44-m01b-"))
+    _build(tmp)
+    _canonical3 = "r44-illegitimate-second-recovery-receipt"
+    _hash3 = hashlib.sha256(_canonical3.encode()).hexdigest()
+    def m(r):
+        tl = r["observed"]["recovery_timeline"]
+        tl[2]["accepted_receipt_hashes"].append(_hash3)
+        tl[2]["accepted_receipts"].append({"receipt_hash": _hash3,
+                                           "receipt_canonical": _canonical3,
+                                           "admission_outcome": "Accepted"})
+        tl[2]["obligations_by_receipt"].append([_hash3, 0])
+        tl[2]["outstanding_obligations"] = 1
+    _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json", m)
+    return _expect_reject(tmp, "recovery adds TWO additional receipts",
+                          "EXACTLY ONE additional accepted receipt")
+
+
+def _case_m01_journal_sequence_drift() -> bool:
+    tmp = Path(tempfile.mkdtemp(prefix="r44-m01c-"))
+    _build(tmp)
+    def m(r):
+        r["observed"]["recovery_timeline"][2]["journal"][0]["retention_sequence"] = 9
+    _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json", m)
+    return _expect_reject(tmp, "journal retention sequence drifts at recovery",
+                          "retention journal identity/sequence set CHANGES")
+
+
+def _case_m01_journal_hashes_mismatch() -> bool:
+    tmp = Path(tempfile.mkdtemp(prefix="r44-m01d-"))
+    _build(tmp)
+    def m(r):
+        r["observed"]["recovery_timeline"][1]["journal_hashes"] = ["f" * 64]
+    _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json", m)
+    return _expect_reject(tmp, "journal_hashes stops matching the canonical journal inventory",
+                          "do not reconcile with the journal_hashes")
+
+
+def _case_m01_duplicate_obligation_identity() -> bool:
+    tmp = Path(tempfile.mkdtemp(prefix="r44-m01e-"))
+    _build(tmp)
+    def m(r):
+        tl = r["observed"]["recovery_timeline"]
+        tl[2]["obligations_by_receipt"][0] = list(tl[2]["obligations_by_receipt"][1])
+        tl[2]["obligations_by_receipt"][1] = list(tl[2]["obligations_by_receipt"][1])
+    _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json", m)
+    return _expect_reject(tmp, "duplicate per-receipt obligation identities at recovery",
+                          "duplicate per-receipt obligation identities")
 
 
 if __name__ == "__main__":

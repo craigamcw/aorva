@@ -38,8 +38,14 @@
 set -euo pipefail
 [[ "${AORVA_CONFIRM_DISPOSABLE:-}" == YES ]] || { echo 'refusing to run: AORVA_CONFIRM_DISPOSABLE=YES required (disposable environment needed)' >&2; exit 2; }
 [[ -n "${DATABASE_URL:-}" ]] || { echo 'refusing to run: DATABASE_URL is required' >&2; exit 2; }
+# REVIEW 44 H03: the campaign output path is normalised and REQUIRED to be
+# absolute and OUTSIDE the checkout (repetition evidence must never land in
+# the source tree).
 parent=${1:?usage: run_campaign.sh <new-parent-dir>}
+case "$parent" in /*) ;; *) echo "refusing to run: the campaign output path must be ABSOLUTE (got $parent)" >&2; exit 2;; esac
 [[ ! -e "$parent" ]] || { echo "refusing to run: $parent already exists (output directories are never overwritten)" >&2; exit 2; }
+repo_check=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+case "$(realpath -m -- "$parent")/" in "$repo_check/"*) echo "refusing to run: the campaign output must be OUTSIDE the checkout ($repo_check)" >&2; exit 2;; esac
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"

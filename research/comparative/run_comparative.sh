@@ -97,6 +97,50 @@ finalise() {
 }
 trap 'rc=$?; if ! finalise "$rc"; then echo "FINALISE FAILED (original exit $rc): exiting nonzero" >&2; exit 2; fi' EXIT
 
+run_oracle_pipeline() {
+  # REVIEW 44 H01: the oracle pipeline and its status capture live HERE, in
+  # this single function, so the real run and the mocked selftest exercise
+  # the SAME capture path. The whole PIPESTATUS array is read IMMEDIATELY
+  # after the pipeline (any assignment in between resets it).
+  python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
+  local statuses=("${PIPESTATUS[@]}")
+  oracle_exit=${statuses[0]}
+  tee_exit=${statuses[1]}
+}
+
+# REVIEW 44 H01: exercise the ACTUAL capture path (run_oracle_pipeline) with
+# mocked python3/tee commands across the four status combinations. No
+# database, no cargo. A mismatched capture aborts nonzero.
+if [[ "${AORVA_RUNNER_SELFTEST:-}" == pipestatus-mock ]]; then
+  mocked_ok=1
+  mock_base=$(mktemp -d)
+  overall_stage=selftest
+  saved_path=$PATH
+  for o in 0 1; do
+    for tee_st in 0 1; do
+      d="$mock_base/python$o-tee$tee_st"
+      mkdir -p "$d" "$out"
+      printf '#!/usr/bin/env bash\nexit %s\n' "$o" > "$d/python3"
+      printf '#!/usr/bin/env bash\nexit %s\n' "$tee_st" > "$d/tee"
+      chmod +x "$d/python3" "$d/tee"
+      PATH="$d:$saved_path"
+      run_oracle_pipeline
+      if [[ "$oracle_exit" != "$o" || "$tee_exit" != "$tee_st" ]]; then
+        echo "PIPESTATUS-MOCK FAILED: python3=$o tee=$tee_st captured as oracle=$oracle_exit tee=$tee_exit" >&2
+        mocked_ok=0
+      fi
+    done
+  done
+  PATH=$saved_path
+  rm -rf "$mock_base"
+  if [[ $mocked_ok != 1 ]]; then
+    echo 'pipestatus-mock selftest FAILED' >&2
+    exit 2
+  fi
+  echo 'pipestatus-mock selftest: all four pipeline status combinations captured correctly'
+  exit 0
+fi
+
 # REVIEW 42 M01: synthetic finalisation selftests (NO database campaign).
 # AORVA_RUNNER_SELFTEST=finalise-failure exercises the failure path with a
 # deliberately unreadable file; finalise-ok exercises the success path.
@@ -141,14 +185,19 @@ printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\
 # exclusions; the bootstrap manifest separates recorded infrastructure from
 # fixture changes).
 INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE rolname LIKE 'aorva_%' ORDER BY 1"
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-initial.txt" 2>/dev/null
+# REVIEW 44 M02: every required setup command is explicitly checked; the
+# runner begins without errexit, so a failed capture must not pass silently.
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" 2>"$out/inventory-cluster-initial-errors.txt" \
+  | LC_ALL=C sort > "$out/inventory-cluster-initial.txt" \
+  || { echo 'the INITIAL cluster inventory collection FAILED' >&2; overall_stage=setup; exit 2; }
 
 # H02 phase 2 (single coherent lifecycle): initial inventory (captured
 # before this block) -> the recorded one-time bootstrap -> the
 # EXPERIMENTAL BASELINE inventory -> the DERIVED bootstrap manifest ->
 # the unexpected-change check. Ordering matters (review 41 H03): the
 # baseline is captured AFTER the bootstrap and BEFORE any comparison.
-warmup=$(psql "$DATABASE_URL" -X -q -At -c "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'" 2>/dev/null || echo 1)
+warmup=$(psql "$DATABASE_URL" -X -q -At -c "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'" 2>/dev/null) \
+  || { echo 'the bootstrap warm-up probe FAILED' >&2; overall_stage=setup; exit 2; }
 if [[ "$warmup" == 0 ]]; then
   mkdir -p "$out/cluster-bootstrap"
   echo "bootstrap: one-time migration-chain warm-up on the root database (per-cluster NOLOGIN service-group identities, race-safe against re-runs)" \
@@ -195,7 +244,8 @@ psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inven
 # The bootstrap manifest is DERIVED: exactly what the baseline added to the
 # initial inventory (no hand-maintained name list can drift on either path).
 comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
-  > "$out/bootstrap-created-resources.txt"
+  > "$out/bootstrap-created-resources.txt" \
+  || { echo 'the bootstrap manifest derivation FAILED' >&2; overall_stage=setup; exit 2; }
 # The unexpected-change check: infrastructure additions must be covered by
 # the manifest; pre-existing resources must be preserved verbatim.
 python3 - "$out" <<'PYEOF' || { echo 'UNEXPECTED INFRASTRUCTURE CHANGES (see unexpected-infrastructure-resources.txt)' >&2; overall_stage=bootstrap; exit 2; }
@@ -234,7 +284,8 @@ for f in research/comparative/verify_results.py \
          research/comparative/ablations/A2.sql \
          research/comparative/ablations/A3.sql \
          research/comparative/ablations/A4.sql; do
-  cp "$f" "$out/sources/"
+  cp "$f" "$out/sources/" \
+    || { echo "the sources bundle copy FAILED for $f" >&2; overall_stage=setup; exit 2; }
 done
 sha256sum research/comparative/ablations/A1.sql \
           research/comparative/ablations/A2.sql \
@@ -244,8 +295,40 @@ sha256sum research/comparative/ablations/A1.sql \
           research/comparative/verify_results.py \
           research/comparative/oracle_tests.py \
           crates/aorva-ledger/tests/comparative.rs \
-          > "$out/sources-manifest.txt"
-cp research/comparative/EXPECTED_OUTCOMES.json "$out/EXPECTED_OUTCOMES-applied.json"
+          > "$out/sources-manifest.txt" \
+  || { echo 'the sources manifest generation FAILED' >&2; overall_stage=setup; exit 2; }
+
+# REVIEW 44 H02: the campaign supplies the PINNED expectation table via
+# AORVA_COMPARATIVE_EXPECTATIONS; campaign mode REQUIRES it. The staged
+# APPLIED table is what the oracle reads, and its digest is computed from
+# the applied file itself (not from the source copy).
+if [[ "$mode" == campaign && "${AORVA_COMPARATIVE_EXPECTATIONS:-}" == "" ]]; then
+  echo 'campaign mode requires AORVA_COMPARATIVE_EXPECTATIONS (the pinned repetition expectation file)' >&2
+  overall_stage=setup
+  exit 2
+fi
+exp_source=${AORVA_COMPARATIVE_EXPECTATIONS:-research/comparative/EXPECTED_OUTCOMES.json}
+[[ -f "$exp_source" ]] \
+  || { echo "the expectation source is missing: $exp_source" >&2; overall_stage=setup; exit 2; }
+cp "$exp_source" "$out/EXPECTED_OUTCOMES-applied.json" \
+  || { echo 'staging the applied expectation table FAILED' >&2; overall_stage=setup; exit 2; }
+[[ -s "$out/EXPECTED_OUTCOMES-applied.json" ]] \
+  || { echo 'the staged applied expectation table is EMPTY' >&2; overall_stage=setup; exit 2; }
+if [[ "$mode" == campaign ]]; then
+  applied_schema=$(python3 - "$out/EXPECTED_OUTCOMES-applied.json" <<'PYEOF'
+import json, sys
+print(json.load(open(sys.argv[1]))["metadata"]["schema"])
+PYEOF
+  ) \
+    || { echo 'the staged expectation table is not readable JSON' >&2; overall_stage=setup; exit 2; }
+  [[ "$applied_schema" == "comparative-expectations-v2.2" ]] \
+    || { echo "campaign mode requires expectation schema comparative-expectations-v2.2 (found $applied_schema)" >&2
+         overall_stage=setup
+         exit 2; }
+fi
+sha256sum "$out/EXPECTED_OUTCOMES-applied.json" | awk '{print "applied_expectations_sha256=" $1}' \
+  > "$out/applied-expectations-sha256.txt" \
+  || { echo 'writing the applied-expectations digest FAILED' >&2; overall_stage=setup; exit 2; }
 
 # H04 (deliberate-failure selftest): corrupt the STAGED expectations so the
 # independent oracle must reject the run; the trap still finalises.
@@ -262,13 +345,24 @@ PYEOF
 fi
 
 # M05: the oracle must pass its OWN negative verification suite first.
+# REVIEW 44 H01/M02: the whole PIPESTATUS array is captured IMMEDIATELY
+# (a single assignment resets it); BOTH pipeline statuses are checked so a
+# failed self-test capture cannot look like a green one.
 python3 research/comparative/oracle_tests.py | tee "$out/oracle-self-test.txt" >/dev/null
-oracle_self_test=${PIPESTATUS[0]}
+selftest_status=("${PIPESTATUS[@]}")
+oracle_self_test=${selftest_status[0]}
+selftest_tee=${selftest_status[1]}
+if [[ "$selftest_tee" != 0 ]]; then
+  echo 'ORACLE SELF-TEST OUTPUT CAPTURE FAILED (tee status '$selftest_tee')' >&2
+  overall_stage=oracle-self-test
+  exit 2
+fi
 [[ "$oracle_self_test" == 0 ]] || { echo 'oracle self-test FAILED (fail closed)' >&2; overall_stage=oracle-self-test; exit 2; }
 
 # Build ONCE with the research feature gate (the ablated harness only).
 source ~/.cargo/env 2>/dev/null || cargo --version >/dev/null
-cargo test -p aorva-ledger --features comparative --test comparative --no-run
+cargo test -p aorva-ledger --features comparative --test comparative --no-run \
+  || { echo 'the comparative harness BUILD FAILED' >&2; overall_stage=build; exit 2; }
 echo "build: OK" > "$out/build.txt"
 
 # The matched configuration/scenario matrix (pilot: one run per pair).
@@ -321,24 +415,20 @@ if ! psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" 2>"$out/inventory-cluste
 fi
 # H02 phase 6: residual differences against BOTH baselines.
 comm -13 "$out/inventory-cluster-baseline.txt" "$out/inventory-cluster-final.txt" \
-  > "$out/new-residual-resources.txt"
+  > "$out/new-residual-resources.txt" \
+  || { echo 'the residual diff derivation FAILED' >&2; overall_stage=finalise; exit 2; }
 if [[ -s "$out/new-residual-resources.txt" ]]; then
   echo 'NEW RESIDUAL RESOURCES against the experimental baseline (fail closed; see new-residual-resources.txt)' >&2
   cat "$out/new-residual-resources.txt" >&2
 fi
 comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-final.txt" \
-  > "$out/new-infrastructure-resources-final.txt"
+  > "$out/new-infrastructure-resources-final.txt" \
+  || { echo 'the final infrastructure diff derivation FAILED' >&2; overall_stage=finalise; exit 2; }
 
 # The independent oracle (a rejection is a legitimate REJECTED outcome:
 # recorded, finalised by the trap, never a silent early exit).
 overall_stage=oracle
-python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
-# PIPESTATUS is valid only IMMEDIATELY after the pipeline (any assignment
-# resets it): the capture must move before any stage bookkeeping. BOTH
-# statuses are checked (review 42 M01): the oracle AND tee (a failed tee
-# means the recorded oracle output is incomplete).
-oracle_exit=${PIPESTATUS[0]}
-tee_exit=${PIPESTATUS[1]}
+run_oracle_pipeline
 if [[ "$tee_exit" != 0 ]]; then
   echo "ORACLE OUTPUT CAPTURE FAILED (tee exit $tee_exit)" >&2
   overall_stage=oracle
