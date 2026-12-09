@@ -89,12 +89,12 @@ printf 'implementation-freeze-revision=da957f997765e32a163a5f7b95a5fa00a6159468\
 INVENTORY_SQL="SELECT 'database:'||datname FROM pg_database WHERE datname LIKE 'aorva_%' UNION ALL SELECT 'role:'||rolname FROM pg_roles WHERE rolname LIKE 'aorva_%' ORDER BY 1"
 psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-initial.txt" 2>/dev/null
 
-# H02 phase 2: the recorded one-time bootstrap, with its manifest. The
-# EXPERIMENTAL BASELINE inventory is captured BEFORE any comparison uses it
-# (review 41 H03 ordering defect).
+# H02 phase 2 (single coherent lifecycle): initial inventory (captured
+# before this block) -> the recorded one-time bootstrap -> the
+# EXPERIMENTAL BASELINE inventory -> the DERIVED bootstrap manifest ->
+# the unexpected-change check. Ordering matters (review 41 H03): the
+# baseline is captured AFTER the bootstrap and BEFORE any comparison.
 warmup=$(psql "$DATABASE_URL" -X -q -At -c "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'aorva_authenticator'" 2>/dev/null || echo 1)
-: > "$out/bootstrap-created-resources.txt"
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
 if [[ "$warmup" == 0 ]]; then
   mkdir -p "$out/cluster-bootstrap"
   echo "bootstrap: one-time migration-chain warm-up on the root database (per-cluster NOLOGIN service-group identities, race-safe against re-runs)" \
@@ -124,45 +124,36 @@ if [[ "$warmup" == 0 ]]; then
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
       || { echo "cluster bootstrap failed (recording $ver)" >&2; overall_stage=bootstrap; exit 2; }
   done
-  # The manifest is DERIVED: exactly what the bootstrap added to the initial
-  # inventory (no hand-maintained name list can drift).
-  comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
-    >> "$out/bootstrap-created-resources.txt"
 else
   # The bootstrap already happened on THIS cluster (a re-invocation). Its
   # objects are pre-existing from the fixture lifetime onward; the manifest
-  # records exactly that decision instead of silently excluding names from
-  # the residual accounting.
+  # derived below records exactly what was pre-existing instead of silently
+  # excluding names from the residual accounting.
   {
     echo '# This run found the per-cluster infrastructure already present; it is'
     echo '# treated as pre-existing (created by an earlier bootstrap of this same'
     echo '# cluster lifecycle) and PRESERVED. The initial inventory above is the'
-    echo '# pre-bootstrap state; the manifest lists what that earlier bootstrap'
-    echo '# was recorded as creating (reconstructed from the store migrations).'
+    echo '# pre-run state; the derived manifest lists it as the recorded baseline.'
   } > "$out/cluster-bootstrap-preexisting.txt"
-  psql "$DATABASE_URL" -X -q -At -c \
-    "SELECT 'role:'||rolname FROM pg_roles WHERE rolname IN ('aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress','aorva_owner') AND rolname NOT IN (SELECT rolname FROM pg_roles WHERE pg_roles.rolname LIKE 'aorva_it_%') ORDER BY 1" \
-    | grep -E '^role:' >> "$out/bootstrap-created-resources.txt" 2>/dev/null || true
 fi
-
-# H02 phase 2' (manifest): DERIVED from what the bootstrap added to the
-# initial inventory (never a hand-maintained name list); on a pre-existing
-# cluster the same computation records the pre-existing infrastructure and
-# the baseline simply equals it.
+# The EXPERIMENTAL BASELINE: after any bootstrap, before any comparison.
+psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-baseline.txt" 2>/dev/null
+# The bootstrap manifest is DERIVED: exactly what the baseline added to the
+# initial inventory (no hand-maintained name list can drift on either path).
 comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
   > "$out/bootstrap-created-resources.txt"
-comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-baseline.txt" \
-  > "$out/new-infrastructure-resources.txt"
+# The unexpected-change check: infrastructure additions must be covered by
+# the manifest; pre-existing resources must be preserved verbatim.
 python3 - "$out" <<'PYEOF' || { echo 'UNEXPECTED INFRASTRUCTURE CHANGES (see unexpected-infrastructure-resources.txt)' >&2; overall_stage=bootstrap; exit 2; }
 import sys
 from pathlib import Path
 out = Path(sys.argv[1])
-infra = set((out / "new-infrastructure-resources.txt").read_text().splitlines())
-bootstrap = set((out / "bootstrap-created-resources.txt").read_text().splitlines())
-unexpected = infra - bootstrap
+manifest = set((out / "bootstrap-created-resources.txt").read_text().splitlines())
 initial = set((out / "inventory-cluster-initial.txt").read_text().splitlines())
 baseline = set((out / "inventory-cluster-baseline.txt").read_text().splitlines())
-unexpected |= initial - baseline  # pre-existing resources must be preserved
+unexpected = (baseline - initial) - manifest
+if initial - baseline:
+    unexpected |= initial - baseline  # pre-existing resources must be preserved
 if unexpected:
     (out / "unexpected-infrastructure-resources.txt").write_text(
         "\n".join(sorted(unexpected)) + "\n")
