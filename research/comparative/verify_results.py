@@ -84,17 +84,21 @@ def main() -> int:
     rows = []
     failures = 0
 
-    # ---- schema (review 40 H01): metadata / history / pairs separated ----
-    if spec.get("schema") != "comparative-expectations-v2.1":
-        print(f"expectation schema mismatch: {spec.get('schema')!r} != comparative-expectations-v2")
+    # ---- schema (review 40 H01; review 41: historical revalidation) ----
+    schema = spec.get("schema")
+    if schema not in ("comparative-expectations-v2", "comparative-expectations-v2.1"):
+        print(f"expectation schema mismatch: {schema!r} "
+              "!= comparative-expectations-v2.1 (or the historical v2 schema, "
+              "accepted ONLY for revalidating unmodified prior archives)")
         return 2
+    strict = schema == "comparative-expectations-v2.1"
     meta = spec.get("metadata")
     if not isinstance(meta, dict) or "expected_pairs" not in meta:
         failures = schema_fail(rows, failures,
                                "the metadata block with expected_pairs is required")
         meta = {}
     declared = set(meta.get("expected_pairs", []))
-    if declared != REQUIRED_PAIRS:
+    if declared != REQUIRED_PAIRS and strict:
         failures = schema_fail(
             rows, failures,
             "expected_pairs must be exactly the 5x7 configuration/scenario matrix")
@@ -103,11 +107,14 @@ def main() -> int:
         failures = schema_fail(rows, failures, "the pairs block is required")
         pairs = {}
     unknown = sorted(set(pairs) - REQUIRED_PAIRS)
-    missing_exp = sorted(REQUIRED_PAIRS - set(pairs))
-    for key in unknown:
-        failures = schema_fail(
-            rows, failures,
-            f"unknown configuration/scenario identifier in the expectation table: {key}")
+    # v2.1 requires the exact 5x7 matrix; a legacy (v2) archive's pair set is
+    # the pairs block itself (its identifiers are validated as they are used).
+    missing_exp = sorted(REQUIRED_PAIRS - set(pairs)) if strict else []
+    if strict:
+        for key in unknown:
+            failures = schema_fail(
+                rows, failures,
+                f"unknown configuration/scenario identifier in the expectation table: {key}")
     for key in missing_exp:
         failures = schema_fail(
             rows, failures, f"missing expected pair identifier: {key}")
@@ -139,6 +146,9 @@ def main() -> int:
         key = f"{rec['configuration_id']}/{rec['scenario_id']}"
         seen.setdefault(key, []).append(rel)
         pair_dir = path.parent
+        if key not in pairs:
+            # unexpected pair identifiers are schema failures handled BELOW
+            continue
         exp = pairs[key]
         observed = rec.get("observed", {})
         reasons = [str(r) for r in rec.get("rejection_reasons", [])]
@@ -473,6 +483,24 @@ def main() -> int:
                     if after_adv["accepted_receipt_hashes"] != before["accepted_receipt_hashes"]:
                         problems.append(
                             "an adverse retention must NOT change the accepted-receipt inventory")
+                # STRUCTURAL INVARIANTS (review 41 H01, expectation-free):
+                # (a) the documented retained-refusal architecture: an adverse
+                # envelope RETAINED at the after-adverse stage blocks release
+                # there; (b) the accepted-receipt inventories are UNCHANGED on
+                # an identical replay.
+                ok_p, adv_hashes = req(after_adv, "journal_hashes")
+                if ok_p and adv_hashes:
+                    ok_e, stage_el = req(after_adv, "eligible")
+                    if ok_e and stage_el is not False:
+                        problems.append(
+                            "STRUCTURAL INVARIANT: the retained adverse envelope must "
+                            "block release at its stage (eligible must be false)")
+                for field in ("accepted_receipts", "accepted_receipt_hashes"):
+                    ok_r, rv = req(after_rec, field)
+                    ok_p2, pv = req(after_replay, field)
+                    if ok_r and ok_p2 and rv != pv:
+                        problems.append(
+                            f"REPLAY CHANGED STATE: the {field} changed on identical replay")
                 # the oracle re-derives the no-op property; the supplied boolean
                 # must match the derived one
                 unchanged = (after_rec.get("journal") == after_replay.get("journal")

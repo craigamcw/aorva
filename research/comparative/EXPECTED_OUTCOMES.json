@@ -100,9 +100,9 @@
    "ledger_events_for_receipt": 0,
    "outstanding_obligations": 1,
    "receipts": {
-    "accepted": 0,
+    "accepted": 1,
     "journal": 0,
-    "justification": "the scenario with no evidence submission admits an empty adverse journal"
+    "justification": "the scenario ADMITS a valid signed receipt and interrupts its delivery BEFORE the designated ledger records it; the accepted-receipt inventory carries that one receipt (cardinality 1), whose missing obligation is the measured violation"
    }
   },
   "A1/C03": {
@@ -207,9 +207,9 @@
    "note": "without the atomic obligation, an interrupted delivery leaves the accepted receipt with NO outstanding obligation: E_L+O_L=1 broken",
    "outstanding_obligations": 0,
    "receipts": {
-    "accepted": 0,
+    "accepted": 1,
     "journal": 0,
-    "justification": "the scenario with no evidence submission admits an empty adverse journal"
+    "justification": "the scenario ADMITS a valid signed receipt and interrupts its delivery BEFORE the designated ledger records it; the accepted-receipt inventory carries that one receipt (cardinality 1), whose missing obligation is the measured violation"
    }
   },
   "A2/C03": {
@@ -313,9 +313,9 @@
    "ledger_events_for_receipt": 0,
    "outstanding_obligations": 1,
    "receipts": {
-    "accepted": 0,
+    "accepted": 1,
     "journal": 0,
-    "justification": "the scenario with no evidence submission admits an empty adverse journal"
+    "justification": "the scenario ADMITS a valid signed receipt and interrupts its delivery BEFORE the designated ledger records it; the accepted-receipt inventory carries that one receipt (cardinality 1), whose missing obligation is the measured violation"
    }
   },
   "A3/C03": {
@@ -419,9 +419,9 @@
    "ledger_events_for_receipt": 0,
    "outstanding_obligations": 1,
    "receipts": {
-    "accepted": 0,
+    "accepted": 1,
     "journal": 0,
-    "justification": "the scenario with no evidence submission admits an empty adverse journal"
+    "justification": "the scenario ADMITS a valid signed receipt and interrupts its delivery BEFORE the designated ledger records it; the accepted-receipt inventory carries that one receipt (cardinality 1), whose missing obligation is the measured violation"
    }
   },
   "A4/C03": {
@@ -526,9 +526,9 @@
    "ledger_events_for_receipt": 0,
    "outstanding_obligations": 1,
    "receipts": {
-    "accepted": 0,
+    "accepted": 1,
     "journal": 0,
-    "justification": "the scenario with no evidence submission admits an empty adverse journal"
+    "justification": "the scenario ADMITS a valid signed receipt and interrupts its delivery BEFORE the designated ledger records it; the accepted-receipt inventory carries that one receipt (cardinality 1), whose missing obligation is the measured violation"
    }
   },
   "FULL/C03": {
