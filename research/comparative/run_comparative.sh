@@ -66,16 +66,68 @@ finalise() {
   [[ "$finalised" == no ]] || return 0
   finalised=yes
   dirty=$(git status --porcelain | wc -l | tr -d ' ')
-  printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\nstage=%s\noverall_exit=%s\noracle_exit=%s\noracle_self_test=%s\n' \
+  # REVIEW 42 M01: every finalisation step is status-checked. A failed
+  # finalise operation must not be followed by exit 0 - so finalise RETURNS
+  # its failure and EVERY caller (trap included) propagates it.
+  if ! printf 'mode=%s\nrevision=%s\nbranch=%s\nfreeze_revision=da957f997765e32a163a5f7b95a5fa00a6159468\ntree_dirty_files=%s\nstage=%s\noverall_exit=%s\noracle_exit=%s\noracle_self_test=%s\n' \
     "$mode" "$revision" "$branch" "$dirty" "$overall_stage" "${1:-1}" \
-    "$oracle_exit" "$oracle_self_test" > "$out/provenance-final.txt"
+    "$oracle_exit" "$oracle_self_test" > "$out/provenance-final.txt"; then
+    echo 'FINALISE FAILED: the provenance write failed' >&2
+    return 1
+  fi
+  if [[ ! -s "$out/provenance-final.txt" ]]; then
+    echo 'FINALISE FAILED: provenance-final.txt is empty' >&2
+    return 1
+  fi
   # Relative-path checksums over everything recorded so far. Failures are
   # NEVER suppressed: a manifest that cannot be written must surface as a
-  # failure (review 41 M02).
-  (cd "$out" && find . -type f ! -name SHA256SUMS -print0 \
-    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
+  # failure (review 41 M02 / review 42 M01).
+  if ! (cd "$out" && find . -type f ! -name SHA256SUMS -print0 \
+    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS); then
+    echo 'FINALISE FAILED: manifest generation failed' >&2
+    return 1
+  fi
+  if [[ ! -s "$out/SHA256SUMS" ]]; then
+    echo 'FINALISE FAILED: SHA256SUMS is empty' >&2
+    return 1
+  fi
+  return 0
 }
-trap 'rc=$?; finalise "$rc" || true' EXIT
+trap 'rc=$?; if ! finalise "$rc"; then echo "FINALISE FAILED (original exit $rc): exiting nonzero" >&2; exit 2; fi' EXIT
+
+# REVIEW 42 M01: synthetic finalisation selftests (NO database campaign).
+# AORVA_RUNNER_SELFTEST=finalise-failure exercises the failure path with a
+# deliberately unreadable file; finalise-ok exercises the success path.
+# Both run against a synthetic output corpus, before any database contact.
+if [[ "${AORVA_RUNNER_SELFTEST:-}" == finalise-failure ]]; then
+  mkdir -p "$out"
+  echo 'mode=selftest revision=0 branch=selftest' > "$out/provenance-final.txt"
+  echo 'synthetic payload for the finalisation selftest' > "$out/synthetic-input.txt"
+  chmod 000 "$out/synthetic-input.txt"
+  overall_stage=selftest
+  if finalise 0; then
+    echo 'FINALISE-FAILURE SELFTEST FAILED: finalise unexpectedly succeeded' >&2
+    exit 2
+  fi
+  echo 'finalise-failure selftest: the failure was DETECTED and returns nonzero'
+  if [[ -s "$out/SHA256SUMS" ]]; then
+    echo 'FINALISE-FAILURE SELFTEST FAILED: a manifest was written despite failure' >&2
+    exit 2
+  fi
+  exit 2
+fi
+if [[ "${AORVA_RUNNER_SELFTEST:-}" == finalise-ok ]]; then
+  mkdir -p "$out"
+  echo 'mode=selftest revision=0 branch=selftest' > "$out/provenance-final.txt"
+  echo 'synthetic payload for the finalisation selftest' > "$out/synthetic-input.txt"
+  overall_stage=selftest
+  if ! finalise 0; then
+    echo 'FINALISE-OK SELFTEST FAILED: finalise failed on a healthy corpus' >&2
+    exit 2
+  fi
+  echo 'finalise-ok selftest: finalise succeeded and wrote the manifest'
+  exit 0
+fi
 
 psql "$DATABASE_URL" -X -q -At -c "SELECT version();" > "$out/postgresql-version.txt" 2>/dev/null \
   || { echo 'DATABASE_URL is not reachable' >&2; overall_stage=bootstrap; exit 2; }
@@ -168,6 +220,8 @@ for f in research/comparative/verify_results.py \
          research/comparative/oracle_tests.py \
          research/comparative/EXPECTED_OUTCOMES.json \
          research/comparative/run_comparative.sh \
+         research/comparative/run_campaign.sh \
+         research/comparative/summarize_campaign.py \
          research/comparative/PROTOCOL.md \
          research/comparative/HYPOTHESES.md \
          research/comparative/THREAT_MODEL.md \
@@ -254,8 +308,15 @@ done
 # early exit).
 set +e
 
-# H02 phase 5: the FINAL inventory (outside fixture lifetime).
-psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-final.txt" 2>/dev/null
+# H02 phase 5: the FINAL inventory (outside fixture lifetime). The
+# collection status is checked explicitly (review 42 M01); a failed
+# collection is a finalisation failure, never a silent empty file.
+if ! psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" 2>"$out/inventory-cluster-final-errors.txt" \
+  | LC_ALL=C sort > "$out/inventory-cluster-final.txt"; then
+  echo 'FINAL INVENTORY COLLECTION FAILED' >&2
+  overall_stage=finalise
+  exit 2
+fi
 # H02 phase 6: residual differences against BOTH baselines.
 comm -13 "$out/inventory-cluster-baseline.txt" "$out/inventory-cluster-final.txt" \
   > "$out/new-residual-resources.txt"
@@ -271,18 +332,32 @@ comm -13 "$out/inventory-cluster-initial.txt" "$out/inventory-cluster-final.txt"
 overall_stage=oracle
 python3 research/comparative/verify_results.py "$out" | tee "$out/oracle.txt" >/dev/null
 # PIPESTATUS is valid only IMMEDIATELY after the pipeline (any assignment
-# resets it): the capture must move before any stage bookkeeping.
+# resets it): the capture must move before any stage bookkeeping. BOTH
+# statuses are checked (review 42 M01): the oracle AND tee (a failed tee
+# means the recorded oracle output is incomplete).
 oracle_exit=${PIPESTATUS[0]}
+tee_exit=${PIPESTATUS[1]}
+if [[ "$tee_exit" != 0 ]]; then
+  echo "ORACLE OUTPUT CAPTURE FAILED (tee exit $tee_exit)" >&2
+  overall_stage=oracle
+  exit 2
+fi
 overall_stage=oracle-exit
 overall_stage=complete
 if [[ "$oracle_exit" == 0 && ! -s "$out/new-residual-resources.txt" ]]; then
   trap - EXIT
-  finalise 0
+  if ! finalise 0; then
+    echo 'FINALISATION FAILED on an otherwise-accepted run: exiting nonzero' >&2
+    exit 2
+  fi
   echo "comparative $mode complete: $out (oracle exit 0; overall exit 0)"
   exit 0
 fi
 trap - EXIT
-finalise 1
+if ! finalise 1; then
+  echo 'FINALISATION FAILED on a rejected run: exiting nonzero' >&2
+  exit 2
+fi
 echo "comparative $mode complete: $out (oracle exit $oracle_exit; overall exit 1: REJECTED)" \
   >&2
 exit 1

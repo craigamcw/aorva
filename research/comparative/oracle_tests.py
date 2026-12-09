@@ -39,6 +39,8 @@ ARTIFACT_HEX = "cd" * 32
 DIGEST = hashlib.sha256(bytes.fromhex(ARTIFACT_HEX)).hexdigest()
 _canonical = "review-40-template-canonical"
 _hash = hashlib.sha256(_canonical.encode()).hexdigest()
+_canonical2 = "review-42-template-recovery-canonical"
+_hash2 = hashlib.sha256(_canonical2.encode()).hexdigest()
 _jcanonical = "retained-envelope-canonical"
 _jhash = hashlib.sha256(_jcanonical.encode()).hexdigest()
 EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -75,23 +77,31 @@ def make_record(cfg: str, scen: str, refusal_expected: bool):
                            "receipt_canonical": _jcanonical,
                            "retention_sequence": 1}] if retained else []),
              "journal_hashes": (["j" * 64] if retained else []),
-             "accepted_receipt_hashes": [_hash, _hash],
+             "accepted_receipt_hashes": [_hash, _hash2],
              "accepted_receipts": [{"receipt_hash": _hash,
                                     "receipt_canonical": _canonical,
+                                    "admission_outcome": "Accepted"},
+                                   {"receipt_hash": _hash2,
+                                    "receipt_canonical": _canonical2,
                                     "admission_outcome": "Accepted"}],
-             "obligations_by_receipt": [[_hash, 0]],
-             "outstanding_obligations": 0, "ledger_events": 1, "eligible": True},
+             "obligations_by_receipt": [[_hash, 0], [_hash2, 0 if cfg == "A2" else 1]],
+             "outstanding_obligations": 0 if cfg == "A2" else 1,
+             "ledger_events": 1, "eligible": True},
             {"stage": "after_replay",
              "journal": ([{"receipt_hash": _jhash,
                            "receipt_canonical": _jcanonical,
                            "retention_sequence": 1}] if retained else []),
              "journal_hashes": (["j" * 64] if retained else []),
-             "accepted_receipt_hashes": [_hash, _hash],
+             "accepted_receipt_hashes": [_hash, _hash2],
              "accepted_receipts": [{"receipt_hash": _hash,
                                     "receipt_canonical": _canonical,
+                                    "admission_outcome": "Accepted"},
+                                   {"receipt_hash": _hash2,
+                                    "receipt_canonical": _canonical2,
                                     "admission_outcome": "Accepted"}],
-             "obligations_by_receipt": [[_hash, 0]],
-             "outstanding_obligations": 0, "ledger_events": 1, "eligible": True},
+             "obligations_by_receipt": [[_hash, 0], [_hash2, 0 if cfg == "A2" else 1]],
+             "outstanding_obligations": 0 if cfg == "A2" else 1, "ledger_events": 1,
+             "eligible": True},
         ]
     rec = {
         "configuration_id": cfg,
@@ -116,8 +126,8 @@ def make_record(cfg: str, scen: str, refusal_expected: bool):
                                [{"receipt_hash": _hash,
                                  "receipt_canonical": _canonical,
                                  "admission_outcome": "Accepted"},
-                                {"receipt_hash": _hash,
-                                 "receipt_canonical": _canonical,
+                                {"receipt_hash": _hash2,
+                                 "receipt_canonical": _canonical2,
                                  "admission_outcome": "Accepted"}])),
         "adverse_journal": ([{"retention_sequence": 1,
                               "receipt_hash": _jhash,
@@ -181,6 +191,15 @@ def make_expect():
             "adverse_admission": "RetainedNew" if cfg != "A4" else "refused",
             "recovery_admission": "Accepted",
             "required_adverse_journal_hashes": 0 if cfg == "A4" else 1,
+            # review 42 H03: the required state progression at every stage
+            "stage_inventories": {
+                "before_stale_adverse": {"accepted": 1, "journal": 0},
+                "after_stale_adverse": {"accepted": 1, "journal": 0 if cfg == "A4" else 1},
+                "after_recovery": {"accepted": 2, "journal": 0 if cfg == "A4" else 1,
+                                   "outstanding": 0 if cfg == "A2" else 1},
+                "after_replay": {"accepted": 2, "journal": 0 if cfg == "A4" else 1,
+                                 "outstanding": 0 if cfg == "A2" else 1},
+            },
         }
     pairs = {}
     for cfg, scen in product(CONFIGS, SCENARIOS):
@@ -215,7 +234,7 @@ def make_expect():
                                      else 0)}
         pairs[f"{cfg}/{scen}"] = p
     return {
-        "schema": "comparative-expectations-v2.1",
+        "schema": "comparative-expectations-v2.2",
         "metadata": {
             "author": "synthetic",
             "expected_pairs": ALL_PAIRS,
@@ -418,6 +437,11 @@ def main() -> int:
                         mutate_pair=None) if False else _case_leak_inventory())
     results.append(case("A1/C01 accounting_final.spent_d corrupted to zero",
                         mutate_pair=None) if False else _case_spent_d())
+
+    # ---------------- review 42: the three reviewer corruptions ----------------
+    results.append(_case_h01_consistent_nonempty_residuals())
+    results.append(_case_h02_timeline_canonical())
+    results.append(_case_h03_recovery_replay_emptied())
     return 0 if all(results) else 1
 
 
@@ -425,6 +449,24 @@ def _corrupt(dir_path, record_path, fn):
     rec = json.loads(Path(dir_path / record_path).read_text())
     fn(rec)
     Path(dir_path / record_path).write_text(json.dumps(rec))
+
+
+def _build(tmp):
+    recs, expect = make_records(), make_expect()
+    for key, rec in recs.items():
+        write_pair(tmp, key, rec, TEARDOWN_OK, OK_LOG, "0", "x\n")
+    write_expect(tmp, expect)
+    for name in ("inventory-cluster-initial.txt", "inventory-cluster-baseline.txt",
+                 "inventory-cluster-final.txt", "new-residual-resources.txt",
+                 "bootstrap-created-resources.txt"):
+        (tmp / name).write_text("")
+    return recs, expect
+
+
+def _bootstrap_manifest(tmp, lines):
+    (tmp / "inventory-cluster-initial.txt").write_text("")
+    (tmp / "inventory-cluster-baseline.txt").write_text("\n".join(lines) + "\n")
+    (tmp / "bootstrap-created-resources.txt").write_text("\n".join(lines) + "\n")
 
 
 def _case_c05_eligible_tamper():
@@ -611,6 +653,75 @@ def _case_c05_replay():
         ok = code == 1 and any("REPLAY CHANGED STATE" in json.dumps(x.get("discrepancy", ""))
                                for x in report["rows"])
         print("PASS" if ok else "FAIL", "negative: C05 timeline corruption (replay changes state)")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _case_h01_consistent_nonempty_residuals() -> bool:
+    """Review 42 H01: derived additions EQUAL the supplied summary but are
+    NONEMPTY. Consistent bookkeeping is not a zero-residual state: the
+    oracle must reject because additions must ALSO be empty, and the
+    bootstrap manifest must equal the derived infrastructure additions."""
+    tmp = Path(tempfile.mkdtemp(prefix="r42-h01-"))
+    try:
+        _build(tmp)
+        _bootstrap_manifest(tmp, ["role:aorva_app", "role:aorva_cmp_infra"])
+        # a leak is INVENTORIED AND self-consistently reported
+        (tmp / "inventory-cluster-final.txt").write_text("role:aorva_cmp_leaked\n")
+        (tmp / "new-residual-resources.txt").write_text("role:aorva_cmp_leaked\n")
+        code, report = run_oracle(tmp)
+        ok = code == 1 and "NONEMPTY" in json.dumps(report)
+        print("PASS" if ok else "FAIL",
+              "negative (r42 H01): consistent but nonempty residual inventories")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return ok
+
+
+def _case_h02_timeline_canonical() -> bool:
+    """Review 42 H02: the canonical evidence of a C05 timeline accepted
+    receipt is corrupted while its recorded hash stays unchanged. The
+    reusable identity verifier must catch it at every inventory level."""
+    tmp = Path(tempfile.mkdtemp(prefix="r42-h02-"))
+    try:
+        _build(tmp)
+        _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json",
+                 lambda r: r["observed"]["recovery_timeline"][1]
+                 ["accepted_receipts"][0].__setitem__(
+                     "receipt_canonical",
+                     r["observed"]["recovery_timeline"][1]["accepted_receipts"][0]
+                     ["receipt_canonical"] + " "))
+        code, report = run_oracle(tmp)
+        ok = code == 1 and "canonical" in json.dumps(report)
+        print("PASS" if ok else "FAIL",
+              "negative (r42 H02): corrupt intermediate canonical evidence")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _case_h03_recovery_replay_emptied() -> bool:
+    """Review 42 H03: the AFTER-RECOVERY and AFTER-REPLAY accepted
+    inventories are BOTH emptied. Replay equality alone would accept it;
+    the expected state progression must reject it first."""
+    tmp = Path(tempfile.mkdtemp(prefix="r42-h03-"))
+    try:
+        _build(tmp)
+        _corrupt(tmp, "runs/FULL/C05/run-FULL-C05.json",
+                 lambda r: (r["observed"]["recovery_timeline"][2].__setitem__(
+                     "accepted_receipts", []),
+                     r["observed"]["recovery_timeline"][2].__setitem__(
+                         "accepted_receipt_hashes", []),
+                     r["observed"]["recovery_timeline"][3].__setitem__(
+                         "accepted_receipts", []),
+                     r["observed"]["recovery_timeline"][3].__setitem__(
+                         "accepted_receipt_hashes", [])))
+        code, report = run_oracle(tmp)
+        ok = code == 1 and "progression" in json.dumps(report)
+        print("PASS" if ok else "FAIL",
+              "negative (r42 H03): simultaneous recovery and replay corruption")
         return ok
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

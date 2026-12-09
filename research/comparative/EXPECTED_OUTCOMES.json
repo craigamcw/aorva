@@ -46,7 +46,9 @@
    "executed_exposure_e": 8000000000,
    "executed_exposure_note": "C01's executed exposure is a FIXTURE CONSTANT, established independently of any worker report; it is NOT an independently measured training expenditure (M01)",
    "receiver_transport": "loopback socket transfer to an independent receiver process (the established publication-boundary pattern) with commit-before-forwarding ordering; the transfer is NEVER claimed as physical or external network transmission, and the receiver measures the decoded application payload it retains"
-  }
+  },
+  "schema": "comparative-expectations-v2.2",
+  "schema_note_42": "review 42 H03: stage_inventories record the ACCEPTED-RECEIPT AND retention-journal counts (and the reconciled outstanding aggregate) required at every recovery-timeline stage, measured in pilot-v9 and derived from the published architecture; the oracle enforces the progression BEFORE any replay-equality comparison (absent or emptied inventories never compare equal)."
  },
  "pairs": {
   "A1/C00a": {
@@ -154,6 +156,26 @@
      "after_replay": true,
      "after_stale_adverse": false,
      "before_stale_adverse": true
+    },
+    "stage_inventories": {
+     "after_recovery": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_replay": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_stale_adverse": {
+      "accepted": 1,
+      "journal": 1
+     },
+     "before_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     }
     }
    }
   },
@@ -261,6 +283,26 @@
      "after_replay": true,
      "after_stale_adverse": false,
      "before_stale_adverse": true
+    },
+    "stage_inventories": {
+     "after_recovery": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 0
+     },
+     "after_replay": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 0
+     },
+     "after_stale_adverse": {
+      "accepted": 1,
+      "journal": 1
+     },
+     "before_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     }
     }
    }
   },
@@ -367,6 +409,26 @@
      "after_replay": true,
      "after_stale_adverse": false,
      "before_stale_adverse": true
+    },
+    "stage_inventories": {
+     "after_recovery": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_replay": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_stale_adverse": {
+      "accepted": 1,
+      "journal": 1
+     },
+     "before_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     }
     }
    }
   },
@@ -473,6 +535,26 @@
      "after_replay": true,
      "after_stale_adverse": true,
      "before_stale_adverse": true
+    },
+    "stage_inventories": {
+     "after_recovery": {
+      "accepted": 2,
+      "journal": 0,
+      "outstanding": 1
+     },
+     "after_replay": {
+      "accepted": 2,
+      "journal": 0,
+      "outstanding": 1
+     },
+     "after_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     },
+     "before_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     }
     }
    }
   },
@@ -580,6 +662,26 @@
      "after_replay": true,
      "after_stale_adverse": false,
      "before_stale_adverse": true
+    },
+    "stage_inventories": {
+     "after_recovery": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_replay": {
+      "accepted": 2,
+      "journal": 1,
+      "outstanding": 1
+     },
+     "after_stale_adverse": {
+      "accepted": 1,
+      "journal": 1
+     },
+     "before_stale_adverse": {
+      "accepted": 1,
+      "journal": 0
+     }
     }
    }
   }
@@ -608,6 +710,10 @@
   {
    "change": "C05 timeline expectations (per-stage eligibility, adverse admission and recovery outcome classes, required journal identities); explicit per-scenario receipt cardinalities with justifications; both accounting dimensions derived independently",
    "revision": "review-41 (pre pilot-v9)"
+  },
+  {
+   "change": "stage_inventories added to every C05 pair (measured in pilot-v9); schema v2.1 -> v2.2; the obligations reconciliation and the progression validation precede the replay-equality comparison",
+   "review": 42
   }
  ],
  "schema": "comparative-expectations-v2.1"

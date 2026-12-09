@@ -46,6 +46,34 @@ SCENARIOS = ["C00a", "C00b", "C01", "C02", "C03", "C04", "C05"]
 REQUIRED_PAIRS = {f"{c}/{s}" for c in CONFIGS for s in SCENARIOS}
 
 
+def verify_canonical_identity(entries, label, problems):
+    """Review 42 H02: every canonical receipt entry re-derives its recorded
+    hash (sha256(canonical bytes) == receipt hash); identities are unique
+    within the inventory; the entry hash equals the inventory's canonical
+    digest when both are supplied. Absent canonical evidence is a failure."""
+    seen = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            problems.append(f"{label}: a non-object entry")
+            continue
+        canonical = item.get("receipt_canonical")
+        hash_value = item.get("receipt_hash")
+        if not canonical:
+            problems.append(f"{label}: an entry lacks its canonical evidence")
+            continue
+        rederived = hashlib.sha256(canonical.encode()).hexdigest()
+        if rederived != hash_value:
+            problems.append(
+                f"{label}: sha256(canonical) {rederived} != receipt hash {hash_value}")
+        if hash_value in seen:
+            problems.append(f"{label}: a DUPLICATE receipt identity {hash_value}")
+        seen.add(hash_value)
+        cs = item.get("canonical_sha256")
+        if cs is not None and cs != rederived:
+            problems.append(f"{label}: the supplied canonical digest {cs} "
+                            f"does not re-derive ({rederived})")
+
+
 def req(obj, key):
     """A required recorded field: returns (present, value). Absence is itself
     a failure (review 41 H01: nothing compares equal merely because both
@@ -86,12 +114,13 @@ def main() -> int:
 
     # ---- schema (review 40 H01; review 41: historical revalidation) ----
     schema = spec.get("schema")
-    if schema not in ("comparative-expectations-v2", "comparative-expectations-v2.1"):
+    if schema not in ("comparative-expectations-v2", "comparative-expectations-v2.1",
+                      "comparative-expectations-v2.2"):
         print(f"expectation schema mismatch: {schema!r} "
-              "!= comparative-expectations-v2.1 (or the historical v2 schema, "
+              "!= comparative-expectations-v2.2 (or the historical v2/v2.1 schemas, "
               "accepted ONLY for revalidating unmodified prior archives)")
         return 2
-    strict = schema == "comparative-expectations-v2.1"
+    strict = schema in ("comparative-expectations-v2.1", "comparative-expectations-v2.2")
     meta = spec.get("metadata")
     if not isinstance(meta, dict) or "expected_pairs" not in meta:
         failures = schema_fail(rows, failures,
@@ -303,30 +332,13 @@ def main() -> int:
 
         # ---- M03: receipt identity from canonical evidence (digests alone
         # are never accepted) ----
-        for item in rec.get("accepted_receipts", []):
-            hash_value = item.get("receipt_hash")
-            canonical = item.get("receipt_canonical")
-            if not canonical:
-                problems.append("an accepted receipt record lacks its canonical evidence")
-                continue
-            rederived = hashlib.sha256(canonical.encode()).hexdigest()
-            if rederived != hash_value:
-                problems.append(
-                    f"receipt identity: sha256(canonical) {rederived} != receipt hash {hash_value}")
-        for item in rec.get("adverse_journal", []):
-            if not isinstance(item, dict):
-                continue
-            hash_value = item.get("receipt_hash")
-            canonical = item.get("receipt_canonical")
-            seq = item.get("retention_sequence")
-            if seq is None:
-                problems.append("a journal entry lacks its retention sequence")
-            if canonical:
-                if hashlib.sha256(canonical.encode()).hexdigest() != hash_value:
-                    problems.append(
-                        f"journal identity: sha256(canonical) != receipt hash for {hash_value}")
-            else:
-                problems.append("a journal entry lacks its canonical evidence")
+        if present_ar:
+            verify_canonical_identity(ar, "accepted_receipts", problems)
+        if present_aj:
+            verify_canonical_identity(aj, "adverse_journal", problems)
+            for item in aj:
+                if item.get("retention_sequence") is None:
+                    problems.append("a journal entry lacks its retention sequence")
 
         # ---- M01 (review 41): BOTH accounting dimensions derived from the
         # snapshots + constants; applicable invariants enforced ----
@@ -405,6 +417,34 @@ def main() -> int:
                         if not ok_present:
                             problems.append(
                                 f"stage {s.get('stage')!r} lacks the required field {field!r}")
+                    # review 42 H02: canonical identity applies to EVERY
+                    # stage inventory, not only the record-level ones
+                    verify_canonical_identity(s.get("accepted_receipts") or [],
+                                              f"stage {s.get('stage')!r} accepted_receipts",
+                                              problems)
+                    verify_canonical_identity(s.get("journal") or [],
+                                              f"stage {s.get('stage')!r} journal",
+                                              problems)
+                    # the accompanying hash list and the canonical inventory
+                    # must agree (count + membership + order)
+                    hashes_list = s.get("accepted_receipt_hashes") or []
+                    entries = s.get("accepted_receipts") or []
+                    if [x.get("receipt_hash") for x in entries] != hashes_list:
+                        problems.append(
+                            f"stage {s.get('stage')!r}: the accepted_receipt_hashes list does "
+                            f"not match the canonical inventory entries")
+                    # obligations reference ACCEPTED receipt identities
+                    for obligation in (s.get("obligations_by_receipt") or []):
+                        if isinstance(obligation, list) and len(obligation) == 2 and \
+                                obligation[0] not in hashes_list:
+                            problems.append(
+                                f"stage {s.get('stage')!r}: a per-receipt obligation references "
+                                f"a hash absent from the accepted inventory ({obligation[0]})")
+                    # retention sequence on stage journal entries
+                    for item in (s.get("journal") or []):
+                        if isinstance(item, dict) and item.get("retention_sequence") is None:
+                            problems.append(
+                                f"stage {s.get('stage')!r}: a journal entry lacks its retention sequence")
                     idx[s.get("stage")] = s
                 before = idx.get("before_stale_adverse", {})
                 after_adv = idx.get("after_stale_adverse", {})
@@ -488,6 +528,46 @@ def main() -> int:
                 # envelope RETAINED at the after-adverse stage blocks release
                 # there; (b) the accepted-receipt inventories are UNCHANGED on
                 # an identical replay.
+                # REVIEW 42 H03: the ACTUAL expected state progression is
+                # enforced from the expectation table BEFORE the replay
+                # equality is compared - emptied or missing inventories can
+                # never satisfy the progression by comparing equal to each
+                # other. A4's never-retained behaviour is expressed by its
+                # own configuration-specific stage inventories (journal 0 at
+                # every stage).
+                stage_inv = timeline_exp.get("stage_inventories") or {}
+                ob_reconciled = True
+                for stage_rec in stages:
+                    stage_name = stage_rec.get("stage")
+                    want_stage = stage_inv.get(stage_name)
+                    if not isinstance(want_stage, dict):
+                        continue
+                    for field in ("accepted", "journal"):
+                        ok_n, got_v = req(stage_rec, {"accepted": "accepted_receipts",
+                                                      "journal": "journal"}[field])
+                        got_n = len(got_v) if isinstance(got_v, list) else got_v
+                        if ok_n and got_n != want_stage.get(field):
+                            problems.append(
+                                f"stage {stage_name!r}: {field} inventory length {got_n} "
+                                f"!= the expected progression {want_stage.get(field)}")
+                    # the per-receipt obligations reconcile INDEPENDENTLY
+                    # against the aggregate: outstanding == sum of the flags
+                    obligations = stage_rec.get("obligations_by_receipt")
+                    outstanding = stage_rec.get("outstanding_obligations")
+                    if isinstance(obligations, list) and isinstance(outstanding, int):
+                        total = 0
+                        for entry in obligations:
+                            if not (isinstance(entry, list) and len(entry) == 2
+                                    and isinstance(entry[1], int) and entry[1] in (0, 1)):
+                                problems.append(
+                                    f"stage {stage_name!r}: a malformed obligation row {entry!r}")
+                                ob_reconciled = False
+                                continue
+                            total += entry[1]
+                        if total != outstanding:
+                            problems.append(
+                                f"stage {stage_name!r}: the obligation aggregate {outstanding} "
+                                f"does not reconcile with the per-receipt flags (sum {total})")
                 ok_p, adv_hashes = req(after_adv, "journal_hashes")
                 if ok_p and adv_hashes:
                     ok_e, stage_el = req(after_adv, "eligible")
@@ -590,11 +670,18 @@ def main() -> int:
         removals = sorted(set(inv_baseline.read_text().splitlines())
                           - set(inv_final.read_text().splitlines()))
         supplied = {l for l in residuals_file.read_text().splitlines() if l.strip()}
-        # the supplied residual summary must match the DERIVED additions exactly
+        # REVIEW 42 H01: BOTH conditions hold - the supplied residual summary
+        # matches the DERIVED additions exactly (consistent bookkeeping) AND
+        # the derived additions themselves are EMPTY (a genuine zero-residual
+        # state). A consistent-but-nonempty summary is a fixture leak.
         if set(additions) != supplied:
             failures = fail(rows, failures, "cluster",
                             f"the derived baseline->final additions {additions} do not match "
                             f"the supplied residual summary {sorted(supplied)}")
+        if additions:
+            failures = fail(rows, failures, "cluster",
+                            "derived baseline->final cluster additions are NONEMPTY "
+                            "(fixture resources leaked): " + " ".join(additions))
         if removals:
             failures = fail(rows, failures, "cluster",
                             f"unexplained REMOVALS from the cluster between the "
@@ -602,11 +689,14 @@ def main() -> int:
     if inv_initial.exists() and inv_baseline.exists() and bootstrap_file.exists():
         infra_adds = sorted(set(inv_baseline.read_text().splitlines())
                             - set(inv_initial.read_text().splitlines()))
-        manifest = set(bootstrap_file.read_text().splitlines())
-        if set(infra_adds) - manifest:
+        manifest_lines = [l for l in bootstrap_file.read_text().splitlines() if l.strip()]
+        # REVIEW 42 H01: EXACT equality - the recorded bootstrap manifest must
+        # contain precisely the derived infrastructure additions (no subset
+        # inclusion, no unlisted extras).
+        if set(infra_adds) != set(manifest_lines) or len(infra_adds) != len(manifest_lines):
             failures = fail(rows, failures, "cluster",
-                            "infrastructure additions NOT covered by the recorded bootstrap "
-                            "manifest: " + " ".join(sorted(set(infra_adds) - manifest)))
+                            f"the bootstrap manifest {sorted(set(manifest_lines))} is not EXACTLY "
+                            f"the derived infrastructure additions {infra_adds}")
         if set(inv_initial.read_text().splitlines()) - set(inv_baseline.read_text().splitlines()):
             failures = fail(rows, failures, "cluster",
                             "PRE-EXISTING resources disappeared between the initial and "
