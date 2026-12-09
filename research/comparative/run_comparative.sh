@@ -91,6 +91,12 @@ if [[ "$warmup" == 0 ]]; then
   mkdir -p "$out/cluster-bootstrap"
   echo "bootstrap: one-time migration-chain warm-up on the root database (per-cluster NOLOGIN service-group identities, race-safe against re-runs)" \
     > "$out/cluster-bootstrap/README.txt"
+  # The migration chain expects the registry table (created by the store's
+  # install_schema before the chain runs).
+  psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 \
+    -c "CREATE TABLE IF NOT EXISTS schema_migrations(version bigint primary key, applied_at timestamptz DEFAULT now(), checksum text)" \
+    >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
+    || { echo "cluster bootstrap failed (registry table)" >&2; overall_stage=bootstrap; exit 2; }
   for m in storage/migrations/0*.sql; do
     psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 --single-transaction -f "$m" \
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
