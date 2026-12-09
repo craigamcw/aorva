@@ -315,16 +315,20 @@ cp "$exp_source" "$out/EXPECTED_OUTCOMES-applied.json" \
 [[ -s "$out/EXPECTED_OUTCOMES-applied.json" ]] \
   || { echo 'the staged applied expectation table is EMPTY' >&2; overall_stage=setup; exit 2; }
 if [[ "$mode" == campaign ]]; then
-  applied_schema=$(python3 - "$out/EXPECTED_OUTCOMES-applied.json" <<'PYEOF'
+  # REVIEW 46 (2): BOTH schema identifiers (top-level and metadata.schema)
+  # must be present and CONSISTENT at v2.2 in new campaign archives.
+  applied_schemas=$(python3 - "$out/EXPECTED_OUTCOMES-applied.json" <<'PYEOF'
 import json, sys
-print(json.load(open(sys.argv[1]))["metadata"]["schema"])
+d = json.load(open(sys.argv[1]))
+print(d.get("schema"), d.get("metadata", {}).get("schema"))
 PYEOF
   ) \
     || { echo 'the staged expectation table is not readable JSON' >&2; overall_stage=setup; exit 2; }
-  [[ "$applied_schema" == "comparative-expectations-v2.2" ]] \
-    || { echo "campaign mode requires expectation schema comparative-expectations-v2.2 (found $applied_schema)" >&2
-         overall_stage=setup
-         exit 2; }
+  if [[ "$applied_schemas" != "comparative-expectations-v2.2 comparative-expectations-v2.2" ]]; then
+    echo "campaign mode requires BOTH schema identifiers to be comparative-expectations-v2.2 (found: $applied_schemas)" >&2
+    overall_stage=setup
+    exit 2
+  fi
 fi
 sha256sum "$out/EXPECTED_OUTCOMES-applied.json" | awk '{print "applied_expectations_sha256=" $1}' \
   > "$out/applied-expectations-sha256.txt" \

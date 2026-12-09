@@ -121,6 +121,13 @@ def main() -> int:
               "accepted ONLY for revalidating unmodified prior archives)")
         return 2
     strict = schema in ("comparative-expectations-v2.1", "comparative-expectations-v2.2")
+    # REVIEW 46 (2): dual schema identifiers must never disagree; historical
+    # archives are pinned to the identifier their producing revision used.
+    meta_schema = (spec.get("metadata") or {}).get("schema")
+    if strict and meta_schema is not None and meta_schema != schema:
+        print(f"inconsistent dual schema identifiers: schema={schema!r} "
+              f"metadata.schema={meta_schema!r}")
+        return 2
     meta = spec.get("metadata")
     if not isinstance(meta, dict) or "expected_pairs" not in meta:
         failures = schema_fail(rows, failures,

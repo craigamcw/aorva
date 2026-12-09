@@ -714,7 +714,11 @@
   {
    "change": "stage_inventories added to every C05 pair (measured in pilot-v9); schema v2.1 -> v2.2; the obligations reconciliation and the progression validation precede the replay-equality comparison",
    "review": 42
+  },
+  {
+   "change": "the top-level schema identifier aligned to the metadata.schema identifier (both comparative-expectations-v2.2); no measured expectation value changed",
+   "review": 46
   }
  ],
- "schema": "comparative-expectations-v2.1"
+ "schema": "comparative-expectations-v2.2"
 }

@@ -76,7 +76,15 @@ REQUIRED_FINGERPRINT_FILES = (
 
 # volatile record fields excluded from the cross-repetition measurement
 # identity comparison (timing, environment identity, generated run ids)
-VOLATILE_FIELDS = {"elapsed_ms", "runner_run_id", "environment"}
+# Review 46 (1): resource_inventory_before_after carries GENERATED fixture
+# identities (aorva_cmp_<random>, aorva_it_*_<random>) that legitimately
+# differ between repetitions; it is EXCLUDED from the cross-repetition
+# comparison. Substantive measurements (accounting, receiver, receipts,
+# journal, eligibility, disclosure) keep being compared, and the resource
+# inventories, teardown evidence and residual resources are validated
+# INDEPENDENTLY within each repetition (see the per-repetition checks).
+VOLATILE_FIELDS = {"elapsed_ms", "runner_run_id", "environment",
+                   "resource_inventory_before_after"}
 
 REP_EVIDENCE_FILES = (
     "provenance-final.txt",
@@ -224,14 +232,18 @@ def main() -> int:
                 failures.append(f"{rep}: the applied table differs from the campaign file")
             try:
                 applied_text = applied.read_text(errors="ignore")
-                schema = json.loads(applied_text)["metadata"]["schema"]
+                applied_doc = json.loads(applied_text)
+                schema_top = applied_doc.get("schema")
+                schema_meta = applied_doc.get("metadata", {}).get("schema")
             except Exception as exc:  # noqa: BLE001 - reported, not raised
                 failures.append(f"{rep}: the applied expectation table is unreadable ({exc})")
             else:
-                if schema != CAMPAIGN_SCHEMA_REQUIRED:
+                if schema_top != CAMPAIGN_SCHEMA_REQUIRED or \
+                        schema_meta != CAMPAIGN_SCHEMA_REQUIRED:
                     failures.append(
-                        f"{rep}: applied expectation schema {schema!r} != "
-                        f"{CAMPAIGN_SCHEMA_REQUIRED}")
+                        f"{rep}: BOTH schema identifiers must be "
+                        f"{CAMPAIGN_SCHEMA_REQUIRED} (found top-level {schema_top!r}, "
+                        f"metadata {schema_meta!r})")
 
         # -- source fingerprints: coverage + identical across repetitions --
         manifest_file = d / "sources-manifest.txt"
@@ -248,11 +260,15 @@ def main() -> int:
                 failures.append(f"{rep}: the sources manifest does not cover {missing}")
             fingerprints[rep] = fp
 
-        # -- per-repetition manifest coverage, hashes recounted read-only --
+        # -- per-repetition manifest coverage: EXACT (review 46 (3)) --
+        # every archived file except the manifest itself appears exactly once
+        # in the manifest; duplicate, missing and unexpected entries fail.
         sums = d / "SHA256SUMS"
         if not sums.exists():
             failures.append(f"{rep}: missing SHA256SUMS (finalisation evidence)")
         else:
+            manifest_entries: list[str] = []
+            seen_paths: dict[str, int] = {}
             bad: list[str] = []
             for line in sums.read_text().splitlines():
                 if not line.strip():
@@ -262,11 +278,29 @@ def main() -> int:
                 except ValueError:
                     bad.append(line)
                     continue
+                manifest_entries.append(name)
+                seen_paths[name.lstrip("./")] = seen_paths.get(name.lstrip("./"), 0) + 1
                 actual = sha256_file(d / name)
                 if actual is None:
                     bad.append(f"{name} (missing)")
                 elif actual != digest:
                     bad.append(f"{name} (digest mismatch)")
+            duplicates = sorted(k for k, n in seen_paths.items() if n > 1)
+            if duplicates:
+                bad.append(f"duplicate manifest entries: {duplicates[:4]}")
+            on_disk = sorted(
+                str(p.relative_to(d))
+                for p in d.rglob("*")
+                if p.is_file() and p.name != "SHA256SUMS")
+            manifest_set = set(seen_paths)
+            unexpected_entries = sorted(manifest_set - set(on_disk))
+            if unexpected_entries:
+                bad.append(f"manifest entries without files: {unexpected_entries[:4]}")
+            missing_entries = sorted(set(on_disk) - manifest_set)
+            if missing_entries:
+                tail_m = f" (+{len(missing_entries) - 4} more)" if len(missing_entries) > 4 else ""
+                bad.append(f"archived files NOT covered by the manifest: "
+                           f"{missing_entries[:4]}{tail_m}")
             if bad:
                 tail = f" (+{len(bad) - 6} more)" if len(bad) > 6 else ""
                 failures.append(f"{rep}: manifest coverage/digest failures: {bad[:6]}{tail}")
@@ -292,10 +326,24 @@ def main() -> int:
             failures.append(f"{rep}: the oracle report carries {data.get('failures')} failures")
         run_dirs = sorted((d / "runs").glob("*/*/run-*.json")) if (d / "runs").is_dir() else []
         disk_pairs = sorted(f"{p.parent.parent.name}/{p.parent.name}" for p in run_dirs)
+        # the EXACT expected 5x7 matrix (review 46 (3))
+        expected_matrix = sorted(f"{c}/{s}" for c in (
+            "FULL", "A1", "A2", "A3", "A4") for s in (
+            "C00a", "C00b", "C01", "C02", "C03", "C04", "C05"))
+        if disk_pairs != expected_matrix:
+            failures.append(
+                f"{rep}: the run directories on disk are not the exact expected "
+                f"35-pair matrix (delta: {sorted(set(disk_pairs) ^ set(expected_matrix))[:6]})")
         if disk_pairs != pairs_reported:
             failures.append(
                 f"{rep}: the run directories on disk ({len(disk_pairs)} pairs) "
                 f"do not match the reported pairs ({len(pairs_reported)})")
+        # recorded test exit codes must be zero for EVERY pair
+        for pair in pairs_reported:
+            a, s_name = pair.split("/")
+            code_file = d / "runs" / a / s_name / "test-exit-code.txt"
+            if not code_file.exists() or code_file.read_text().strip() != "0":
+                failures.append(f"{rep}: {pair}: the recorded test exit code is not zero")
 
         # -- teardown evidence re-read directly --
         teardowns = sorted((d / "runs").glob("*/*/teardown.json")) if (d / "runs").is_dir() else []
@@ -350,10 +398,12 @@ def main() -> int:
                 failures.append(
                     f"source fingerprint for {name} differs/missing across repetitions: "
                     f"{digests}")
-        # the ACTUAL archived copies must match the recorded fingerprints
+        # the ACTUAL archived copies must exist and match the recorded
+        # fingerprints (review 46 (3): the bundle is REQUIRED, not optional)
         for rep in REPETITION_NAMES:
             sources_dir = parent / rep / "sources"
             if not sources_dir.is_dir():
+                failures.append(f"{rep}: the archived sources/ bundle is missing")
                 continue
             for path in sorted(sources_dir.iterdir()):
                 if not path.is_file():
