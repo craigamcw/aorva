@@ -217,6 +217,11 @@ for cfg in "${configs[@]}"; do
   done
 done
 
+# The matrix intentionally leaves errexit OFF for the oracle rejections (a
+# rejection is a RECORDED outcome, finalised by the trap - never a silent
+# early exit).
+set +e
+
 # H02 phase 5: the FINAL inventory (outside fixture lifetime).
 psql "$DATABASE_URL" -X -q -At -c "$INVENTORY_SQL" | LC_ALL=C sort > "$out/inventory-cluster-final.txt" 2>/dev/null
 # H02 phase 6: residual differences against BOTH baselines.
