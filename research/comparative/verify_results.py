@@ -179,8 +179,17 @@ def main() -> int:
         inv = pair_dir / "inventory-after.txt"
         if not inv.exists():
             problems.append("missing the per-pair post-teardown inventory evidence")
-        elif not inv.read_text().strip():
-            problems.append("the per-pair post-teardown inventory is empty")
+        else:
+            text = inv.read_text()
+            if not text.strip():
+                problems.append("the per-pair post-teardown inventory is empty")
+            else:
+                for field in ("fixture_databases_post_teardown",
+                              "fixture_roles_post_teardown"):
+                    marker = field + "=0"
+                    if marker not in text:
+                        problems.append(
+                            f"the per-pair post-teardown inventory does not record {marker}")
 
         # ---- M03/M05: receiver evidence, digests re-derived from RAW bytes ----
         receiver = rec.get("receiver")
