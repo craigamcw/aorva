@@ -84,6 +84,8 @@ finalise() {
   # failure (review 41 M02 / review 42 M01).
   if ! (cd "$out" && find . -type f ! -name SHA256SUMS -print0 \
     | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS); then
+    # a partial manifest must not survive a failed finalisation
+    rm -f "$out/SHA256SUMS"
     echo 'FINALISE FAILED: manifest generation failed' >&2
     return 1
   fi
