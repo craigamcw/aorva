@@ -109,6 +109,12 @@ if [[ "$warmup" == 0 ]]; then
     psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 --single-transaction -f "$m" \
       >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
       || { echo "cluster bootstrap failed at $m" >&2; overall_stage=bootstrap; exit 2; }
+    # The store's install_schema normally records the version; the raw
+    # bootstrap records it here so re-invocations can resume.
+    psql "$DATABASE_URL" -X -q -At \
+      -c "INSERT INTO schema_migrations(version) VALUES ($ver)" \
+      >> "$out/cluster-bootstrap/migrations.log" 2>&1 \
+      || { echo "cluster bootstrap failed (recording $ver)" >&2; overall_stage=bootstrap; exit 2; }
   done
   psql "$DATABASE_URL" -X -q -At -c \
     "SELECT 'role:'||rolname FROM pg_roles WHERE rolname IN ('aorva_app','aorva_publish','aorva_verify','aorva_authenticator','aorva_egress','aorva_owner') ORDER BY 1" \
