@@ -365,11 +365,9 @@ impl SocketReceiver {
                     .expect("frame length");
                 conn.write_all(&raw).expect("frame payload");
                 let mut ack = String::new();
-                std::io::BufReader::new(
-                    std::net::TcpStream::try_clone(&conn).expect("clone"),
-                )
-                .read_line(&mut ack)
-                .expect("receiver ACK deadline");
+                std::io::BufReader::new(std::net::TcpStream::try_clone(&conn).expect("clone"))
+                    .read_line(&mut ack)
+                    .expect("receiver ACK deadline");
                 assert_eq!(ack, format!("ACK {}\n", raw.len()), "cumulative ACK");
                 transport.push(format!(
                     "the disclosure's hex-encoded return was decoded and its {} RAW bytes forwarded over the loopback socket AFTER the egress transaction had committed (commit-before-forwarding)",
@@ -408,8 +406,8 @@ impl SocketReceiver {
                 }
             }
         }
-        let retained = std::fs::read(self.scratch.join("received.bin"))
-            .expect("receiver retained artifact");
+        let retained =
+            std::fs::read(self.scratch.join("received.bin")).expect("receiver retained artifact");
         // The receiver's OWN claim, verifiable from ITS retained file.
         assert_eq!(
             line,
