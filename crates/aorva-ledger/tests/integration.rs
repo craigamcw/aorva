@@ -842,20 +842,34 @@ async fn concurrent_recovery_delivers_exactly_once() {
     let (a, b) = tokio::join!(ledger.deliver_pending(10), ledger.deliver_pending(10));
     let da = a.unwrap();
     let db = b.unwrap();
-    // Each racing drain hands back its own view of the three obligations;
-    // delivery is idempotent, so both return the same stable leaf per
-    // receipt. The durable truth: exactly three events, one per receipt,
-    // no obligations surviving.
-    assert_eq!(da.len(), 3);
-    assert_eq!(db.len(), 3);
-    let mut leaves: Vec<u64> = da.iter().map(|(_, l)| *l).collect();
-    leaves.extend(db.iter().map(|(_, l)| *l));
-    leaves.sort_unstable();
+    // Each drain snapshots the pending queue independently. A receipt
+    // already delivered by its peer need not appear in the later snapshot.
+    // Require complete union coverage, no duplicates within either result,
+    // stable indices across overlapping results, and the durable state below.
+    let expected: std::collections::BTreeSet<_> = hashes.iter().cloned().collect();
+    let mut observed = std::collections::BTreeMap::new();
+    for drain in [&da, &db] {
+        let mut seen = std::collections::BTreeSet::new();
+        for (hash, leaf) in drain {
+            assert!(expected.contains(hash), "unexpected receipt returned");
+            assert!(seen.insert(hash), "duplicate receipt within one drain");
+            if let Some(prior) = observed.insert(hash.clone(), *leaf) {
+                assert_eq!(prior, *leaf, "receipt leaf index changed across drains");
+            }
+        }
+    }
     assert_eq!(
-        leaves,
-        vec![0, 0, 1, 1, 2, 2],
-        "idempotent delivery returns stable leaf indices"
+        observed.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+        expected
     );
+    let mut leaves: Vec<u64> = observed.values().copied().collect();
+    leaves.sort_unstable();
+    assert_eq!(leaves, vec![0, 1, 2], "unique contiguous leaf indices");
+    // Explicitly retry each original receipt, even if the racing snapshots
+    // did not overlap. This exercises idempotence without scheduling assumptions.
+    for hash in &hashes {
+        assert_eq!(ledger.commit_receipt(hash).await.unwrap(), observed[hash]);
+    }
     let (dup_hashes, event_count, outbox_left): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) - COUNT(DISTINCT receipt_hash) FROM ledger_events \
             WHERE ledger_id = 'aorva-main'), \
