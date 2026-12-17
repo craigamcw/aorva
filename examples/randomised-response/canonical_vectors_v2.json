@@ -1,0 +1,13 @@
+{
+  "artifact_hex": "414f5256412d52522d563200000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f01",
+  "artifact_sha256": "c06e57581023dda0a341e815380bd710a7a0097c270d359b3d9fd9e1e0dc61e1",
+  "evidence_ascii": "{\"artifact_digest\":\"c06e57581023dda0a341e815380bd710a7a0097c270d359b3d9fd9e1e0dc61e1\",\"auth_id\":\"vector-auth\",\"config_digest\":\"a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a\",\"delta_fixed\":0,\"epsilon_fixed\":1098612289,\"job\":\"vector-job\",\"mechanism\":\"aorva-rr-001\",\"policy\":\"vector-policy\",\"token_digest\":\"ebcbfc2de51f6dc4faebbf1de2785e8d0e26d9bdada900c485b083d4132e850a\",\"version\":2}",
+  "evidence_signature_hex": "7a29a065fe82618682fe29e49fb6facdbab9284aa3d66b76e79a5ef37397439d9dfdf7deedf694dba4e9b2ecaf22065bae500dc8bc33ad8ab15ff2f4e09bad03",
+  "now": 15,
+  "operator_public_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+  "profile_ascii": "{\"adjacency\":\"add-remove-one-record\",\"delta_fixed\":0,\"epsilon_fixed\":1098612289,\"mechanism\":\"aorva-rr-001\",\"output\":\"rr-envelope-v2\",\"privacy_unit\":\"record\",\"version\":2}",
+  "profile_sha256": "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a",
+  "token_ascii": "{\"auth_id\":\"vector-auth\",\"cap_d\":0,\"cap_e\":1098612289,\"config_digest\":\"a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a\",\"exp\":20,\"iat\":10,\"job\":\"vector-job\",\"policy\":\"vector-policy\",\"worker_key\":\"a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0\"}",
+  "token_signature_hex": "e6a7e0a8e022704fafe63a577f117c0b1dae77506c5ae5699f0d5cd624cef9c430845d09b1b814a4d9cc37693a4ba0ae16a9162bd558f2587c89455e3e76e002",
+  "worker_public_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+}

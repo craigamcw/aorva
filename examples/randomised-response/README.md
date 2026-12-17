@@ -37,3 +37,14 @@ validate restricted identities and fresh/upgrade installations. Resolve
 existing frozen-domain settlement semantics explicitly rather than changing
 them as a side effect. See specifications/PRIVACY_MODEL.md and
 docs/THREAT_MODEL.md.
+
+## Continuous conformance and interoperability
+
+The proposed CI job `rr-conformance` runs the 15 finite-model tests and
+the Rust fixture tests. The version-2 vectors contain only synthetic public
+test values, including a deterministic fixture nonce (never use this nonce
+in real execution). The Rust tests exercise existing Ed25519 and SHA-256
+helpers, verify cross-language digests, and demonstrate that modified or
+foreign-signed evidence and RR evidence passed to the legacy parser are
+refused. They do not implement the RR verifier or authorise settlement.
+CI execution must be checked before claiming Rust validation.
