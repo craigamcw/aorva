@@ -859,7 +859,10 @@ async fn concurrent_recovery_delivers_exactly_once() {
         }
     }
     assert_eq!(
-        observed.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+        observed
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
         expected
     );
     let mut leaves: Vec<u64> = observed.values().copied().collect();
