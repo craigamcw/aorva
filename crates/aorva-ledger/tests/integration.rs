@@ -222,7 +222,10 @@ fn concurrent_fixture_names_are_distinct() {
     assert_eq!(names.len(), 2048);
     assert!(names.iter().all(|name| name.len() <= 63));
     assert_eq!(
-        names.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        names
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
         names.len()
     );
 }
