@@ -197,9 +197,14 @@ fn fresh_name() -> String {
     // Keep the process identity and allocate a distinct sequence per fixture.
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let sequence = NEXT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("fixture sequence exhausted");
+    let mut sequence = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = sequence.checked_add(1).expect("fixture sequence exhausted");
+        match NEXT.compare_exchange_weak(sequence, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(current) => sequence = current,
+        }
+    }
     let name = format!(
         "aorva_l_{}_{sequence}",
         test_run_identity().trim_start_matches("aorva_r_")
