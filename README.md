@@ -2,16 +2,110 @@
   <img src="assets/aorva-logo.png" alt="Aorva logo" width="240">
 </p>
 
-# aorva
+# AORVA
 
-Privacy without exposure.
+**Privacy without exposure.**
 
-Experimental open-source privacy engineering infrastructure for trustworthy AI. Rust control plane, Python ML adapters. Maintainer: Craig Allan-McWilliams.
+Open-source privacy engineering infrastructure for trustworthy AI.
 
-Status: design draft. Rust accounting core compiles; 5/5 local unit tests pass (rustc 1.100.1) with clippy and rustfmt clean. No implemented or validated privacy guarantees. Licence: Apache-2.0. AI-assisted planning, subject to maintainer review.
+AORVA combines a Rust control plane, Python machine learning adapters, transactional privacy accounting and cryptographically verifiable evidence to support privacy-preserving AI development.
 
-Read [charter](docs/PRODUCT_CHARTER.md), [privacy protocol](specifications/PRIVACY_MODEL.md), [prior art](research/PRIOR_ART.md), [threat model](docs/THREAT_MODEL.md), [acceptance tests](specifications/ACCEPTANCE.md), the [roadmap](docs/ROADMAP_V2.md), the [accounting completeness note](specifications/ACCOUNTING_COMPLETENESS.md), the [claims-to-evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) and the [reproducibility instructions](docs/REPRODUCIBILITY.md).
+Maintainer: Craig Allan-McWilliams  
+Licence: Apache-2.0
+
+## Project status
+
+AORVA is an experimental research prototype with implemented and tested privacy-accounting and controlled-publication mechanisms.
+
+### Implemented capabilities
+
+- Transactional privacy-budget enforcement and concurrent overspend prevention.
+- Authenticated execution authorisation and cryptographically signed execution evidence.
+- Independent privacy-accountant recomputation using Opacus.
+- Controlled artifact publication, revocation, replay and artifact substitution protection.
+- Cryptographic transparency ledgers, signed checkpoints and inclusion proofs.
+- Crash recovery, durable accounting and separation of service identities and privileges.
+
+## Research and validation
+
+The repository's [research evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) records:
+
+- 33 published database migrations.
+- 92 recorded passing workspace tests.
+- 752,768 explored model states and 4,277,352 transitions in a bounded exhaustive abstraction.
+- 10/10 detected mutations in the recorded model-checking battery.
+- Reproducible synthetic-data training experiments, adversarial security regression tests and exploratory performance and concurrency benchmarks.
+
+These are recorded repository results, not newly executed tests or independent certification. See the evidence matrix for the relevant commits, assumptions and reproducibility instructions.
+
+## Privacy guarantees and limitations
+
+AORVA implements and tests privacy-related protocol invariants under explicitly documented trust assumptions.
+
+Privacy-budget enforcement, authenticated accounting and controlled publication have implementation and validation evidence within the research prototype's defined scope.
+
+End-to-end differential privacy, independently verified execution provenance, external checkpoint witnessing and production-grade security assurance remain outstanding research objectives. Accountant recomputation checks reported parameters; it does not prove that the authorised mechanism was actually executed or that numerical estimates are rigorous upper bounds.
+
+No sensitive real-world data should be processed until independent security review and deployment validation are completed.
+
+## Architecture and specifications
+
+- [Product charter](docs/PRODUCT_CHARTER.md)
+- [Privacy model](specifications/PRIVACY_MODEL.md)
+- [Threat model](docs/THREAT_MODEL.md)
+- [Accounting completeness](specifications/ACCOUNTING_COMPLETENESS.md)
+- [Formal refinement](docs/FORMAL_REFINEMENT.md)
+- [Transparency ledger](docs/TRANSPARENCY_LEDGER.md)
+- [Acceptance criteria](specifications/ACCEPTANCE.md)
+- [Research evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
+- [Prior art](research/PRIOR_ART.md)
+- [Reproducibility](docs/REPRODUCIBILITY.md)
 
 ## Getting started
 
-Start with [issue status](docs/ISSUE_STATUS.md). Run `cargo test --workspace`, `python proofs/check_model.py`, `python examples/deep-learning/train.py` and `python examples/transformer/train.py`. Optional private experiment: install Opacus, then `python examples/private-training/experiment.py --noise 0.8 1.2 2.0`. Full execution-binding chain with a real run (needs torch + opacus + DATABASE_URL): `python examples/private-training/run_binding_pipeline.py`. Executed baselines (torch 2.15.0+cpu, opacus 1.6.0, seeds 42-44): accuracy 0.95/0.94/0.89 at epsilon approx 8.7/3.8/1.7 (accountant estimate, RDP); results in `examples/*/*.json`. The SQL layer is accessible through a thin SQLx store (`crates/aorva-store`, tests require `DATABASE_URL`); the release boundary remains a decision check, not an enforcement service.
+Run the Rust workspace tests and bounded model checker:
+
+```bash
+cargo test --workspace
+python proofs/check_model.py
+```
+
+Run the machine learning examples:
+
+```bash
+python examples/deep-learning/train.py
+python examples/transformer/train.py
+```
+
+Run the optional private-training experiment with Opacus installed:
+
+```bash
+python examples/private-training/experiment.py --noise 0.8 1.2 2.0
+```
+
+Execute the authenticated training and evidence-binding pipeline with Torch, Opacus and a configured `DATABASE_URL`:
+
+```bash
+python examples/private-training/run_binding_pipeline.py
+```
+
+The SQLx store is available in `crates/aorva-store`; database integration tests require `DATABASE_URL`. See the [reproducibility documentation](docs/REPRODUCIBILITY.md) for environment requirements and validation procedures.
+
+## Research roadmap
+
+The next research milestones focus on:
+
+- Independent privacy-mechanism conformance validation.
+- Verifiable execution provenance.
+- External transparency-ledger witnessing.
+- End-to-end privacy assurance.
+- Private transformer training.
+- Independent security assessment.
+
+Track progress through the [development roadmap](docs/ROADMAP_V2.md), [issue status](docs/ISSUE_STATUS.md) and [GitHub issues](https://github.com/craigamcw/aorva/issues).
+
+## Licence
+
+[Apache License, Version 2.0](LICENSE).
+
+**AORVA — Privacy without exposure.**
