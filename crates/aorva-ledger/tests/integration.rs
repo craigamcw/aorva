@@ -193,14 +193,38 @@ fn test_run_identity() -> &'static str {
 /// destruction best-effort at unwind time; the recovery utility removes
 /// anything that escaped.
 fn fresh_name() -> String {
-    format!(
-        "aorva_l_{}_{}",
-        test_run_identity().trim_start_matches("aorva_r_"),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    // Wall-clock resolution is not a uniqueness guarantee across threads.
+    // Keep the process identity and allocate a distinct sequence per fixture.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("fixture sequence exhausted");
+    let name = format!(
+        "aorva_l_{}_{sequence}",
+        test_run_identity().trim_start_matches("aorva_r_")
+    );
+    assert!(name.len() <= 63, "PostgreSQL identifier would be truncated");
+    name
+}
+
+#[test]
+fn concurrent_fixture_names_are_distinct() {
+    let names: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| (0..256).map(|_| fresh_name()).collect::<Vec<_>>()))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert_eq!(names.len(), 2048);
+    assert!(names.iter().all(|name| name.len() <= 63));
+    assert_eq!(
+        names.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        names.len()
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {
