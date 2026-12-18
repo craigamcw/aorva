@@ -113,3 +113,47 @@ is destroyed at teardown. That test does not establish production start or
 publication eligibility. A populated v40 migration test retains prior
 workload/event/receipt/journal/outbox rows and checksums. See the issue/PR CI
 record for actual results.
+
+## Offline passing-receipt and inclusion contract (v2)
+
+`signing::rr::receipt::verify_receipt` authenticates a detached Ed25519
+signature over the domain-separated bytes `AORVA-RR-RECEIPT-v2\n` followed by
+compact alphabetical-key JSON. Fields bind version 2, fixed profile and
+mechanism, exact fixed budget (zero delta), job, authorisation, policy, token,
+worker-evidence and artifact digests, verifier identity, verdict and verified
+at. Receipt identity is SHA-256 of the exact domain-prefixed bytes. An auditor
+must select the operator/verifier public keys, verifier ID, job, auth ID, policy
+and current clock independently of the report. Only passing receipts are
+verified in this precursor: fail/revoked records, receipt admission, effective
+receipt selection and current release eligibility are NOT implemented here.
+The domain prefix is incompatible with a legacy v1 signed receipt.
+
+The verifier independently re-authenticates the token and report and checks
+the artifact envelope and digest. For historical audit, it verifies the token
+window at the signed verifier time (not before token issuance, and strictly
+before expiry). A receipt cannot assert a time after the trusted audit clock.
+That time is verifier-asserted, not independently witnessed; an expired token
+can have a legitimately historic passing receipt, which does NOT enable new
+execution. Only an auditor already authorised to hold the artifact should use
+this interface. This module issues no credential and performs no SQL write.
+
+`aorva_ledger::rr_audit::verify_receipt_inclusion` takes the opaque verified
+receipt result and independently configured ledger identity / public key.
+It reuses unchanged version-1 event and checkpoint framing: the exact v2
+receipt hash, evidence digest, job, verification epoch (the existing event's
+`committed_at` field) and positive receipt sequence are checked, followed by
+strict checkpoint authentication and the existing Merkle inclusion verifier.
+The checkpoint must not predate verification or be after the audit clock.
+Proof of inclusion at a particular signed checkpoint is not proof of current
+receipt validity, external witnessing, global log consistency, receipt-to-ledger
+completeness, settlement, provenance, or release. The database still accepts
+only its existing legacy receipt/append protocol, and RR remains gated.
+
+The synthetic `receipt_vectors_v2.json` fixture is generated independently
+in Python (`python generate_receipt_vectors.py`, optional cryptography package).
+It contains a three-leaf mixed-format test tree, a deterministic passing v2
+receipt and signed checkpoint. Rust verifies exact bytes and signatures;
+correctly re-signed malformed, substituted, downgraded and time-invalid
+receipts and genuine inclusion proofs for wrong events must refuse with the
+specific boundary reason. No fixture is a live acceptance record. Test run
+results are recorded on the PR/issue, not assumed from this description.

@@ -4,6 +4,8 @@
 //! performs no database mutation, issues no receipt, verifies no artifact
 //! bytes and cannot authorise publication. RR execution remains disabled.
 
+pub mod receipt;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
