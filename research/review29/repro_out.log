@@ -1,0 +1,78 @@
+ r1_future_pass_accepted 
+-------------------------
+ t
+(1 row)
+
+psql:research/review29/repro_scenarios.sql:22: NOTICE:  ACCEPTANCE REFUSED: stale receipt rejected: monotonic verification time required
+ r1_revocation_refused 
+-----------------------
+ f
+(1 row)
+
+ r1_release_check_eligible 
+---------------------------
+ t
+(1 row)
+
+INSERT 0 1
+INSERT 0 1
+ r2_pass_now_accepted 
+----------------------
+ t
+(1 row)
+
+ r2_future_revoked_accepted 
+----------------------------
+ t
+(1 row)
+
+psql:research/review29/repro_scenarios.sql:66: NOTICE:  ACCEPTANCE REFUSED: stale receipt rejected: monotonic verification time required
+ r2_recovery_pass_refused 
+--------------------------
+ f
+(1 row)
+
+INSERT 0 1
+INSERT 0 1
+ r3_revoked_recorded 
+---------------------
+ t
+(1 row)
+
+ r3_equal_pass_recorded 
+------------------------
+ t
+(1 row)
+
+ r3_authoritative_pick 
+-----------------------
+ pass
+(1 row)
+
+ r3_release_gates_blocked 
+--------------------------
+ f
+(1 row)
+
+INSERT 0 1
+INSERT 0 1
+ r4_cross_digest_adverse 
+-------------------------
+ t
+(1 row)
+
+ r4_release_check_eligible 
+---------------------------
+ f
+(1 row)
+
+ r4b_pass_on_committed 
+-----------------------
+ t
+(1 row)
+
+ r4b_release_check_eligible 
+----------------------------
+ t
+(1 row)
+

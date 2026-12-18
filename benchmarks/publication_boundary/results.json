@@ -1,0 +1,574 @@
+{
+  "experiment": "publication-boundary failure injection (F11-F13)",
+  "fixture_disclosure": "committed workloads are seeded administratively; the experiments isolate PUBLICATION SEMANTICS and do not validate the complete authenticated training lifecycle",
+  "harness_revision": "pubex-harness-v1",
+  "harness_source": "crates/aorva-ledger/tests/integration.rs (fn publication_boundary_experiments)",
+  "scenarios": {
+    "F11-A": {
+      "actual_outcome": "the receiver retained the full artifact while the database holds no disclosure record (the unsafe comparator's documented hazard)",
+      "assertion: accounting exposure unchanged": "PASS",
+      "assertion: no committed egress lifecycle record for the aborted attempt": "PASS",
+      "assertion: permit NOT consumed (the rollback reverted the consumption)": "PASS",
+      "assertion: the unsafe comparator forwarded the FULL artifact before commit": "PASS",
+      "assertion: zero durable disclosure records after the rollback": "PASS",
+      "assertion_result": "PASS",
+      "classification": "OBSERVED_LIMITATION",
+      "commit_or_rollback_outcome": "transaction open with returned bytes; forwarded BEFORE commit; then ROLLBACK",
+      "expected_artifact_size": 32,
+      "expected_outcome": [
+        "OBSERVED_LIMITATION (unsafe comparator)",
+        "receiver retains the full artifact; disclosure_record_count == 0; permit NOT consumed; accounting unchanged"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "intentionally unsafe experimental comparator (forward BEFORE commit); no production-facing interface transfers through this pattern",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "7969ec0fcb8b648dfde24b1d0ae24568d398dcc3a83b80a850f973238cdfd3d9",
+      "receiver_byte_count": 32,
+      "scenario_id": "F11-A",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure; FORWARD 2 frames + END; receiver ACKs; ROLLBACK"
+    },
+    "F11-B": {
+      "actual_outcome": "no external receipt; the database holds no trace of the aborted attempt",
+      "assertion: accounting exposure unchanged": "PASS",
+      "assertion: no committed disclosure record remains": "PASS",
+      "assertion: no committed egress lifecycle record for the aborted attempt": "PASS",
+      "assertion: permit consumption rolled back": "PASS",
+      "assertion: receiver byte count is zero": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": "ROLLED BACK before any forwarding",
+      "expected_outcome": [
+        "PASS",
+        "receiver byte count 0; no committed disclosure; no egress lifecycle record; permit consumption rolled back; accounting unchanged"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "the commit-before-forwarding discipline rolls back cleanly when the transfer never starts",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "receiver_byte_count": 0,
+      "scenario_id": "F11-B",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure (bytes buffered internally); ROLLBACK; no forwarding"
+    },
+    "F11-C": {
+      "actual_outcome": "the confirmed delivery is only recorded after the receiver's last acknowledgement",
+      "assertion: confirmation recorded only after the receiver acknowledgement": "PASS",
+      "assertion: durable disclosure state exists": "PASS",
+      "assertion: full artifact received with the expected digest": "PASS",
+      "assertion: permit is consumed": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": "COMMITTED before forwarding",
+      "expected_artifact_size": 32,
+      "expected_outcome": [
+        "PASS",
+        "full artifact received with matching digest; durable disclosure state; permit consumed; confirmed_delivery recorded only after the receiver acknowledgement"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "the trusted service path: the authoritative egress transaction commits before any byte leaves",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "7969ec0fcb8b648dfde24b1d0ae24568d398dcc3a83b80a850f973238cdfd3d9",
+      "receiver_byte_count": 32,
+      "scenario_id": "F11-C",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "confirmed_delivery",
+        "permit_consumed_state": true
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure; COMMIT; FORWARD frames+END; receiver ACK; confirm_egress after acknowledgement"
+    },
+    "F12-A": {
+      "actual_outcome": "pre-commit interruption leaves no egress trace; external receipt count zero",
+      "assertion: accounting exposure unchanged": "PASS",
+      "assertion: no disclosure records": "PASS",
+      "assertion: no egress lifecycle records": "PASS",
+      "assertion: permit consumption remained zero": "PASS",
+      "assertion: receiver byte count is zero": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": "ROLLED BACK at the interruption point",
+      "expected_outcome": [
+        "PASS",
+        "receiver byte count 0; permit NOT consumed; no disclosure records; no egress lifecycle records; accounting exposure unchanged"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "an interruption before the authoritative commit leaves no database trace: the caller transaction is rolled back wholesale",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "receiver_byte_count": 0,
+      "scenario_id": "F12-A",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure (bytes buffered); adapter interrupted: ROLLBACK, no forwarding"
+    },
+    "F12-B": {
+      "actual_outcome": "zero external bytes; the durable state conservatively marks the artifact potentially disclosed (transfer_started) until verification or reconciliation",
+      "assertion: accounting exposure unchanged": "PASS",
+      "assertion: the database conservatively represents the potentially disclosed artifact": "PASS",
+      "assertion: the state is NOT confirmed delivery": "PASS",
+      "assertion: zero external bytes received": "PASS",
+      "assertion_result": "PASS",
+      "classification": "OBSERVED_LIMITATION",
+      "commit_or_rollback_outcome": "COMMITTED; transfer interrupted before any byte",
+      "expected_outcome": [
+        "OBSERVED_LIMITATION (conservative bookkeeping)",
+        "the database conservatively represents the potentially disclosed artifact (disclosure + transfer_started + permit consumed) while ZERO external bytes were received; the state is potential disclosure, NOT confirmed delivery"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "the authoritative commit precedes the physical transfer by design; an adapter interruption between the two leaves the durable state potentially-disclosed until verification or reconciliation resolves it",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "receiver_byte_count": 0,
+      "scenario_id": "F12-B",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "transfer_started",
+        "permit_consumed_state": true
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure; COMMIT; adapter interrupted: no forwarding"
+    },
+    "F12-C": {
+      "actual_outcome": "the 7-byte prefix stays transfer_started and is NEVER recorded as confirmed delivery; the permit remains consumed (no refund of privacy expenditure)",
+      "assertion: no confirmation was recorded by the adapter": "PASS",
+      "assertion: the artifact is NOT confirmed as delivered": "PASS",
+      "assertion: the expected prefix (7 bytes) was received and acked before the interruption": "PASS",
+      "assertion: the permit stays consumed: no refund of privacy expenditure after publication failure": "PASS",
+      "assertion: the received prefix digest matches the transmitted prefix": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": "COMMITTED; transfer interrupted after the prefix",
+      "expected_artifact_size": 32,
+      "expected_outcome": [
+        "PASS",
+        "the prefix is received and ACKed; the lifecycle remains transfer_started; no confirmation recorded; the permit stays consumed (no refund of privacy expenditure)"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "incomplete delivery is NOT recorded as confirmed delivery by the experimental adapter; the privacy charge is not refunded",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "c3192c7cf037c388a70777cbb6aad9e145d0b5d60c87bf3a739a2af31cdd3395",
+      "received_prefix_digest": "c3192c7cf037c388a70777cbb6aad9e145d0b5d60c87bf3a739a2af31cdd3395",
+      "receiver_byte_count": 7,
+      "scenario_id": "F12-C",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "transfer_started",
+        "permit_consumed_state": true
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure; COMMIT; FORWARD prefix frame; ACK; INTERRUPT mid-transfer"
+    },
+    "F13-A": {
+      "actual_outcome": "the original permit's disclosure is refused for the policy reason with zero external bytes and no new disclosure records",
+      "assertion: accounting exposure is unchanged": "PASS",
+      "assertion: egress is refused for the expected POLICY reason (not an unrelated error)": "PASS",
+      "assertion: no new disclosure record is created": "PASS",
+      "assertion: receiver receives zero bytes": "PASS",
+      "assertion: the permit remains unconsumed": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": {
+        "autocommit_refusal": "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued",
+        "explicit_tx_refusal": "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued",
+        "revoked_receipt_verified_at": 1700100000
+      },
+      "expected_outcome": [
+        "PASS",
+        "egress refused with the policy reason 'receipt CHANGED since the permit was issued'; receiver receives zero bytes; no new disclosure record; permit unconsumed; accounting unchanged"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "revocation enforcement at the disclosure point; an unrelated authentication or database error would NOT satisfy this control",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "receiver_byte_count": 0,
+      "rejection_reason": {
+        "autocommit": "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued",
+        "explicit_tx": "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued"
+      },
+      "scenario_id": "F13-A",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "revoked",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "state_after_revocation": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "revoked",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "permit issued; newer authenticated adverse receipt COMMITTED; egress attempted (autocommit) and refused; second attempt inside an explicit transaction also refused"
+    },
+    "F13-B": {
+      "actual_outcome": "the full artifact WAS delivered after the intervening revocation because the authoritative commit preceded it; confirm afterwards also succeeded (the trusted reporter reports the external receipt)",
+      "assertion: post-revocation transmission delivers the full artifact to the receiver": "PASS",
+      "assertion: revocation did not retroactively alter the pre-commit disclosure or lifecycle": "PASS",
+      "assertion: the permit remains consumed from the pre-revocation commit": "PASS",
+      "assertion_result": "PASS",
+      "classification": "OBSERVED_LIMITATION",
+      "classification_finding": "authoritative decision-time eligibility; physical transmission-time eligibility is NOT enforced; conservative disclosure bookkeeping keeps the artifact accounted; physical transmission is trusted to the egress service",
+      "commit_or_rollback_outcome": "egress COMMITTED before revocation; forwarding SUSPENDED at the explicit barrier",
+      "expected_artifact_size": 32,
+      "expected_outcome": [
+        "OBSERVED_LIMITATION (authoritative decision-time eligibility)",
+        "the authoritative egress commit precedes revocation, so the bytes ARE deliverable to the receiver afterwards; the lifecycle stays transfer_started (revocation does not flip it) and confirm afterwards remains accepted; the implementation provides a decision-linearisation guarantee, NOT continuous eligibility through physical transmission"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "no extra eligibility check was added and the protocol was not modified: behaviour is recorded as observed; the disclosed artifact was physically transmitted to the research receiver in this experiment",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "7969ec0fcb8b648dfde24b1d0ae24568d398dcc3a83b80a850f973238cdfd3d9",
+      "receiver_byte_count": 32,
+      "revoked_receipt_verified_at": 1700100000,
+      "scenario_id": "F13-B",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "revoked",
+        "egress_lifecycle_state": "confirmed_delivery",
+        "permit_consumed_state": true
+      },
+      "state_at_revocation_commit": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "revoked",
+        "egress_lifecycle_state": "transfer_started",
+        "permit_consumed_state": true
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "BEGIN; record_model_disclosure; COMMIT; PAUSE (explicit barrier); newer adverse receipt COMMITTED in a separate transaction; RESUME forwarding frames+END; receiver ACK; confirm attempt afterwards"
+    },
+    "F13-C": {
+      "actual_outcome": "delivered bytes persist at the receiver; the consumed permit's re-disclosure is refused (single-use) and a fresh permit is refused AT ISSUANCE by the authorisation-point release policy; the privacy charge is not refunded",
+      "assertion: historical disclosure records remain intact": "PASS",
+      "assertion: previously delivered bytes cannot be retracted (receiver digest matches the confirmed delivery)": "PASS",
+      "assertion: subsequent disclosure attempts are refused": "PASS",
+      "assertion: the privacy accounting charge remains unchanged": "PASS",
+      "assertion_result": "PASS",
+      "classification": "PASS",
+      "commit_or_rollback_outcome": {
+        "fresh_permit_outcome": {
+          "fresh_permit": "issuance failed",
+          "reason": "publication refused: the release policy does not authorise this workload at the authorisation point"
+        },
+        "revoked_receipt_verified_at": 1700100000,
+        "second_attempt_refusal": "disclosure refused: the permit is already consumed (single-use)"
+      },
+      "expected_artifact_size": 32,
+      "expected_outcome": [
+        "PASS",
+        "the delivered artifact digest remains identical at the receiver; historical disclosure records remain intact; subsequent disclosure attempts are refused; the accounting charge is unchanged (no refund)"
+      ],
+      "fixture_seeded_administratively": true,
+      "harness_revision": "pubex-harness-v1",
+      "notes": "post-delivery revocation affects eligibility going forward; it cannot retract physically delivered bytes",
+      "postgres_version": "16.4",
+      "received_artifact_digest": "7969ec0fcb8b648dfde24b1d0ae24568d398dcc3a83b80a850f973238cdfd3d9",
+      "receiver_byte_count": 32,
+      "rejection_reason": {
+        "fresh_permit": {
+          "fresh_permit": "issuance failed",
+          "reason": "publication refused: the release policy does not authorise this workload at the authorisation point"
+        },
+        "same_permit": "disclosure refused: the permit is already consumed (single-use)"
+      },
+      "scenario_id": "F13-C",
+      "service_identities": {
+        "acceptance": "aorva_authenticator (restricted session)",
+        "confirm": "aorva_egress (restricted session; per migration 033's isolated grant matrix)",
+        "disclosure": "aorva_egress (restricted session)",
+        "permit": "aorva_publish (restricted session)",
+        "post_state_inspection": "administrative (read-only)",
+        "receipt_recording": "administrative session; verifier-signed content"
+      },
+      "source_commit": "c0db96b695ec0c9360d2b8df408cd17242be5009",
+      "state_after": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "revoked",
+        "egress_lifecycle_state": "confirmed_delivery",
+        "permit_consumed_state": true
+      },
+      "state_after_delivery": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 1,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "confirmed_delivery",
+        "permit_consumed_state": true
+      },
+      "state_before": {
+        "accounting_held_spent": {
+          "held_d": "0",
+          "held_e": "0",
+          "spent_d": "6000000000000",
+          "spent_e": "8000000000"
+        },
+        "disclosure_record_count": 0,
+        "effective_receipt_verdict": "pass",
+        "egress_lifecycle_state": "absent",
+        "permit_consumed_state": false
+      },
+      "transaction_ordering": "autocommit egress; full transfer + receiver ACK; confirm after acknowledgement; newer adverse receipt COMMITTED; second egress attempt with the ORIGINAL permit; fresh permit mint attempted"
+    }
+  },
+  "written_by": "cargo test -p aorva-ledger --test integration publication_boundary_experiments (AORVA_REQUIRE_DB=1)"
+}
