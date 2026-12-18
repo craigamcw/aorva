@@ -332,3 +332,6 @@ fn legacy_parser_rejects_rr_disguise_and_versioned_reports() {
         ));
     }
 }
+
+#[path = "rr_reference_vectors/receipt_v2.rs"]
+mod receipt_v2;

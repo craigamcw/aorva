@@ -11,6 +11,7 @@
 pub mod event;
 pub mod persistence;
 pub mod proofs;
+pub mod rr_audit;
 pub mod tree;
 
 pub use event::{LedgerEvent, LedgerEventError, LEDGER_EVENT_DOMAIN};

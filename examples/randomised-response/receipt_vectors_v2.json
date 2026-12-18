@@ -1,0 +1,21 @@
+{
+  "audit_now": 40,
+  "checkpoint_ascii": "AORVA-LEDGER-CHECKPOINT-v1\n{\"ledger_id\":\"vector-ledger\",\"root\":\"95b293adac425480a21cbd4b672ae9d3a6d6965eb30e00881c3e78e0862dfa2c\",\"signed_at\":\"25\",\"tree_size\":\"3\",\"version\":\"1\"}",
+  "checkpoint_signature_hex": "b05ff2d10eb66924c487db1602778723ed22c902b6f9db70e7a790ab641b28fea3eb9394de9dc0e9100902fcb600ab54ce55e1709ad8ba514d49f69c4f1a6e0c",
+  "event_ascii": "AORVA-LEDGER-EVENT-v1\n{\"committed_at\":\"15\",\"evidence_digest\":\"0e04f5c0ad357055765daa96563ee22e9770926593074bf895eb0dc19780cd52\",\"job_id\":\"vector-job\",\"kind\":\"receipt-recorded\",\"receipt_hash\":\"a56d3aa00c35bcec7471b2b80972d6a1ff42f86dbc2be36c0b2a4c8ad14e433a\",\"seq\":\"2\",\"version\":\"1\"}",
+  "event_leaf_payload": "2178f8f5a45da5634ae4eb50196f5fce13c6f46c78d57de5bbdaebdc44c4a124",
+  "inclusion_index": 1,
+  "inclusion_path": [
+    "ce1192b3bb625abf23daca6972d524e22257879e3f10ac4b3ed4c13f58e4ce48",
+    "1c8084c2a3d00b52bd37b9f8501142ddc2549527e2148145eb547e3ace7a2cf6"
+  ],
+  "ledger_public_hex": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+  "neighbor_events_ascii": [
+    "AORVA-LEDGER-EVENT-v1\n{\"committed_at\":\"14\",\"evidence_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"job_id\":\"legacy-before\",\"kind\":\"receipt-recorded\",\"receipt_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"seq\":\"1\",\"version\":\"1\"}",
+    "AORVA-LEDGER-EVENT-v1\n{\"committed_at\":\"16\",\"evidence_digest\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"job_id\":\"legacy-after\",\"kind\":\"receipt-recorded\",\"receipt_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"seq\":\"3\",\"version\":\"1\"}"
+  ],
+  "receipt_ascii": "AORVA-RR-RECEIPT-v2\n{\"artifact_digest\":\"c06e57581023dda0a341e815380bd710a7a0097c270d359b3d9fd9e1e0dc61e1\",\"auth_id\":\"vector-auth\",\"config_digest\":\"a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a\",\"delta_fixed\":0,\"epsilon_fixed\":1098612289,\"evidence_digest\":\"0e04f5c0ad357055765daa96563ee22e9770926593074bf895eb0dc19780cd52\",\"job\":\"vector-job\",\"mechanism\":\"aorva-rr-001\",\"policy\":\"vector-policy\",\"token_digest\":\"ebcbfc2de51f6dc4faebbf1de2785e8d0e26d9bdada900c485b083d4132e850a\",\"verdict\":\"pass\",\"verified_at\":15,\"verifier_id\":\"vector-verifier\",\"version\":2}",
+  "receipt_sha256": "a56d3aa00c35bcec7471b2b80972d6a1ff42f86dbc2be36c0b2a4c8ad14e433a",
+  "receipt_signature_hex": "2ef8a8790ba7f859427141c781de92d424bef0f71a1cc47a506a28d876662c4532b7bb54364cb09658098f3a27ce02f32019bcaee46483ca0375dcee61781005",
+  "verifier_public_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
+}

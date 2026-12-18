@@ -551,3 +551,24 @@ Bypasses OUTSIDE the trusted storage boundary (named, per the review):
    under the documented trusted-service assumption (review 14): splitting
    checkpoint signing from receipt verification into its own identity is
    the named residual before production.
+
+## Offline RR v2 receipt inclusion (research precursor)
+
+The standalone `rr_audit::verify_receipt_inclusion` accepts only a verified
+passing RR v2 receipt (opaque output of the store's offline receipt verifier),
+a caller-selected trusted ledger identity and public key, a validated v1
+event, inclusion proof and signed v1 checkpoint. The new receipt has its own
+domain-separated bytes and hash; event v1 and checkpoint v1 bytes are unchanged.
+The event must bind the job, evidence digest, receipt hash, positive receipt
+sequence and signed verification epoch (the existing `committed_at` field).
+Checkpoint verification uses strict Ed25519 and checks the expected ledger
+identity; its signed time must lie between receipt verification and the trusted
+audit clock. The existing inclusion verifier checks path, index, size and root.
+
+This is verification at ONE signed checkpoint, not database receipt admission,
+append authority, proof of actual settlement, receipt currency, revocation or
+observed-history consistency. A valid historical passing receipt may be obsolete.
+No receipt-to-ledger completeness claim is made for RR, and the existing SQL
+admission/append/release gates are unchanged. Both execution and release of RR
+remain disabled. Neither signed timestamp nor synthetic fixture establishes an
+independent witness or execution provenance.

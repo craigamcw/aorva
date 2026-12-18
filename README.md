@@ -48,7 +48,9 @@ Its pinned database profile requires at least 1098612289 epsilon units
 v2 evidence verifier was validated at `d3a6717` ([CI #115](https://github.com/craigamcw/aorva/actions/runs/50320354557)).
 Migration 041 adds a restricted settlement and immutable signed-evidence
 foundation, while retaining the execution gate and explicitly denying RR
-legacy receipt admission and release. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
+legacy receipt admission and release. An offline v2 receipt and inclusion
+auditor adds an explicitly scoped signed-claim verification contract without
+enabling database receipt admission, append or publication. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
 not provenance or end-to-end differential privacy.
 
