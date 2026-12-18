@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ],
         "legacy install must upgrade to both migrations"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 33,
+        versions_after, 34,
         "re-running install_schema must be a no-op"
     );
 
@@ -1772,7 +1772,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 33, "each migration must be recorded exactly once");
+    assert_eq!(rows, 34, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2665,7 +2665,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
     // metadata: applying migration 14 recorded a checksum into bookkeeping
     // that had no such column, which failed the entire installer. The
     // bookkeeping must be upgraded BEFORE any pending migration applies.
-    for upto in [10, 13, 15] {
+    for upto in [10, 13, 15, 33] {
         let url = legacy_snapshot(&admin, upto).await;
         let store = Store::connect_with_config(
             &url,
@@ -2689,7 +2689,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 33,
+            n, 34,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2698,7 +2698,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 33,
+            checksums, 34,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3164,7 +3164,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 33,
+        n, 34,
         "the populated v20 database reaches the current history"
     );
 
@@ -4009,4 +4009,47 @@ async fn expired_lease_cannot_be_revived_and_claim_is_atomic() {
     aorva_store::test_resources::terminate_run(&admin_pool, &other)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn rr_v2_profile_budget_and_execution_gate() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    const RR: &str = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a";
+    const MIN: u64 = 1_098_612_289;
+    let (db, s, operator, _) = fresh_db(&admin, MIN * 3, 10).await;
+    for (e, d) in [(MIN - 1, 0), (MIN, 1)] {
+        let err = s.reserve("rr-invalid", RR, e, d).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_minimum_budget")),
+            "{err:?}"
+        );
+        assert_eq!(s.state_of("rr-invalid").await.unwrap(), None);
+        assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
+    }
+    s.reserve("rr", RR, MIN, 0).await.unwrap();
+    let token = mint_token(&operator, "rr", RR, POLICY, WK22, "rr-auth", MIN, 0).await;
+    let err = s.start_execution("rr", &token).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")),
+        "{err:?}"
+    );
+    let row: (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT state, auth_id, token_digest FROM workload WHERE id = 'rr'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(row, ("reserved".into(), None, None));
+    assert_eq!(s.totals().await.unwrap(), (0, 0, MIN, 0));
+    let (events,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM accounting_event WHERE job_id = 'rr'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    s.transition("rr", "cancel", None, None, None).await.unwrap();
+    assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
+    cleanup(&admin, &db).await;
 }
