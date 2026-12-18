@@ -40,8 +40,8 @@ pub fn verify_receipt_inclusion(
     if checkpoint.version != 1 {
         return Err(InclusionError::CheckpointVersion);
     }
-    let signature =
-        Signature::from_slice(&checkpoint.signature).map_err(|_| InclusionError::CheckpointSignature)?;
+    let signature = Signature::from_slice(&checkpoint.signature)
+        .map_err(|_| InclusionError::CheckpointSignature)?;
     let bytes = checkpoint_bytes(
         &checkpoint.ledger_id,
         &checkpoint.root,

@@ -144,19 +144,43 @@ fn rr_receipt_v2_resigned_claim_substitutions() {
         ("version", json!(1), ReceiptError::Version),
         ("version", json!(3), ReceiptError::Version),
         ("mechanism", json!("opacus-rdp"), ReceiptError::Profile),
-        ("config_digest", json!("a".repeat(64)), ReceiptError::Profile),
-        ("epsilon_fixed", json!(rr::EPSILON_FIXED - 1), ReceiptError::Budget),
-        ("epsilon_fixed", json!(rr::EPSILON_FIXED + 1), ReceiptError::Budget),
+        (
+            "config_digest",
+            json!("a".repeat(64)),
+            ReceiptError::Profile,
+        ),
+        (
+            "epsilon_fixed",
+            json!(rr::EPSILON_FIXED - 1),
+            ReceiptError::Budget,
+        ),
+        (
+            "epsilon_fixed",
+            json!(rr::EPSILON_FIXED + 1),
+            ReceiptError::Budget,
+        ),
         ("delta_fixed", json!(1), ReceiptError::Budget),
         ("verdict", json!("fail"), ReceiptError::Verdict),
         ("verdict", json!("revoked"), ReceiptError::Verdict),
-        ("verifier_id", json!("other-verifier"), ReceiptError::Verifier),
+        (
+            "verifier_id",
+            json!("other-verifier"),
+            ReceiptError::Verifier,
+        ),
         ("policy", json!("other-policy"), ReceiptError::Policy),
         ("job", json!("other-job"), ReceiptError::Binding),
         ("auth_id", json!("other-auth"), ReceiptError::Binding),
-        ("evidence_digest", json!("a".repeat(64)), ReceiptError::Binding),
+        (
+            "evidence_digest",
+            json!("a".repeat(64)),
+            ReceiptError::Binding,
+        ),
         ("token_digest", json!("a".repeat(64)), ReceiptError::Binding),
-        ("artifact_digest", json!("a".repeat(64)), ReceiptError::Binding),
+        (
+            "artifact_digest",
+            json!("a".repeat(64)),
+            ReceiptError::Binding,
+        ),
         ("verified_at", json!(41), ReceiptError::Time),
         ("verified_at", json!(9), ReceiptError::Time),
         (
@@ -207,7 +231,10 @@ fn rr_receipt_v2_checks_trust_context_and_chain() {
     let wrong = SigningKey::from_bytes(&[0x55; 32]).verifying_key();
     let mut trust = f.trust();
     trust.verifier_key = &wrong;
-    assert_eq!(verify_receipt(&trust, &f.bundle()), Err(ReceiptError::Signature));
+    assert_eq!(
+        verify_receipt(&trust, &f.bundle()),
+        Err(ReceiptError::Signature)
+    );
     let mut trust = f.trust();
     trust.operator_key = &wrong;
     assert_eq!(
@@ -216,13 +243,22 @@ fn rr_receipt_v2_checks_trust_context_and_chain() {
     );
     let mut trust = f.trust();
     trust.verifier_id = "wrong";
-    assert_eq!(verify_receipt(&trust, &f.bundle()), Err(ReceiptError::Verifier));
+    assert_eq!(
+        verify_receipt(&trust, &f.bundle()),
+        Err(ReceiptError::Verifier)
+    );
     let mut trust = f.trust();
     trust.policy = "wrong";
-    assert_eq!(verify_receipt(&trust, &f.bundle()), Err(ReceiptError::Policy));
+    assert_eq!(
+        verify_receipt(&trust, &f.bundle()),
+        Err(ReceiptError::Policy)
+    );
     let mut trust = f.trust();
     trust.auth_id = "wrong";
-    assert_eq!(verify_receipt(&trust, &f.bundle()), Err(ReceiptError::Binding));
+    assert_eq!(
+        verify_receipt(&trust, &f.bundle()),
+        Err(ReceiptError::Binding)
+    );
 
     let mut receipt_sig = f.receipt_sig.clone();
     receipt_sig[0] ^= 1;
@@ -239,7 +275,9 @@ fn rr_receipt_v2_checks_trust_context_and_chain() {
     bundle.evidence.signature = &evidence_sig;
     assert_eq!(
         verify_receipt(&f.trust(), &bundle),
-        Err(ReceiptError::Chain(rr::VerificationError::EvidenceSignature))
+        Err(ReceiptError::Chain(
+            rr::VerificationError::EvidenceSignature
+        ))
     );
     let mut artifact = f.artifact.clone();
     artifact[13] ^= 1;
@@ -278,7 +316,11 @@ fn rr_receipt_v2_and_legacy_receipt_domains_do_not_interoperate() {
     // a legacy envelope cannot turn these bytes into a v1 receipt.
     let mut disguised: Value = serde_json::from_str(&envelope).unwrap();
     disguised["receipt_canonical"]["b64"] = json!(URL_SAFE_NO_PAD.encode(&f.receipt));
-    disguised["receipt_sig_hex"] = json!(f.receipt_sig.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    disguised["receipt_sig_hex"] = json!(f
+        .receipt_sig
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>());
     assert!(matches!(
         parse_signed_receipt(&disguised.to_string(), &key),
         Err(aorva_store::Error::Invalid)
@@ -295,7 +337,10 @@ fn rr_receipt_v2_rejects_an_alternate_valid_signed_chain() {
     assert_eq!(operator.verifying_key(), f.operator);
 
     let mut token: Value = serde_json::from_slice(&f.token).unwrap();
-    assert_eq!(token["worker_key"], json!(aorva_store::signing::vk_hex(&worker.verifying_key())));
+    assert_eq!(
+        token["worker_key"],
+        json!(aorva_store::signing::vk_hex(&worker.verifying_key()))
+    );
     token["cap_e"] = json!(rr::EPSILON_FIXED + 1);
     let token_bytes = serde_json::to_vec(&token).unwrap();
     let token_sig = operator.sign(&token_bytes).to_bytes();

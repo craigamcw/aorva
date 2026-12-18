@@ -1,7 +1,5 @@
 use aorva_ledger::rr_audit::{verify_receipt_inclusion, InclusionError};
-use aorva_ledger::{
-    checkpoint_bytes, verify_inclusion, LedgerCheckpoint, LedgerEvent, MerkleTree,
-};
+use aorva_ledger::{checkpoint_bytes, verify_inclusion, LedgerCheckpoint, LedgerEvent, MerkleTree};
 use aorva_store::signing::rr::receipt::{
     verify_receipt, ReceiptBundle, ReceiptTrust, SignedBytes, VerifiedReceipt,
 };
@@ -82,8 +80,14 @@ impl Fixture {
             "receipt-recorded",
         )
         .unwrap();
-        assert_eq!(event.canonical_bytes(), field(&vector, "event_ascii").as_bytes());
-        assert_eq!(event.leaf_payload(), hash(field(&vector, "event_leaf_payload")));
+        assert_eq!(
+            event.canonical_bytes(),
+            field(&vector, "event_ascii").as_bytes()
+        );
+        assert_eq!(
+            event.leaf_payload(),
+            hash(field(&vector, "event_leaf_payload"))
+        );
         let signed: Value = serde_json::from_str(
             field(&vector, "checkpoint_ascii")
                 .strip_prefix("AORVA-LEDGER-CHECKPOINT-v1\n")
@@ -163,21 +167,55 @@ fn rr_receipt_inclusion_refuses_authenticated_event_substitution() {
     assert_eq!(f.verify(), Ok(()));
     let other = "f".repeat(64);
     for (job, evidence, receipt, sequence, epoch) in [
-        ("other-job", f.receipt.evidence_digest(), f.receipt.receipt_hash(), 2, 15),
+        (
+            "other-job",
+            f.receipt.evidence_digest(),
+            f.receipt.receipt_hash(),
+            2,
+            15,
+        ),
         (f.receipt.job(), &other, f.receipt.receipt_hash(), 2, 15),
         (f.receipt.job(), f.receipt.evidence_digest(), &other, 2, 15),
-        (f.receipt.job(), f.receipt.evidence_digest(), f.receipt.receipt_hash(), 0, 15),
-        (f.receipt.job(), f.receipt.evidence_digest(), f.receipt.receipt_hash(), 2, 16),
+        (
+            f.receipt.job(),
+            f.receipt.evidence_digest(),
+            f.receipt.receipt_hash(),
+            0,
+            15,
+        ),
+        (
+            f.receipt.job(),
+            f.receipt.evidence_digest(),
+            f.receipt.receipt_hash(),
+            2,
+            16,
+        ),
     ] {
-        let event = LedgerEvent::new(job, evidence, receipt, sequence, epoch, "receipt-recorded").unwrap();
+        let event =
+            LedgerEvent::new(job, evidence, receipt, sequence, epoch, "receipt-recorded").unwrap();
         // A genuine signed checkpoint and proof of this WRONG event must not
         // pass the receipt-specific semantic boundary.
         let mut tree = MerkleTree::new();
         tree.push(event.leaf_payload());
-        let checkpoint = LedgerCheckpoint::sign("vector-ledger", tree.root(1).unwrap(), 1, 25, &f.signer());
-        assert!(verify_inclusion(&event.leaf_payload(), 0, 1, &[], &checkpoint.root));
+        let checkpoint =
+            LedgerCheckpoint::sign("vector-ledger", tree.root(1).unwrap(), 1, 25, &f.signer());
+        assert!(verify_inclusion(
+            &event.leaf_payload(),
+            0,
+            1,
+            &[],
+            &checkpoint.root
+        ));
         assert_eq!(
-            verify_receipt_inclusion(&f.receipt, "vector-ledger", &f.ledger, &event, 0, &checkpoint, &[]),
+            verify_receipt_inclusion(
+                &f.receipt,
+                "vector-ledger",
+                &f.ledger,
+                &event,
+                0,
+                &checkpoint,
+                &[]
+            ),
             Err(InclusionError::EventBinding)
         );
     }
@@ -194,19 +232,36 @@ fn rr_receipt_inclusion_refuses_wrong_trust_root_scope_and_time() {
         )
     };
     let foreign_key = SigningKey::from_bytes(&[0x55; 32]).verifying_key();
-    assert_eq!(verify("vector-ledger", &foreign_key, &f.checkpoint), Err(InclusionError::CheckpointSignature));
-    let wrong_ledger = LedgerCheckpoint::sign("other-ledger", f.checkpoint.root, 3, 25, &f.signer());
-    assert_eq!(verify("vector-ledger", &f.ledger, &wrong_ledger), Err(InclusionError::LedgerIdentity));
+    assert_eq!(
+        verify("vector-ledger", &foreign_key, &f.checkpoint),
+        Err(InclusionError::CheckpointSignature)
+    );
+    let wrong_ledger =
+        LedgerCheckpoint::sign("other-ledger", f.checkpoint.root, 3, 25, &f.signer());
+    assert_eq!(
+        verify("vector-ledger", &f.ledger, &wrong_ledger),
+        Err(InclusionError::LedgerIdentity)
+    );
 
     let mut changed = f.checkpoint.clone();
     changed.version = 2;
-    assert_eq!(verify("vector-ledger", &f.ledger, &changed), Err(InclusionError::CheckpointVersion));
+    assert_eq!(
+        verify("vector-ledger", &f.ledger, &changed),
+        Err(InclusionError::CheckpointVersion)
+    );
     let mut changed = f.checkpoint.clone();
     changed.signature[0] ^= 1;
-    assert_eq!(verify("vector-ledger", &f.ledger, &changed), Err(InclusionError::CheckpointSignature));
+    assert_eq!(
+        verify("vector-ledger", &f.ledger, &changed),
+        Err(InclusionError::CheckpointSignature)
+    );
     for time in [14, 41] {
-        let signed = LedgerCheckpoint::sign("vector-ledger", f.checkpoint.root, 3, time, &f.signer());
-        assert_eq!(verify("vector-ledger", &f.ledger, &signed), Err(InclusionError::Time));
+        let signed =
+            LedgerCheckpoint::sign("vector-ledger", f.checkpoint.root, 3, time, &f.signer());
+        assert_eq!(
+            verify("vector-ledger", &f.ledger, &signed),
+            Err(InclusionError::Time)
+        );
     }
     assert_eq!(f.verify(), Ok(()));
 }
@@ -217,23 +272,50 @@ fn rr_receipt_inclusion_refuses_wrong_path_index_size_and_root() {
     assert_eq!(f.verify(), Ok(()));
     let verify = |index: u64, checkpoint: &LedgerCheckpoint, path: &[[u8; 32]]| {
         verify_receipt_inclusion(
-            &f.receipt, "vector-ledger", &f.ledger, &f.event, index, checkpoint, path,
+            &f.receipt,
+            "vector-ledger",
+            &f.ledger,
+            &f.event,
+            index,
+            checkpoint,
+            path,
         )
     };
-    assert_eq!(verify(0, &f.checkpoint, &f.proof), Err(InclusionError::Proof));
-    assert_eq!(verify(3, &f.checkpoint, &f.proof), Err(InclusionError::Proof));
-    assert_eq!(verify(f.index, &f.checkpoint, &f.proof[..1]), Err(InclusionError::Proof));
+    assert_eq!(
+        verify(0, &f.checkpoint, &f.proof),
+        Err(InclusionError::Proof)
+    );
+    assert_eq!(
+        verify(3, &f.checkpoint, &f.proof),
+        Err(InclusionError::Proof)
+    );
+    assert_eq!(
+        verify(f.index, &f.checkpoint, &f.proof[..1]),
+        Err(InclusionError::Proof)
+    );
     let mut padded = f.proof.clone();
     padded.push([0; 32]);
-    assert_eq!(verify(f.index, &f.checkpoint, &padded), Err(InclusionError::Proof));
+    assert_eq!(
+        verify(f.index, &f.checkpoint, &padded),
+        Err(InclusionError::Proof)
+    );
     let mut corrupted = f.proof.clone();
     corrupted[0][0] ^= 1;
-    assert_eq!(verify(f.index, &f.checkpoint, &corrupted), Err(InclusionError::Proof));
+    assert_eq!(
+        verify(f.index, &f.checkpoint, &corrupted),
+        Err(InclusionError::Proof)
+    );
 
     let root = f.tree.root(2).unwrap();
     let wrong_size = LedgerCheckpoint::sign("vector-ledger", root, 2, 25, &f.signer());
-    assert_eq!(verify(f.index, &wrong_size, &f.proof), Err(InclusionError::Proof));
+    assert_eq!(
+        verify(f.index, &wrong_size, &f.proof),
+        Err(InclusionError::Proof)
+    );
     let wrong_root = LedgerCheckpoint::sign("vector-ledger", [0; 32], 3, 25, &f.signer());
-    assert_eq!(verify(f.index, &wrong_root, &f.proof), Err(InclusionError::Proof));
+    assert_eq!(
+        verify(f.index, &wrong_root, &f.proof),
+        Err(InclusionError::Proof)
+    );
     assert_eq!(f.verify(), Ok(()));
 }

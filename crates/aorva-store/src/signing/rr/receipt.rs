@@ -129,8 +129,18 @@ pub fn verify_receipt(
         .strip_prefix(RECEIPT_DOMAIN.as_bytes())
         .ok_or(ReceiptError::Shape)?;
     let value: Value = serde_json::from_slice(body).map_err(|_| ReceiptError::Shape)?;
-    let s = |key: &str| value.get(key).and_then(Value::as_str).ok_or(ReceiptError::Shape);
-    let n = |key: &str| value.get(key).and_then(Value::as_u64).ok_or(ReceiptError::Shape);
+    let s = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or(ReceiptError::Shape)
+    };
+    let n = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or(ReceiptError::Shape)
+    };
 
     if n("version")? != RECEIPT_VERSION {
         return Err(ReceiptError::Version);
