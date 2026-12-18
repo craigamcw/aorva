@@ -943,21 +943,22 @@ impl Store {
         )
         .map_err(Error::RrVerification)?;
         if evidence.job != job {
-            return Err(Error::RrVerification(signing::rr::VerificationError::Binding));
+            return Err(Error::RrVerification(
+                signing::rr::VerificationError::Binding,
+            ));
         }
         signing::rr::verify_artifact(&evidence, artifact).map_err(Error::RrVerification)?;
-        let state: String = sqlx::query_scalar(
-            "SELECT public.settle_rr_v2($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(job)
-        .bind(token_bytes)
-        .bind(token_sig)
-        .bind(signing::vk_hex(operator_vk))
-        .bind(evidence_bytes)
-        .bind(evidence_sig)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_db)?;
+        let state: String =
+            sqlx::query_scalar("SELECT public.settle_rr_v2($1, $2, $3, $4, $5, $6)")
+                .bind(job)
+                .bind(token_bytes)
+                .bind(token_sig)
+                .bind(signing::vk_hex(operator_vk))
+                .bind(evidence_bytes)
+                .bind(evidence_sig)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_db)?;
         parse_state(&state)
     }
 

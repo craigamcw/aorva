@@ -6353,7 +6353,13 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     let cap = rr::EPSILON_FIXED + 1; // full-cap charge, not the smaller report
     let (db, s, operator, verifier) = fresh_db(&admin, cap * 2, 0).await;
     let base = admin.rsplit_once('/').unwrap().0;
-    let nonce = format!("rrs{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let nonce = format!(
+        "rrs{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
     let config = aorva_store::StoreConfig {
         operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
@@ -6368,22 +6374,36 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     let chain = RrChain::new(&operator, "rr", "rr-v2-auth", cap);
     app.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
     let err = app.start_execution("rr", &chain.token).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")),
+        "{err:?}"
+    );
     let err = chain.settle(&verify, &chain.artifact).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")),
+        "{err:?}"
+    );
     assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
 
     // Restricted roles cannot invoke the new definer as app, or the private
     // charge core even as verify. Assert insufficient privilege, not a
     // malformed payload or missing object.
     let err = chain.settle(&app, &chain.artifact).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("permission denied for function settle_rr_v2")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("permission denied for function settle_rr_v2")),
+        "{err:?}"
+    );
     let err = sqlx::query("SELECT public.transition_job_core('rr', 'cancel')")
         .execute(verify.pool_ref())
         .await
         .unwrap_err();
-    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
-    assert!(err.to_string().contains("permission denied for function transition_job_core"));
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
+    assert!(err
+        .to_string()
+        .contains("permission denied for function transition_job_core"));
     assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
 
     // HARNESS ONLY: this exclusively owned disposable database has no
@@ -6395,7 +6415,10 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
         .execute(s.pool_ref())
         .await
         .unwrap();
-    assert_eq!(app.start_execution("rr", &chain.token).await.unwrap(), "running");
+    assert_eq!(
+        app.start_execution("rr", &chain.token).await.unwrap(),
+        "running"
+    );
     assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
     let td = signing::digest_hex(&chain.token_bytes);
     let ed = signing::digest_hex(&chain.evidence);
@@ -6412,7 +6435,10 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     .execute(verify.pool_ref())
     .await
     .unwrap_err();
-    assert_eq!(err.as_database_error().unwrap().message(), "RR v2 requires versioned settlement");
+    assert_eq!(
+        err.as_database_error().unwrap().message(),
+        "RR v2 requires versioned settlement"
+    );
     assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
 
     // Reach SQL as the verified role with an actually re-signed smaller bound.
@@ -6432,12 +6458,18 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
         .execute(verify.pool_ref())
         .await
         .unwrap_err();
-    assert_eq!(err.as_database_error().unwrap().message(), "RR evidence claims differ from pinned settlement");
+    assert_eq!(
+        err.as_database_error().unwrap().message(),
+        "RR evidence claims differ from pinned settlement"
+    );
     assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
 
     let other = RrChain::new(&operator, "rr", "other-auth", cap);
     let err = other.settle(&verify, &other.artifact).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR token differs from bound authorisation")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("RR token differs from bound authorisation")),
+        "{err:?}"
+    );
     assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
 
     // Well-formed substituted output reaches the digest check; malformed
@@ -6446,12 +6478,16 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     *changed.last_mut().unwrap() = 0;
     assert!(matches!(
         chain.settle(&verify, &changed).await,
-        Err(Error::RrVerification(rr::VerificationError::ArtifactMismatch))
+        Err(Error::RrVerification(
+            rr::VerificationError::ArtifactMismatch
+        ))
     ));
     *changed.last_mut().unwrap() = 2;
     assert!(matches!(
         chain.settle(&verify, &changed).await,
-        Err(Error::RrVerification(rr::VerificationError::ArtifactEnvelope))
+        Err(Error::RrVerification(
+            rr::VerificationError::ArtifactEnvelope
+        ))
     ));
     assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
 
@@ -6464,7 +6500,10 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     let (ok, refused) = if one.is_ok() { (one, two) } else { (two, one) };
     assert_eq!(ok.unwrap(), "committed");
     let err = refused.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")),
+        "{err:?}"
+    );
     assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
     let row = sqlx::query(
         "SELECT r.*, a.evidence_digest AS event_digest, a.reported_e::text AS reported_e, \
@@ -6480,16 +6519,25 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     assert_eq!(row.get::<String, _>("token_digest"), td);
     assert_eq!(row.get::<String, _>("operator_vk"), config.operator_vk_hex);
     assert_eq!(row.get::<Vec<u8>, _>("evidence_payload"), chain.evidence);
-    assert_eq!(row.get::<Vec<u8>, _>("evidence_signature"), chain.evidence_sig);
+    assert_eq!(
+        row.get::<Vec<u8>, _>("evidence_signature"),
+        chain.evidence_sig
+    );
     assert_eq!(row.get::<String, _>("evidence_digest"), ed);
     assert_eq!(row.get::<String, _>("event_digest"), ed);
-    assert_eq!(row.get::<String, _>("reported_e"), rr::EPSILON_FIXED.to_string());
+    assert_eq!(
+        row.get::<String, _>("reported_e"),
+        rr::EPSILON_FIXED.to_string()
+    );
     assert_eq!(row.get::<String, _>("reported_d"), "0");
     let err = sqlx::query("DELETE FROM rr_v2_settlement_evidence WHERE job_id='rr'")
         .execute(verify.pool_ref())
         .await
         .unwrap_err();
-    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
     assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
 
     // The legacy verifier's receipt, even genuinely signed and exactly
@@ -6509,7 +6557,10 @@ async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
     };
     let envelope = signing::receipt_envelope_for_test(&verifier, &receipt).1;
     let err = verify.record_signed_receipt(&envelope).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR receipt admission disabled")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("RR receipt admission disabled")),
+        "{err:?}"
+    );
     let counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM verification_receipt), \
          (SELECT count(*) FROM verification_adverse_journal), \
@@ -6602,7 +6653,10 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     .unwrap();
     // Unlike pre-checksum snapshots, v40 must carry the actual published
     // checksums. The new install must preserve every prior row exactly.
-    for (version, sql) in Store::published_migrations().iter().filter(|(v, _)| *v <= 40) {
+    for (version, sql) in Store::published_migrations()
+        .iter()
+        .filter(|(v, _)| *v <= 40)
+    {
         sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
             .bind(signing::digest_hex(sql.as_bytes()))
             .bind(version)
@@ -6612,9 +6666,18 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     }
     s.seed(RES_E * 2, RES_D * 2, POLICY).await.unwrap();
     s.reserve("legacy", CFG_A, RES_E, RES_D).await.unwrap();
-    chain_reconcile(&s, operator.clone(), "legacy", CFG_A, POLICY, RES_E, RES_D, ART_OK)
-        .await
-        .unwrap();
+    chain_reconcile(
+        &s,
+        operator.clone(),
+        "legacy",
+        CFG_A,
+        POLICY,
+        RES_E,
+        RES_D,
+        ART_OK,
+    )
+    .await
+    .unwrap();
     let (auth, td, ed): (String, String, String) = sqlx::query_as(
         "SELECT w.auth_id,w.token_digest,a.evidence_digest FROM workload w \
          JOIN accounting_event a ON a.job_id=w.id AND a.event='committed' WHERE w.id='legacy'",
@@ -6628,13 +6691,19 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
         s.record_signed_receipt(&pass).await.unwrap(),
         aorva_store::AdmissionOutcome::Accepted
     );
-    assert!(s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    assert!(s
+        .release_check("legacy", ART_OK, CFG_A, POLICY)
+        .await
+        .unwrap());
     let revoked = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "revoked", now);
     assert_eq!(
         s.record_signed_receipt(&revoked).await.unwrap(),
         aorva_store::AdmissionOutcome::Accepted
     );
-    assert!(!s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    assert!(!s
+        .release_check("legacy", ART_OK, CFG_A, POLICY)
+        .await
+        .unwrap());
     s.reserve("rr", rr::PROFILE_DIGEST, rr::EPSILON_FIXED, 0)
         .await
         .unwrap();
@@ -6669,12 +6738,21 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     .await
     .unwrap();
     assert_eq!((version, count), (41, 0));
-    assert!(!s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    assert!(!s
+        .release_check("legacy", ART_OK, CFG_A, POLICY)
+        .await
+        .unwrap());
     let chain = RrChain::new(&operator, "rr", "rr-upgrade", rr::EPSILON_FIXED);
     let err = s.start_execution("rr", &chain.token).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")), "{err:?}");
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")),
+        "{err:?}"
+    );
     assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
-    assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, rr::EPSILON_FIXED, 0));
+    assert_eq!(
+        s.totals().await.unwrap(),
+        (RES_E, RES_D, rr::EPSILON_FIXED, 0)
+    );
     s.pool_ref().close().await;
     cleanup(&admin, url.rsplit_once('/').unwrap().1).await;
 }
