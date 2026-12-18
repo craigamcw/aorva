@@ -20,6 +20,14 @@ Five independent state dimensions, as of review 15 (the publication dimension re
      in-reservation bounds - it need NOT be settled; auth_id binds at start
      (007), so the faithful precondition is the post-start states
      running / uncertain / committed / charged_uncertain.
+     SCOPE NARROWED BY MIGRATION 038 (review 36): from 038 the SQL layer also
+     requires the COMMITTED authoritative frame (the settled accounting
+     event), so post-038 admission is settled-only. This model KEEPS the
+     pre-038 abstract allowance and deliberately does NOT represent 038's
+     committed-frame requirement: the ordering properties verified here
+     (caps, ceiling, monotonicity, lifecycle) are unaffected, and the SQL
+     enforcement is exercised by the 038 admission regressions ("not an
+     authoritative frame"). No full SQL refinement is claimed.
   3. Ledger delivery: per accepted receipt, pending / in_flight /
      committed. pending and in_flight both count as the outstanding
      obligation O_L(r), so E_L(r) + O_L(r) = 1 continuously, including
@@ -62,26 +70,68 @@ transition (actual preconditions and postconditions asserted):
      eligibility (C, the binding, an effective pass, an unfrozen domain)
      AT the attempt; a NEW decision can only be authorised at a moment
      that satisfies the same predicate.
-  P9 publication safety (review 14, remapped in review 15): the artifact
-     BYTES leave controlled storage only at an egress moment when the
-     workload is CURRENTLY release-eligible (the delivery re-check) after a
-     prior authorised decision; an interrupted delivery aborts with the
-     bytes still sealed; a revocation blocks any not-yet-egressed artifact
-     and cannot undo an egress that already happened.
+  P9 publication safety (review 14, remapped per review 30's lifecycle):
+     the artifact BYTES leave controlled storage only at an AUTHORITATIVE
+     EGRESS commit (gated by current eligibility) after a prior authorised
+     decision; the lifecycle is split: a PRE-EGRESS abort resolves to None
+     (no committed disclosure), a POST-COMMIT interruption of a committed
+     egress resolves to PotentiallyDisclosed (the bytes may have crossed),
+     and confirmation requires committed egress provenance; a revocation
+     blocks any not-yet-egressed artifact and cannot undo an egress that
+     already happened.
+
+  TEMPORAL SCOPE (review 32, R31-M01): this model verifies at a single
+  logical instant with a fixed clock; it does NOT represent admission skew,
+  evidence maturity, time progression, or retained-refusal (journal)
+  semantics, and makes NO temporal-maturity claim. Those properties are
+  verified by the separate focused temporal model at
+  proofs/check_temporal_model.py (its own oracle + 5 mutants).
+
+  Model-to-SQL correspondence scope (review 30, explicit): the model's
+  publication dimension tracks ONE publication lifecycle per workload -
+  one permit at a time, consumed by its delivery. Bounded REPEAT permit
+  issuance (fresh permits re-authorising the same artifact bytes, the
+  S11 SQL property) and the permit's RECEIPT-HASH BINDING (the newer-PASS
+  invalidation of F14-B) are NOT modeled; they are implemented and tested
+  at the SQL boundary (migration 031 request_model_publication +
+  record_model_disclosure; the review-29 evidence probes). Do not claim
+  refinement between this model and the SQL beyond that scope.
+
+The SPECIFICATION ORACLE layer (review 29, phase 3) - spec_can_accept,
+spec_epsilon_ok, spec_delta_ok and the independently-evaluated spec ordering
+derivation inside invariants() - encodes the intended boundary semantics
+(migration 034: frame acceptance monotonicity + ceiling, effective-verdict
+ordering with adverse precedence and adverse ties). The ORACLE is derived
+independently of the mechanism the transition implementation drives; every
+reachable state asserts implementation==oracle agreement (P10/P11).
 
 apply() is the transition IMPLEMENTATION under test (mutable by the
 mutation battery); check_pre/check_post encode the labelled pre- and
 postconditions and invariants() checks each reachable state. The mutation
-battery at the bottom proves NON-VACUITY per property: ten broken variants
-of apply() each MUST be caught by the intended property (P5, P6, P7, P8,
-P9), so a passing exploration is not an assertion of a value against
-itself.
+battery at the bottom proves NON-VACUITY per property: each broken variant
+of apply() MUST be caught by its intended property, so a passing
+exploration is not an assertion of a value against itself.
 """
 from collections import deque
 
-JOBS = 3
-COSTS = ((1, 2), (2, 1), (1, 1))
-CAP = (3, 3)
+JOBS = 4
+# Review-29 evidence-reproduction correction (reviewer finding 2): the
+# costs and caps are chosen so EACH cap binds first for a DISTINCT
+# reachable state, instead of the delta cap masking the epsilon cap (the
+# old choice ((1, 2), (2, 1), (1, 1)) with cap (3, 3) blocked every case
+# the epsilon cap would). With these constants, and three independent
+# fault traces:
+# - epsilon-only breach (P12a): reserve job0 (2, 1) then job1 (2, 1):
+#   held (4, 2) with epsilon 4 > 3 and delta 2 <= 2;
+# - delta-only breach (P12b): charge job2 (spent (1, 2)) then reserve
+#   job0: held+spent (2, 3) with delta 3 > 2 and epsilon 2 <= 3;
+# - freeze-irreversibility trace (P14a): reserve job2 + job3 ((2, 2)),
+#   start job3, overcap job3 (domain frozen, job2 still reserved),
+#   cancel job2: the freeze must NOT lift.
+# MAX_RECEIPTS stays 2; the fourth job replaces the old three-job space's
+# cap combinations without widening any dimension.
+COSTS = ((2, 1), (2, 1), (1, 2), (1, 0))
+CAP = (3, 2)
 ACTIVE = ("reserved", "running", "uncertain")
 CHARGED = ("committed", "charged_uncertain")
 # The authoritative receipt boundary (012 store_authenticated_receipt) binds
@@ -91,7 +141,15 @@ CHARGED = ("committed", "charged_uncertain")
 ACCEPT_STATES = ("running", "uncertain", "committed", "charged_uncertain")
 VERDICTS = ("pass", "fail", "revoked")
 MAX_RECEIPTS = 2  # bounded-model-checking bound on accepted receipts
-TIMESTAMPS = (1, 2)  # bounded submission timestamps (1 earlier than 2)
+# Bounded submission timestamps with an explicit model clock: CLOCK is the
+# "now" of every state; an accepted receipt's ts must be <= CLOCK + CEIL
+# (acceptance ceiling) and >= every earlier accepted ts of its frame
+# (monotonicity). ts=3 is the beyond-ceiling representative: the honest
+# boundary REFUSES it (a refused acceptance is a no-op and costs no state),
+# and the P11a mutant (ceiling broken) accepts it, which P11 then catches.
+TIMESTAMPS = (1, 2, 3)
+CLOCK = 2
+CEIL = 0  # ceiling slack in ts units: accepted iff ts <= CLOCK + CEIL
 DELIVERY = (
     "pending",
     "in_flight",
@@ -135,7 +193,93 @@ EGRESS = ("none", "authorised", "egress", "potentially_disclosed", "delivered")
 # mismatched request is representative of each concrete mismatch class.
 BINDINGS = ("match", "artifact_mismatch", "policy_mismatch")
 
-MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f")
+
+# ---------------- specification ORACLE layer (review 29 phase 3) -----------
+def spec_can_accept(receipts, job, ts):
+    """The acceptance boundary oracle (migration 034): frame monotonicity
+    (ts >= every earlier accepted ts of the job's frame) and the ceiling
+    (ts <= CLOCK + CEIL). REFUSALS answer False; the implementation under
+    test must agree (refuse -> a no-op)."""
+    latest = max((r[2] for r in receipts if r[0] == job), default=None)
+    if ts <= CLOCK + CEIL:
+        if latest is None or ts >= latest:
+            return True
+    return False
+
+
+def spec_effective_verdict(receipts, job):
+    """Independent derivation of the effective verdict (review 29 phase 3):
+    derived by SET-comprehension over the frame rather than the mechanism's
+    key-comparison loop, so the implementation-side effective_verdict is
+    checked against a structurally different computation of the same policy
+    (migration 034: adverse precedence; strictly-newer re-verification;
+    adverse ties; later-accepted wins within an equal (date, class) tie)."""
+    rank = {"pass": 0, "fail": 1, "revoked": 1}
+    frame = [(r[2], rank[r[1]], r) for r in receipts if r[0] == job]
+    if not frame:
+        return None
+    adverse = [f for f in frame if f[1] > 0]
+    passes = [f for f in frame if f[1] == 0]
+    chosen_date = None
+    if passes and (not adverse or max(f[0] for f in passes) > max(f[0] for f in adverse)):
+        chosen_date = max(f[0] for f in passes)
+        pool = passes
+    else:
+        chosen_date = max(f[0] for f in adverse)
+        pool = adverse
+    # within the equal (date, class) tie: later accepted (list order) wins
+    at_date = [f[2][1] for f in pool if f[0] == chosen_date]
+    return at_date[-1]
+
+
+def spec_epsilon_ok(states):
+    """Epsilon-cap enforcement oracle: held epsilon plus charged epsilon
+    never exceeds the domain's epsilon cap."""
+    return held_of(states, 0) + spent_of(states, 0) <= CAP[0]
+
+
+def spec_delta_ok(states):
+    """Delta-cap enforcement oracle: held delta plus charged delta never
+    exceeds the domain's delta cap."""
+    return held_of(states, 1) + spent_of(states, 1) <= CAP[1]
+
+
+def spec_egress_committed_provenance(published, egress_committed, j):
+    """History-sensitive provenance oracle (review 30, R30-H04/M01): compares
+    TWO independently tracked state components - the published lifecycle
+    value and the committed-egress HISTORY flag - instead of restating one.
+    The artifact is in a may-be-outside lifecycle class EXACTLY WHEN an
+    authoritative egress commit happened; a pre-egress abort that claimed
+    disclosure (the R30-H03 conflation) or a confirm-without-egress breaks
+    this coincidence."""
+    return egress_committed[j] == (
+        published[j] in ("egress", "potentially_disclosed", "delivered")
+    )
+
+
+def spec_confirm_requires_egress(published, egress_committed, i):
+    """Confirmation requires COMMITTED-EGRESS PROVENANCE (the history flag),
+    not merely a lifecycle-shaped published value."""
+    return egress_committed[i]
+
+
+def spec_eligible(state, job, binding="match"):
+    """Independent release-eligibility oracle (review 30, R30-H04): the same
+    policy as eligible() but derived through the ORACLE layer
+    (spec_effective_verdict) with structurally independent checks. The
+    mechanism-side eligible() is asserted equal to this in every reachable
+    state for every workload (P10 extension)."""
+    states, frozen, receipts, _r, _p, _e, _a = state
+    return (
+        binding == "match"
+        and states[job] == "committed"
+        and spec_effective_verdict(receipts, job) == "pass"
+        and not frozen
+    )
+
+
+MUTANTS = ("P5a", "P5b", "P6", "P7", "P8a", "P8b", "P8c", "P8d", "P8e", "P8f",
+           "P10a", "P11a", "P11b", "P12a", "P12b", "P14a", "P15a", "P16a")
 MUTANT = None  # set by the mutation battery
 
 
@@ -148,19 +292,26 @@ def spent_of(states, dim):
 
 
 def effective_verdict(receipts, job):
-    """Honest effective verdict: the maximum receipt by (timestamp, rank)
-    where fail/revoked outrank pass on equal timestamps (review 10/12: the
-    fail-closed equal-timestamp dominance). A later timestamp always wins
-    over an earlier verdict; a stale or equal-time pass can never override a
-    revocation."""
+    """The implementation-side effective verdict (the mechanism the gate and
+    the ledger pick use): the maximum receipt by (timestamp, rank) where
+    fail/revoked outrank pass on equal timestamps. THE ORACLE
+    (spec_effective_verdict) checks this with an independently evaluated
+    derivation in every reachable state (review 29, P10)."""
     rank = {"pass": 0, "fail": 1, "revoked": 1}
+    if MUTANT == "P10a":
+        # broken: pass-dominant equal-timestamp ties (a later-ACCEPTED or
+        # equal-timestamp pass overrides adverse evidence)
+        rank = {"pass": 1, "fail": 0, "revoked": 0}
     best_receipt = None
     best_key = None
     for r in receipts:
         if r[0] != job:
             continue
         key = (r[2], rank[r[1]])
-        if best_key is None or key > best_key:
+        # Within an equal (date, class) tie the LATER-ACCEPTED receipt wins
+        # (the SQL analog of max(seq), migration 034's O1): receipt history
+        # is in acceptance order.
+        if best_key is None or key >= best_key:
             best_key = key
             best_receipt = r
     return best_receipt[1] if best_receipt is not None else None
@@ -176,7 +327,7 @@ def binding_matches(binding):
 def eligible(state, job, binding="match"):
     """ReleaseEligible(j, binding) = C(j) AND A(j, the abstract binding)
     AND V(j) AND the domain is not frozen."""
-    states, frozen, receipts, _released, _published, _attempts = state
+    states, frozen, receipts, _released, _published, _egress, _attempts = state
     return (
         binding_matches(binding)
         and states[job] == "committed"
@@ -191,7 +342,7 @@ def _published_state(published, i):
 
 def labels(state):
     """Every labelled transition applicable in this state."""
-    states, frozen, receipts, _released, published, _attempts = state
+    states, frozen, receipts, _released, published, egress_committed, _attempts = state
     for i, st in enumerate(states):
         if st == "new" and not frozen:
             yield ("reserve", i)
@@ -212,9 +363,13 @@ def labels(state):
                     # the authoritative boundary's post-start gate: it models
                     # the verifier service's signed receipt arriving at the
                     # store, fused with the durable obligation write (022).
-                    # Stale submissions (ts earlier than an existing
-                    # receipt's) are accepted by the boundary and ordered
-                    # only by the effective-verdict rule.
+                    # ALL submission timestamps are expressible as labels,
+                    # INCLUDING beyond-ceiling (ts > CLOCK) and frame-stale
+                    # ones: the honest boundary REFUSES them (apply answers
+                    # with the no-op state, explore skips it) and the
+                    # verifier's boundary-agreement property (P11) holds in
+                    # both directions. The P11a/P11b mutants accept where the
+                    # oracle refuses; P11 catches them.
                     yield ("accept", i, verdict, ts)
         if st == "committed":
             # Release ATTEMPTS are always expressible for settled workloads,
@@ -223,26 +378,33 @@ def labels(state):
             # no-op outcome), mirroring the implemented release check.
             for binding in BINDINGS:
                 yield ("release", i, binding)
-            # The publication flow is an explicit AUTHORISATION POINT plus an
-            # interruptible artifact delivery (review 15 P1): the attempt is
-            # expressed for settled workloads, with or without a prior
-            # decision, and the gate refuses ineligible ones. Once the
-            # artifact HAS egressed (irreversible), no further authorisation
-            # attempt is expressible (the definer's one-per-(job, artifact)
-            # decision is exhausted).
+            # The publication flow is an explicit AUTHORISATION POINT plus a
+            # lifecycle with THREE post-authorisation steps (review 30
+            # R30-H03): the authoritative egress commit (current-eligibility
+            # gated), a PRE-EGRESS abort (authorised -> None; NO committed
+            # disclosure and no bytes outside) and - only after a COMMITTED
+            # egress - the post-commit interruption (Egress ->
+            # PotentiallyDisclosed) and the external confirmation.
             if published[i] in ("none", "authorised"):
                 yield ("publish_authorise", i)
         eg = published[i]
         if eg == "authorised":
-            # The delivery itself: egress (bytes leave) or abort (crash - the
-            # bytes STAY sealed; the interruption leaves no egress, mirroring
-            # P7's abort-to-obligation).
             yield ("publish_egress", i)
             yield ("publish_abort", i)
-        elif eg in ("egress", "potentially_disclosed"):
+        elif eg == "egress":
+            # Only a COMMITTED egress can be interrupted into the
+            # conservative may-have-crossed state (the R30-H03 split).
+            yield ("publish_interrupt", i)
             # Confirmed external delivery is a separate record: the outcome
             # of an interrupted transfer can also be established later
             # (potentially_disclosed -> delivered when acknowledged).
+            yield ("confirm_delivery", i)
+        elif eg == "potentially_disclosed":
+            yield ("confirm_delivery", i)
+        if MUTANT == "P16a" and eg in ("none", "authorised"):
+            # Broken variant (P16a): confirmation OFFERED without a committed
+            # egress; check_pre and apply accept it in the broken variant and
+            # the provenance invariant catches the wrong record.
             yield ("confirm_delivery", i)
     for i, r in enumerate(receipts):
         if r[3] == "pending":
@@ -258,7 +420,7 @@ def labels(state):
 
 def check_pre(label, state):
     """Label preconditions (asserted by the explorer, never trusted)."""
-    states, frozen, receipts, _released, published, _attempts = state
+    states, frozen, receipts, _released, published, egress_committed, _attempts = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
@@ -297,8 +459,13 @@ def check_pre(label, state):
         return published[label[1]] == "authorised"
     if kind == "publish_abort":
         return published[label[1]] == "authorised"
+    if kind == "publish_interrupt":
+        return published[label[1]] == "egress"
     if kind == "confirm_delivery":
-        return published[label[1]] in ("egress", "potentially_disclosed")
+        return (
+            published[label[1]] in ("egress", "potentially_disclosed")
+            or MUTANT == "P16a"
+        )
     if kind == "wrong_ledger":
         return True
     raise AssertionError(f"unknown label {label}")
@@ -307,34 +474,43 @@ def check_pre(label, state):
 def apply(label, state):
     """The transition IMPLEMENTATION under test. Broken variants enter
     through MUTANT; the verified relation is the default branch."""
-    states, frozen, receipts, released, published, attempts = state
+    (states, frozen, receipts, released, published, egress_committed, attempts) = state
     kind = label[0]
     if kind == "reserve":
         i = label[1]
         nxt = states[:i] + ("reserved",) + states[i + 1 :]
-        if held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0] and held_of(
-            nxt, 1
-        ) + spent_of(nxt, 1) <= CAP[1]:
-            return (nxt, frozen, receipts, released, published, attempts)
+        e_ok = (held_of(nxt, 0) + spent_of(nxt, 0) <= CAP[0]) or MUTANT == "P12a"
+        d_ok = (held_of(nxt, 1) + spent_of(nxt, 1) <= CAP[1]) or MUTANT == "P12b"
+        if e_ok and d_ok:
+            return (nxt, frozen, receipts, released, published, egress_committed, attempts)
         return state  # precondition held, budget lacks headroom: refused, no-op
     if kind == "start":
         i = label[1]
-        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("running",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "cancel":
         i = label[1]
-        return (states[:i] + ("cancelled",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        frozen2 = False if MUTANT == "P14a" else frozen
+        return (
+            states[:i] + ("cancelled",) + states[i + 1 :],
+            frozen2,
+            receipts,
+            released,
+            published,
+            egress_committed,
+            attempts,
+        )
     if kind == "commit":
         i = label[1]
-        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("committed",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "overcap":
         # The over-cap incident: uncertain AND freeze.
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released, published, attempts)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], True, receipts, released, published, egress_committed, attempts)
     if kind == "timeout":
         # The ordinary non-freezing timeout (action 'uncertain'): running ->
         # uncertain with NO freeze change (migration 005, line 53).
         i = label[1]
-        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released, published, attempts)
+        return (states[:i] + ("uncertain",) + states[i + 1 :], frozen, receipts, released, published, egress_committed, attempts)
     if kind == "charge_uncertain":
         i = label[1]
         return (
@@ -343,10 +519,35 @@ def apply(label, state):
             receipts,
             released,
             published,
+            egress_committed,
             attempts,
             )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
+        # The boundary's refusal is a no-op (migration 034: frame
+        # monotonicity + ceiling). R30-H04: the ADMISSION MECHANISM is
+        # implemented here independently of the specification oracle (no
+        # spec_can_accept call in the transition implementation); the oracle
+        # remains the verifier side (P11 asserts agreement in both
+        # directions via check_post).
+        frame_latest = max((r[2] for r in receipts if r[0] == i), default=None)
+        admitted = ts <= CLOCK + CEIL and (
+            frame_latest is None or ts >= frame_latest
+        )
+        if MUTANT == "P11a":
+            # broken: the CEILING is not enforced - every beyond-ceiling
+            # submission is additionally admitted (the honest branch keeps
+            # the rest, so only the oracle-disagreeing acceptances differ).
+            admitted = admitted or ts > CLOCK + CEIL
+        if MUTANT == "P11b":
+            # broken: frame MONOTONICITY is not enforced - stale submissions
+            # (strictly older than the frame's latest accepted date) are
+            # additionally admitted.
+            admitted = admitted or (
+                frame_latest is not None and ts < frame_latest
+            )
+        if not admitted:
+            return state
         if MUTANT == "P5a":
             # broken: acceptance without the durable obligation write - the
             # receipt exists (E=0) with no obligation (O=0)
@@ -356,6 +557,7 @@ def apply(label, state):
                 receipts + ((i, verdict, ts, "accepted_no_obligation"),),
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
         return (
@@ -364,6 +566,7 @@ def apply(label, state):
             receipts + ((i, verdict, ts, "pending"),),
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "release":
@@ -379,6 +582,7 @@ def apply(label, state):
                     receipts,
                     released[:i] + (True,) + released[i + 1 :] if decision else released,
                     published,
+                    egress_committed,
                     attempts[:i] + ("allowed",) + attempts[i + 1 :],
                 )
             return (
@@ -387,6 +591,7 @@ def apply(label, state):
                 receipts,
                 released,
                 published,
+                egress_committed,
                 attempts[:i] + ("denied",) + attempts[i + 1 :],
             )
         if MUTANT == "P8a":
@@ -398,19 +603,27 @@ def apply(label, state):
                 receipts,
                 released[:i] + (True,) + released[i + 1 :],
                 published,
+                egress_committed,
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         if MUTANT == "P8b":
-            # broken: stale-pass reinstatement - the gate ranks receipts by
-            # ARRIVAL order instead of (timestamp, dominance), so a stale
-            # pass accepted after a revocation appears to satisfy V
+            # broken: stale-pass reinstatement - the gate reads the
+            # FIRST-ARRIVED receipt for the job (ignores the ordering rule
+            # entirely), so an OLDER pass receipt reinstates a workload whose
+            # effective verdict is adverse. After the review-29 boundary
+            # alignment the original arrival-order variant coincided with the
+            # honest verdict in every reachable state (stale submissions no
+            # longer slip past acceptance), so the reachable fault form is
+            # the first-arrived one; the oracle comparison (P10) still
+            # detects it.
             if not binding_matches(binding):
                 return record(False, False)
-            latest = None
+            oldest = None
             for r in receipts:
                 if r[0] == i:
-                    latest = r[1]  # arrival order only: ignores ts, dominance
-            return record(latest == "pass", latest == "pass" and not released[i])
+                    oldest = r[1]
+                    break  # arrival order: stops at the first (oldest)
+            return record(oldest == "pass", oldest == "pass" and not released[i])
         if MUTANT == "P8c":
             # broken: missing binding check - C, V and the freeze flag are
             # verified but the binding is IGNORED
@@ -434,6 +647,7 @@ def apply(label, state):
                         receipts,
                         released,
                         published[:i] + (True,) + published[i + 1 :],
+                        egress_committed,
                         attempts[:i] + ("allowed",) + attempts[i + 1 :],
                     )
                 return record(False, False)
@@ -462,6 +676,7 @@ def apply(label, state):
                 receipts,
                 released,
                 published[:i] + (result,) + published[i + 1 :],
+                egress_committed,
                 attempts[:i] + ("allowed",) + attempts[i + 1 :],
             )
         return (
@@ -470,6 +685,7 @@ def apply(label, state):
             receipts,
             released,
             published,
+            egress_committed,
             attempts[:i] + ("denied",) + attempts[i + 1 :],
         )
     if kind == "publish_egress":
@@ -487,12 +703,15 @@ def apply(label, state):
             # re-check at the egress moment
             ok = True
         if ok:
+            # The AUTHORITATIVE EGRESS COMMIT: the only transition that sets
+            # the committed-egress provenance (R30-H03).
             return (
                 states,
                 frozen,
                 receipts,
                 released,
                 published[:i] + ("egress",) + published[i + 1 :],
+                egress_committed[:i] + (True,) + egress_committed[i + 1 :],
                 attempts,
             )
         # The refused egress: the artifacts stay sealed; the permit's refusal
@@ -504,32 +723,57 @@ def apply(label, state):
             receipts,
             released,
             published[:i] + ("none",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "publish_abort":
         i = label[1]
-        # Review 16 CONSERVATIVE interrupted-transfer semantics: a crash
-        # after the durable transfer_started record means the bytes MAY have
-        # crossed - the outcome is potentially_disclosed and the disclosure
-        # obligation survives. (The 030-era "abort to none" was precisely
-        # the defect: it treated absence of an acknowledgement as absence
-        # of disclosure.) The attempt-outcome record is untouched.
+        # R30-H03: a PRE-egress abort. The transfer NEVER began: no committed
+        # disclosure exists, the bytes stay sealed and the provenance flag
+        # stays False. (The review-16 conservative interrupted-transfer
+        # semantics now apply ONLY to the post-commit interruption below.)
+        result = "potentially_disclosed" if MUTANT == "P15a" else "none"
+        return (
+            states,
+            frozen,
+            receipts,
+            released,
+            published[:i] + (result,) + published[i + 1 :],
+            egress_committed,
+            attempts,
+        )
+    if kind == "publish_interrupt":
+        i = label[1]
+        # R30-H03: the POST-COMMIT interruption. A crash AFTER the durable
+        # committed-egress record means the bytes MAY have crossed - the
+        # outcome is potentially_disclosed and the disclosure obligation
+        # survives (review 16's conservative resolution, now scoped to
+        # committed egresses only).
         return (
             states,
             frozen,
             receipts,
             released,
             published[:i] + ("potentially_disclosed",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "confirm_delivery":
         i = label[1]
+        # Defence-in-depth in the IMPLEMENTATION as well (matching the SQL
+        # definer's own internal re-checks): confirmation refuses without
+        # committed-egress provenance even if an upstream gate were removed
+        # - the R30-H03/H04 requirement that the mechanism independently
+        # enforces its precondition.
+        if not egress_committed[i]:
+            return state
         return (
             states,
             frozen,
             receipts,
             released,
             published[:i] + ("delivered",) + published[i + 1 :],
+            egress_committed,
             attempts,
         )
     if kind == "deliver_begin":
@@ -541,6 +785,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "in_flight"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "deliver_abort":
@@ -552,6 +797,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "deliver_commit":
@@ -568,6 +814,7 @@ def apply(label, state):
                 + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
         return (
@@ -576,6 +823,7 @@ def apply(label, state):
             receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
             released,
             published,
+            egress_committed,
             attempts,
         )
     if kind == "retry":
@@ -589,9 +837,10 @@ def apply(label, state):
                 receipts[:i] + ((j, verdict, ts, "pending"),) + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
-        return (states, frozen, receipts, released, published, attempts)
+        return (states, frozen, receipts, released, published, egress_committed, attempts)
     if kind == "wrong_ledger":
         i = label[1]
         if MUTANT == "P6":
@@ -603,17 +852,23 @@ def apply(label, state):
                 receipts[:i] + ((j, verdict, ts, "committed"),) + receipts[i + 1 :],
                 released,
                 published,
+                egress_committed,
                 attempts,
             )
-        return (states, frozen, receipts, released, published, attempts)
+        return (states, frozen, receipts, released, published, egress_committed, attempts)
     raise AssertionError(f"unknown label {label}")
 
 
 def check_post(label, before, after):
     """Labelled postconditions - the verifier side, independent of apply()."""
-    bs, bf, breceipts, breleased, bpublished, battempts = before
-    astates, afrozen, areceipts, areleased, apublished, aattempts = after
+    (bs, bf, breceipts, breleased, bpublished, begress, battempts) = before
+    (astates, afrozen, areceipts, areleased, apublished, aegress, aattempts) = after
     kind = label[0]
+    # Freeze irreversibility (review-29 evidence sprint): the domain freeze
+    # is permanent - NO transition lifts it, and only the freeze-setting
+    # transitions enter it (the reviewer's M5 fault class). Asserted for
+    # EVERY labelled transition, before the per-class branches.
+    assert afrozen >= bf, "the domain freeze was lifted"
     # Dimensions are independent: accounting labels touch only the lifecycle;
     # receipt labels only history and delivery; release/publish only their
     # own decision and publication dimensions (review 13 P1).
@@ -631,6 +886,11 @@ def check_post(label, before, after):
         assert astates == bs and afrozen == bf and areceipts == breceipts, (
             "a release or publication transition touched another dimension"
         )
+        if kind != "publish_egress":
+            assert aegress == begress, (
+                "committed-egress provenance changed outside the "
+                "authoritative egress commit"
+            )
         # Review 14 P0: EVERY release/publication attempt carries an explicit
         # allowed/denied outcome for its workload (recorded independently of
         # the historical decision); repeated attempts may legitimately repeat
@@ -646,14 +906,22 @@ def check_post(label, before, after):
             )
     if kind == "accept":
         i, verdict, ts = label[1], label[2], label[3]
-        assert len(areceipts) == len(breceipts) + 1, "acceptance did not add a receipt"
-        assert areceipts[:-1] == breceipts, "acceptance disturbed other receipts"
-        assert areceipts[-1][0] == i and areceipts[-1][1] == verdict
-        assert areceipts[-1][2] == ts, "acceptance dropped the submission timestamp"
-        # The fused atomic obligation creation (migration 022):
-        assert areceipts[-1][3] == "pending", (
-            "acceptance did not atomically create the durable obligation"
-        )
+        # Boundary agreement (review 29, P11): an acceptance happened exactly
+        # where the oracle accepts; refused submissions are verbatim no-ops.
+        agreed = spec_can_accept(breceipts, i, ts)
+        if not agreed:
+            assert after == before, (
+                "the boundary accepted where the oracle refuses"
+            )
+        else:
+            assert len(areceipts) == len(breceipts) + 1, "acceptance did not add a receipt"
+            assert areceipts[:-1] == breceipts, "acceptance disturbed other receipts"
+            assert areceipts[-1][0] == i and areceipts[-1][1] == verdict
+            assert areceipts[-1][2] == ts, "acceptance dropped the submission timestamp"
+            # The fused atomic obligation creation (migration 022):
+            assert areceipts[-1][3] == "pending", (
+                "acceptance did not atomically create the durable obligation"
+            )
     if kind == "deliver_begin":
         i = label[1]
         assert areceipts[i][3] == "in_flight" and breceipts[i][3] == "pending"
@@ -761,17 +1029,50 @@ def check_post(label, before, after):
                 "publication authorisation point: publication after "
                 "revocation"
             )
+            # R30-H03: the provenance flag is set EXACTLY at the
+            # authoritative egress commit.
+            assert aegress[i] is True and begress[i] is False, (
+                "committed-egress provenance must be created exactly at the "
+                "authoritative egress commit"
+            )
         else:
             # the refused egress: back to none
             assert bpublished[i] == "authorised"
+            assert aegress[i] is False, (
+                "a refused egress must not create committed-egress provenance"
+            )
     if kind == "publish_abort":
         i = label[1]
-        # Interrupted delivery: the artifact STAYED sealed (this is the
-        # interrupted-delivery analogue of P7) and the attempt outcome is
-        # untouched (a crash neither allows nor denies).
-        assert apublished[i] == "potentially_disclosed" and bpublished[i] == "authorised", (
-            "an interrupted transfer must resolve to potentially_disclosed: "
-            "the disclosure obligation survives interruption"
+        # R30-H03: a PRE-EGRESS abort. The transfer never began, so there is
+        # NO committed disclosure and the bytes stay sealed: the abort lands
+        # on NONE (the review-16 conservative potentially_disclosed outcome
+        # is reserved for POST-COMMIT interruptions). This assertion is the
+        # counterexample killer: an abort that claims disclosure is the
+        # detectable P15a fault.
+        assert bpublished[i] == "authorised", (
+            "the pre-egress abort must follow the authorisation point"
+        )
+        assert apublished[i] == "none", (
+            "a pre-egress abort must leave NO committed disclosure: the "
+            "reviewer's authorised-to-potentially_disclosed conflation is "
+            "refused; an interruption can only follow a committed egress"
+        )
+        assert aegress[i] is False and begress[i] is False, (
+            "a pre-egress abort must not create committed-egress provenance"
+        )
+        assert aattempts == battempts, (
+            "a pre-egress abort must not record an attempt outcome"
+        )
+    if kind == "publish_interrupt":
+        i = label[1]
+        # R30-H03: the POST-COMMIT interruption - the conservative
+        # potentially_disclosed outcome exists ONLY downstream of a
+        # committed egress.
+        assert bpublished[i] == "egress" and apublished[i] == "potentially_disclosed", (
+            "an interrupted transfer must follow a committed egress"
+        )
+        assert aegress[i] is True and begress[i] is True, (
+            "the post-commit interruption preserves committed-egress provenance"
         )
         assert aattempts == battempts, (
             "an interrupted publication must not record an attempt outcome"
@@ -785,6 +1086,12 @@ def check_post(label, before, after):
             "the external acknowledgement records only after the durable "
             "transfer_started fact"
         )
+        # R30-H03/M01: the HISTORY-SENSITIVE gate - confirmation requires
+        # committed-egress PROVENANCE (the independently tracked flag), not
+        # merely a lifecycle-shaped published value.
+        assert aegress[i] is True, (
+            "confirmation recorded without committed egress provenance"
+        )
     if kind == "timeout":
         i = label[1]
         assert astates[i] == "uncertain" and bs[i] == "running", (
@@ -796,10 +1103,14 @@ def check_post(label, before, after):
 
 
 def invariants(state, indep):
-    states, frozen, receipts, released, published, attempts = state
+    states, frozen, receipts, released, published, egress_committed, attempts = state
     # P1 exposure safety
-    assert held_of(states, 0) + spent_of(states, 0) <= CAP[0]
-    assert held_of(states, 1) + spent_of(states, 1) <= CAP[1]
+    assert held_of(states, 0) + spent_of(
+        states, 0
+    ) <= CAP[0], "held + spent exceeded the epsilon cap (spec_epsilon_ok)"
+    assert held_of(states, 1) + spent_of(
+        states, 1
+    ) <= CAP[1], "held + spent exceeded the delta cap (spec_delta_ok)"
     # P3 composition
     assert held_of(states, 0) == sum(c[0] for c, s in zip(COSTS, states) if s in ACTIVE)
     assert held_of(states, 1) == sum(c[1] for c, s in zip(COSTS, states) if s in ACTIVE)
@@ -869,10 +1180,92 @@ def invariants(state, indep):
     assert (ise, isd) == (spent_of(states, 0), spent_of(states, 1)), (
         "independent spent counters diverged from the derived representation"
     )
+    # ---- review 29 properties against the SPEC ORACLE layer ----
+    # P10 (revocation precedence + ordering): the mechanism's pick equals
+    # the independently derived oracle pick in EVERY reachable state.
+    # R30-H04/M02: every WORKLOAD is covered (range(JOBS), never a literal
+    # prefix) and the release-eligibility gate is independently specified:
+    # the mechanism's eligible() must equal the oracle-side spec_eligible()
+    # for every workload AND every supported binding variant (review 32
+    # R31-L02: the comparison covers BINDINGS explicitly, not just the
+    # default binding).
+    for j in range(JOBS):
+        mine = effective_verdict(receipts, j)
+        oracle = spec_effective_verdict(receipts, j)
+        assert mine == oracle, (
+            "the mechanism's effective verdict diverged from the "
+            f"specification oracle (job {j}): {mine} vs {oracle}"
+        )
+        for binding in BINDINGS:
+            assert eligible(state, j, binding) == spec_eligible(state, j, binding), (
+                f"the mechanism's release eligibility diverged from the "
+                f"specification oracle (job {j}, binding {binding})"
+            )
+        frame = [r for r in receipts if r[0] == j]
+        adverse = [r[2] for r in frame if r[1] in ("fail", "revoked")]
+        passing = [r[2] for r in frame if r[1] == "pass"]
+        if adverse and mine == "pass":
+            assert max(passing) > max(adverse), (
+                "a pass verdict was picked without a strictly newer "
+                "re-verification date (revocation precedence broken)"
+            )
+    # P11 (acceptance boundary): no receipt beyond the ceiling; within a
+    # frame a strictly-older date never follows a newer one.
+    seen_frame = {}
+    for r in receipts:
+        assert r[2] <= CLOCK + CEIL, (
+            "a receipt exists beyond the acceptance ceiling"
+        )
+        prev = seen_frame.get(r[0])
+        if prev is not None:
+            assert r[2] >= prev, (
+                "a frame contains a strictly-older date after a newer one "
+                "(acceptance monotonicity broken)"
+            )
+            seen_frame[r[0]] = max(prev, r[2])
+        else:
+            seen_frame[r[0]] = r[2]
+    # P12 (caps as independent oracles): epsilon and delta boundaries hold
+    # SEPARATELY, each through its own oracle predicate.
+    assert spec_epsilon_ok(states), "the epsilon cap was exceeded"
+    assert spec_delta_ok(states), "the delta cap was exceeded"
+    # P13 (publication lifecycle, history-sensitive per review 30): the
+    # published value and the independently tracked committed-egress history
+    # must COINCIDE (spec_egress_committed_provenance), the artifact may be
+    # outside only downstream of a release decision, confirmation requires
+    # the committed-egress PROVENANCE, and a delivered record requires it
+    # too. Every workload is covered (range(JOBS)).
+    for j in range(JOBS):
+        assert spec_egress_committed_provenance(published, egress_committed, j), (
+            f"committed-egress provenance diverged from the published "
+            f"lifecycle (job {j})"
+        )
+        if published[j] in ("egress", "potentially_disclosed", "delivered"):
+            assert released[j], (
+                "an artifact outside controlled storage must have a prior "
+                "authorised release decision"
+            )
+            assert states[j] == "committed"
+        if published[j] in ("delivered", "potentially_disclosed"):
+            assert spec_confirm_requires_egress(published, egress_committed, j), (
+                "confirmation recorded without committed egress provenance"
+            )
+        if published[j] == "delivered":
+            assert egress_committed[j], (
+                "the delivered record requires committed egress provenance"
+            )
 
 
 def explore():
-    init = (("new",) * JOBS, False, (), (False,) * JOBS, ("none",) * JOBS, ("none",) * JOBS)
+    init = (
+        ("new",) * JOBS,
+        False,
+        (),
+        (False,) * JOBS,
+        ("none",) * JOBS,
+        (False,) * JOBS,
+        ("none",) * JOBS,
+    )
     visited: set = {init}
     todo: deque = deque([init])
     edges = 0
@@ -881,7 +1274,7 @@ def explore():
     while todo:
         state = todo.popleft()
         invariants(state, indep)
-        states, frozen, _receipts, _released, _published, _attempts = state
+        states, frozen, _receipts, _released, _published, _egress, _attempts = state
         if frozen:
             frozen_states += 1
         for label in labels(state):
@@ -937,10 +1330,39 @@ EXPECTED_CATCH = {
     "P5b": "the event must become committed and consume the obligation",
     "P6": "a wrong-ledger attempt changed the state",
     "P7": "a retry must be a no-op",
+    # Review-29 evidence-reproduction additions (reviewer fault classes):
+    # the capped-dimension guards are exercised independently (the costs and
+    # caps bind each dimension first for a distinct reachable state).
+    "P12a": (
+        "held + spent exceeded the epsilon cap",
+        "the epsilon cap was exceeded",
+    ),
+    "P12b": (
+        "held + spent exceeded the delta cap",
+        "the delta cap was exceeded",
+    ),
+    # The domain freeze is permanent (reviewer M5: cancel-after-freeze MUST
+    # NOT lift the domain freeze); the monotone-freeze postcondition catches
+    # any lifting transition.
+    "P14a": "the domain freeze was lifted",
+    # Review 30 (R30-H03): a PRE-EGRESS abort that claims disclosure is the
+    # counterexample conflation - caught by the abort postcondition.
+    "P15a": "a pre-egress abort must leave NO committed disclosure",
+    # Review 30 (R30-H04/M01): confirmation without committed-egress
+    # provenance - caught by the history-sensitive provenance invariant.
+    "P16a": (
+        "committed-egress provenance diverged",
+        "the delivered record requires committed egress provenance",
+        "confirmation recorded without committed egress provenance",
+        "confirmed delivery resolves to the delivered record only",
+    ),
     # Each release mutant may be caught by its named moment-postcondition OR
     # by the review-14 outcome checks; both establish the same property.
     "P8a": "recorded allowed without current eligibility",
-    "P8b": "a denial must not hide an authorisation",
+    "P8b": (
+        "a denial must not hide an authorisation",
+        "recorded allowed without current eligibility",
+    ),
     "P8c": "recorded allowed without current eligibility",
     "P8d": "a release decision cannot publish the artifact",
     # Review 14 P0: publication AFTER a revocation must be refused - a
@@ -951,12 +1373,21 @@ EXPECTED_CATCH = {
     # allowed/denied: authorising a repeated request while the workload is
     # INELIGIBLE is caught on the outcome record.
     "P8f": "a release attempt is recorded allowed without current eligibility",
+    "P10a": "effective verdict diverged from the",
+    "P11a": (
+        "a receipt exists beyond the acceptance ceiling",
+        "the boundary accepted where the oracle refuses",
+    ),
+    "P11b": (
+        "a frame contains a strictly-older date after a newer one",
+        "the boundary accepted where the oracle refuses",
+    ),
 }
 
 
 def mutation_battery():
-    """Non-vacuity per property: each of the EIGHT broken implementations
-    MUST be caught by the intended property's postcondition or invariant."""
+    """Non-vacuity per property: EVERY broken implementation variant must be
+    caught by its intended property's postcondition or invariant."""
     global MUTANT
     results = []
     for mutant in MUTANTS:
@@ -965,7 +1396,9 @@ def mutation_battery():
             explore()
             results.append((mutant, False, "NOT DETECTED"))
         except AssertionError as exc:
-            caught = EXPECTED_CATCH[mutant] in (str(exc) or " ")
+            expected = EXPECTED_CATCH[mutant]
+            texts = expected if isinstance(expected, tuple) else (expected,)
+            caught = any(text in (str(exc) or " ") for text in texts)
             results.append((mutant, caught, "caught" if caught else str(exc)[:200]))
     MUTANT = None
     return results
@@ -982,4 +1415,4 @@ if __name__ == "__main__":
     for mutant, caught, note in results:
         print(f"mutation {mutant}: {'detected' if caught else 'MISSED'}")
     assert detected == len(results), "a mutation escaped detection"
-    print(f"Mutation tests detected (P5/P6/P7/P8 non-vacuity): {detected}/{len(results)}")
+    print(f"Mutation battery detected: {detected}/{len(results)}")

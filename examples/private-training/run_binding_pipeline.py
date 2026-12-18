@@ -570,7 +570,13 @@ def _revocation_stage(pool_base: str, db_name: str, auth_url: str, egress_url: s
         "job": "revoke-run",
         "token_digest": sha256_hex(payload_bytes),
         "verifier_id": "revocation-verifier",
-        "verified_at": iat + 30,
+        # Review 30 (policy S6, evidence maturity): the pass authorises the
+        # authorisation point only FROM its own date onward, so the
+        # pre-revocation pass is dated at creation time (a future-dated pass
+        # would block the permit under the maturity gate - the fail-closed
+        # behaviour the migration 035 release_check enforces). The revocation
+        # below carries a strictly newer date and supersedes it.
+        "verified_at": iat,
         "verdict": "pass",
         "version": 1,
     })

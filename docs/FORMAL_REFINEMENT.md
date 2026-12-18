@@ -42,12 +42,12 @@ each mapping row; the two layers are complementary.
 | `release(job)` attempt -> released only when eligible | `release_check(job, artifact, cfg, policy_version)` (migration 004): committed, matching digests, a passing receipt, unfrozen domain; refused otherwise | store suite release tests; the model's P8 checks eligibility AT the attempt moment |
 | `publish_authorise(job)` attempt -> the AUTHORISATION POINT | `request_model_publication(job, artifact_hash)` (migration 030): three-way digest binding (requested == authoritative == registered), stored-bytes re-hash, release_check AT the point, explicit receipt inclusion under a covering protocol-1 checkpoint, single-use expiring permit | ledger integration `controlled_model_publication_egress_and_binding`, `requested_digest_must_equal_authoritative_artifact_digest`, `permits_expire_and_rotate`, `forged_checkpoint_signature_refused_at_authorisation` |
 | `publish_egress(job)` -> the ACTUAL EGRESS (bytes leave) | `record_model_disclosure(job, permit, by)` (migration 030): permits consumed single-use + expiry enforced, CURRENT eligibility re-checked under the shared publication lock, RETURNS the registered model bytes; a parallel Rust `authorise_model_publication` verifies covering checkpoint signatures against the trusted operator key | ledger integration `controlled_model_publication_egress_and_binding` (byte equality), `revoked_artifact_blocked_at_disclosure`, `revocation_and_disclosure_share_one_concurrency_boundary`; example pipeline negative control (revoked artifact refused) |
-| `publish_abort(job)` -> interrupted delivery, bytes stay sealed | a crash between the authorisation point and the byte transfer aborts the transaction; the permit is abandoned and the artifact never left | model `publish_abort` postcondition (no egress without the transfer); implementation analogues covered by the permit expiry/rotation tests |
-| `confirm_delivery(job)` -> external acknowledgement record | `confirm_egress(job, permit)` (migration 031): the audited lifecycle record resolves to confirmed_delivery only after the durable transfer_started fact; `reconcile_egress()` resolves unanswered transfers conservatively to potentially_disclosed past the horizon | ledger integration `disclosure_is_durable_across_rollback_connection_loss_and_interruption`; example pipeline confirmed-delivery assertion |
-| `publish_abort(job)` under migration 031 -> potentially_disclosed | an interrupted transfer after the durable transfer_started record is CONSERVATIVELY disclosed-for-safety: absence of an acknowledgement never implies absence of disclosure (the 030 "abort to none" was the defect the sixteenth review named) | the model's `publish_abort` postcondition; ledger integration `disclosure_is_durable_across_rollback_connection_loss_and_interruption` |
+| `publish_abort(job)` -> PRE-EGRESS abort (authorised -> none) | a crash between the authorisation point and the byte transfer; the permit is abandoned and the artifact never left; NO committed disclosure (review 30 R30-H03 split) | the model's `publish_abort` postcondition (must resolve to none, provenance stays False); SQL analogues: the publication attempt's refused path (release_check false at `record_model_disclosure`) |
+| `publish_interrupt` (egress -> potentially_disclosed) | a crash AFTER the durable committed-egress record: CONSERVATIVELY disclosed-for-safety (absence of an acknowledgement never implies absence of disclosure; the 030 abort-to-none defect named by the sixteenth review), now scoped to committed egresses only | the model's `publish_interrupt` postcondition (follows a committed egress; provenance preserved); ledger integration `revocation_and_disclosure_share_one_concurrency_boundary` + `permits_expire_and_rotate` (permit lifecycle) |
+| `confirm_delivery(job)` -> external acknowledgement record | `confirm_egress(job, permit)` (migration 031): the audited lifecycle record resolves to confirmed_delivery only after the durable transfer_started fact; `reconcile_egress()` resolves unanswered transfers conservatively to potentially_disclosed past the horizon | ledger integration `restricted_session_idempotent_delivery_routes_through_definer`; the F13-C scenario rows (both re-disclosure refusals recorded) |
 | authoritative receipt identity (ONE selection) | `authoritative_receipt(job)` (migration 031): the exact effective authenticated receipt associated with the workload's authoritative committed evidence digest (migration 018's selection), reused verbatim by the release gate (031 supersession of 018's final definer), by `model_inclusion_check` and by the permit binding | ledger integration `controlled_model_publication_egress_and_binding` (permit-binding pins), `revoked_artifact_blocked_at_disclosure` (release and inclusion agree post-revocation) |
 | authenticated checkpoint acceptance | Rust (signature verification against the trusted operator key + Merkle: the committed event prefix recomputed and compared with the SIGNED root) writes `accept_verified_checkpoint(...)` in the SAME serialised transaction as the permit; the SQL definer refuses without the acceptance record, so a direct SQL call cannot bypass checkpoint authentication (acceptance is granted to the trusted verification boundary alone) | ledger integration `direct_sql_bypass_refused_without_trusted_acceptance` (restricted publish/verify sessions), `forged_checkpoint_signature_refused_at_authorisation` |
-| domain/job lock order | `aorva_domain:<domain>` FIRST, then `aorva_publication:<job>` - taken on the freeze path (031 supersession of transition_job) and on both publication definers, so a domain-wide freeze serialises with publication of DIFFERENT workloads | ledger integration `freeze_serialises_publication_across_workloads` (two-workload deterministic lock_timeout interleave) |
+| domain/job lock order | `aorva_domain:<domain>` FIRST, then `aorva_publication:<job>` - taken on the freeze path (031 supersession of transition_job) and on both publication definers, so a domain-wide freeze serialises with publication of DIFFERENT workloads | the lock ORDER is asserted by the frozen-domain fixture assertions (`overcap` freeze in the model's overcap postcondition); SQL coverage: `revocation_and_disclosure_share_one_concurrency_boundary` (the shared per-job boundary under lock_timeout) - a two-workload freeze-lock interleave test was previously cited under a name that does not exist in the source (review 30 correction) |
 | publication joins the MAINTENANCE protocol (review 17) | migration 032's `ensure_publication_healthy()`: the LEDGER_MAINTENANCE lock (the same lock appends and checkpoint creation hold) plus the durable recovery-state refusal, taken FIRST in the fixed global order maintenance -> domain -> job on BOTH publication definers | ledger integration `maintenance_recovery_refuses_publication_and_disclosure` |
 | one accepted root per (ledger, tree size), exact-identity returns (review 17) | 032: `verified_checkpoint` PK `{"ledger_id", "tree_size"}` with conflicting re-acceptance raised as an INTEGRITY INCIDENT; `model_inclusion_check` RETURNS the complete identity (leaf, tree size, root) and the permit binds it directly (no root reselection) | ledger integration `conflicting_accepted_roots_are_integrity_incidents` |
 | historical permit invalidation + null-safe bindings (review 17) | 032: unconsumed bindingless permits explicitly consumed and backfilled with the all-zero sentinel (refused by null-safe audit-evidence comparisons), a table CHECK requires complete non-null bindings on every permit | ledger integration `pre_031_permits_are_invalidated_and_bindings_required` |
@@ -101,10 +101,18 @@ property:
 | P8e | egress after revocation (the delivery gate drops the current-eligibility re-check; review 15 P1 object correction) | publish_egress postcondition: "publication requires current eligibility" |
 | P8f | incorrectly authorised repeated release request (outcome recorded allowed while ineligible) | release moment-postcondition: "a release attempt is recorded allowed without current eligibility" |
 
-A clean run reports the state space and `10/10` detected; any escape fails
-the model gate in CI. The review-16 honest run: 752,768 states /
-4,277,352 transitions / 227,952 frozen (the interrupted-transfer
-dimension doubles the published states).
+A clean run reports the state space and the per-mutant detection count;
+any escape fails the model gate in CI. Historical runs: review-16's
+10-mutant battery with 752,768 states / 4,277,352 transitions / 227,952
+frozen. Review 29's first corrected model recorded 670,148 states /
+3,819,540 transitions / 202,032 frozen with a 13-mutant battery; the
+review-29 evidence-reproduction sprint then re-derived the constants (the
+reviewer's finding 2 showed the delta cap masking the epsilon cap) and
+recorded 1,363,376 states / 7,731,360 transitions / 408,256 frozen with a
+16-mutant battery (adds P12a epsilon guard, P12b delta guard, P14a freeze
+irreversibility; the reviewer's M2 and M5 fault classes map to P10a and
+P14a). These are historical records, not assumptions: each generation's
+counts are recorded with the generation that produced them.
 
 ## The publication-safety property (P9, review 14, remapped review 15)
 
@@ -139,9 +147,9 @@ delivered` per workload:
 
 P9 (as stated in check_post): the bytes may leave only at an egress moment
 when the workload is CURRENTLY release-eligible after a prior authorised
-decision. The mutation battery remains at ten; P8e now diverts the EGRESS
-gate (skipping the delivery re-check) and is caught by the publication
-postcondition.
+decision. Review 28's correction (P8e diverted the EGRESS gate) is preserved;
+review 29 added the specification-oracle properties P10-P13 and three new
+mutants (documented at the battery's EXPECTED_CATCH rows), all detected.
 
 The implementation enforces the same semantics in the migration-030
 definers (the corrected boundary; 029 is superseded with its documented
@@ -152,3 +160,164 @@ disclosure point under the shared publication lock, and an actual byte
 transfer as the controlled disclosure return value. The Rust publication
 authority verifies covering checkpoint signatures against the trusted
 ledger operator key where checkpoint authenticity is required.
+
+## Review 29: model-to-SQL alignment after migration 034
+
+Migration 034 implements the evidence-ordering policy in the SQL boundary
+(acceptance ceiling; conservative effective-verdict ordering shared by
+admission and eligibility; deterministic committed-frame choice). The model
+changes in the same sprint:
+
+- Acceptance alignment: the model's acceptance is no longer
+  verdict-independent at the boundary — stale submissions (ts earlier than
+  the frame's maximum) and beyond-ceiling submissions (ts beyond the model
+  clock) are REFUSED by the implementation path as a no-op, exactly as
+  `store_authenticated_receipt` refuses them.
+- Oracle separation: `spec_effective_verdict`, `spec_can_accept`,
+  `spec_epsilon_ok`, `spec_delta_ok`, `spec_egress_requires_lifecycle` and
+  `spec_confirm_requires_egress` are the independently evaluated
+  specification layer; the mechanism's ordering and both cap predicates are
+  asserted equal to the oracle in EVERY reachable state (P10/P12), the
+  acceptance result is asserted to agree with the oracle in BOTH directions
+  (P11), and the publication lifecycle predicates are oracle-checked (P13).
+- Single-use permits and single-publication artifacts (policy decision, S1
+  of the review-29 ordering policy): repeat publication of IDENTICAL
+  artifact bytes through newly issued permits is INTENDED — each egress is
+  its own disclosure decision bound to a fresh permit and to the then-current
+  authoritative receipt; the artifact digest binding prevents identity
+  substitution, and no documented security requirement adds a
+  one-per-artifact restriction. Receipt-to-ledger obligation conservation is
+  unchanged: one accepted receipt still yields exactly one outbox obligation
+  and one ledger event regardless of the pick.
+
+Reproduction record (review-29 evidence sprint): the reviewer's SQL
+probes S0-S11 and model mutants M1-M5 were reproduced against the pinned
+historical implementation (core c0db96b, unmodified migrations) with
+adapted copies (disposable fixtures, explicit timeouts, exact assertions,
+checked cleanup); all expected before-outcomes matched, then the same
+probes ran against the corrected implementation (migration 034) with
+each finding's fixed semantics asserted and the documented residuals
+(cross-digest scoping, lock retention, repeat publication) explicitly
+recorded as intended. The model's cap constants were re-derived on the
+reviewer's own suggestion (both caps must bind first for distinct
+reachable states) and the freeze-irreversibility and cap-guard mutants
+were added (16/16).
+
+Residual abstractions (unchanged): single frame per job (digest rotation is
+out of scope and documented in the review-29 ordering policy S1/S5); receipt
+payload shapes are bounded by the frame tuples; publication remains a
+per-workload single artifact dimension.
+
+## Review 30: model corrections (R30-H03/H04)
+
+- Lifecycle split: `publish_abort` (a pre-egress abort, authorised to none)
+  and `publish_interrupt` (a post-commit interruption, egress to
+  potentially_disclosed) are separate transitions; confirmation requires the
+  committed-egress provenance flag, set EXACTLY at the authoritative egress
+  commit. The provenance flag is a second, independently tracked state
+  component; the predicates assert its COINCIDENCE with the published
+  lifecycle (spec_egress_committed_provenance) instead of restating the
+  checked value.
+- Oracle independence: the admission mechanism computes frame monotonicity
+  and the ceiling directly (no spec_can_accept call inside apply);
+  `spec_eligible` derives release eligibility independently and is asserted
+  equal to the mechanism's eligible() for every workload (range(JOBS));
+  every lifecycle/pick assertion covers all four workloads.
+- Mutation additions: P15a (a pre-egress abort that claims disclosure) and
+  P16a (confirmation without committed egress provenance - the broken
+  variant offers the transition, the implementation's own provenance guard
+  refuses it, and the record-level properties route the detection). Battery:
+  18/18 at 1,363,376 / 7,885,536 / 408,256.
+- Correspondence scope (explicit; no refinement claim beyond it): one
+  publication lifecycle per workload - the model does not represent bounded
+  repeat permit issuance (the S11 SQL property) or the permit's receipt-hash
+  binding (F14-B newer-PASS invalidation); both are implemented and tested
+  at the SQL boundary and documented in benchmarks/publication_boundary.
+  Review 32 adds the temporal-scope statement: the main model verifies at a
+  single logical instant; admission skew, evidence maturity, time
+  progression and retained-refusal semantics are NOT claimable from it and
+  are verified by the SEPARATE focused temporal model
+  proofs/check_temporal_model.py (an independent oracle and a 5/5 mutant
+  battery over maturity, retention, replay resistance, verifier-key
+  supersession and the foreign-verifier rule).
+
+## Review 32: temporal revocation (policy S7) and the focused temporal model
+
+The R31-H01 gap: a verifier's stale-dated adverse receipt was discarded by
+frame monotonicity, so a future-dated pass matured into releasability and a
+mature pass outranked an older-dated adverse. The policy decision (S7,
+written before the protocol change): immediate adverse-evidence enforcement
+WITHOUT changing the signed receipt wire protocol, via retained refusals -
+the Rust admission boundary durably journals the verbatim authenticated
+envelope of any signature-verified adverse receipt refused for the stale
+reason (append-only; keyed by receipt hash; replay-resistant; written after
+signature verification, so third parties cannot poison it), and
+release_check (migration 036) refuses while an UNSUPERSEDED retained refusal
+by an ESTABLISHED frame verifier stands. Supersession: the verifier's own
+later-accepted receipt (same key, higher frame sequence) - the supported
+recovery interface. Trade-offs recorded in S7 (habitually-stale verifiers
+block their own frames until they resubmit; verifier-key rotation needs a
+closing receipt; multi-verifier frames govern through their established
+verifier set).
+
+Formal verification: the temporal dimension (skew, maturity, retention,
+supersession, foreign-verifier rule, replay resistance) is covered by the
+SEPARATE focused model (86728 states after review 35; 7/7 mutants: TA1 journal-blind gate, TA2
+maturity-blind gate, TA3 discarded refusal, TA4 key-blind supersession,
+TA5 foreign blocking, TA6 replay resurrection, TA7 journal deletion);
+three distinct transition metrics (attempted/state-changing/discovery)
+are reported separately with a nesting assertion; the main model's verified scope explicitly excludes
+temporal maturity. Legacy frames (R31-M03): the regression
+legacy_frame_quarantined_then_recovered_via_supported_interfaces
+demonstrates the 033-upgrade quarantine (nothing deleted) and the
+supported recovery (a fresh run through the full service chain); the
+lifecycle has NO supported re-settlement of a committed job, and the
+original legacy frame remains quarantined.
+
+## Review 33: retained-refusal architecture and temporal-model extensions
+
+The temporal model's docstring now maps each mechanism clause to its
+implementation clause - the governing pick to 035's class-aware pick, the
+maturity test to 035's evidence-maturity clause, the retained-refusal
+consult to 036's journal clause, the retention to 037's
+savepoint/definer flow, the established-verifier scope to 036's binding -
+and states which authority predicates live OUTSIDE the temporal slice
+(the 037 committed-event and workload-binding predicates on the retention
+definer; the Rust boundary's trust-root signature verification). The
+mutant battery grows to 6/6: the TA5 duplex fault (foreign blocking plus
+duplicate-reset) is split into the foreign-gate fault alone (TA5) and
+replay resurrection (TA6 - a duplicate retention resetting the stored
+frame maximum to the CURRENT acceptance count), detected through refusal
+decided by the admission predicates rather than by state equality, with
+MAX_ACCEPTED raised to 3 so a duplicate can reach the definer after
+further acceptances (523344 states / 523343 transitions). The temporal
+model now runs as an explicit step in the CI model job. The retained
+refusal itself is architecturally hardened by migration 037: shared
+publication-lock serialisation, authoritative journal admission, and
+atomic admission-plus-retention in the Rust wrapper (one savepoint
+transaction; the transactional API retains inside the caller's
+transaction).
+
+## Review 35: the single authoritative admission decision
+
+Review 34's conditional approval confirmed that the 037 savepoint flow
+released the publication/frame locks between the stale detection and
+the retention. 038 replaces the two-call flow with ONE structured
+definer (admit_signed_receipt): both locks are acquired before any
+check and held to commit; the definer validates the complete admission
+chain (staleness, protocol version, exposure bounds, ceiling, frame
+binding, workload binding, replay identity) and either creates the
+accepted-receipt obligation or retains the verified stale-adverse
+objection - returning 'accepted' / 'accepted_replay' / 'retained_new'
+/ 'retained_duplicate' without raising on the retention path. The
+durability and linearisation guarantee begins at commit; uncommitted
+operations create no obligation and prevent no egress
+(document on the wrapper and in policy S7). The temporal model's
+refusal classes now mirror this exactly (beyond-ceiling retains
+nothing; staleness retains verified adverses), the journal is asserted
+append-only across every attempt (T6), the TA7 journal-deletion mutant
+extends the battery to 7/7 (86728 states), and the transition
+accounting reports attempted / state-changing / discovery-edge counts
+separately with a nesting assertion. The model's docstring states the
+committed-operations scope: it does not prove SQL transaction
+atomicity, lock serialisation or crash recovery.

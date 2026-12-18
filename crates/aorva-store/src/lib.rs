@@ -40,6 +40,38 @@ fn parse_state(s: &str) -> Result<String, Error> {
     }
 }
 
+/// Review 35 (migration 038): the structured outcome of ONE authoritative
+/// admission decision (`admit_signed_receipt`). A successfully retained
+/// objection is a DISTINCT outcome - deliberately not an error and not an
+/// ordinary database failure - and admitted, replayed and duplicate states
+/// are separately observable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionOutcome {
+    /// The accepted-receipt obligation was created.
+    Accepted,
+    /// The receipt hash is already an accepted receipt (replay identity:
+    /// idempotent, no state change).
+    AcceptedReplay,
+    /// The verified adverse receipt was refused stale and its verbatim
+    /// authenticated envelope was retained as a NEW journal row.
+    RetainedNew,
+    /// The identical objection was ALREADY retained (replay resistance: the
+    /// journal is unchanged).
+    RetainedDuplicate,
+}
+
+/// Map the definer's structured outcome string onto the enum; an unknown
+/// string is a genuine database/protocol error, never a retention.
+fn admission_outcome(outcome: &str) -> Result<AdmissionOutcome, Error> {
+    match outcome {
+        "accepted" => Ok(AdmissionOutcome::Accepted),
+        "accepted_replay" => Ok(AdmissionOutcome::AcceptedReplay),
+        "retained_new" => Ok(AdmissionOutcome::RetainedNew),
+        "retained_duplicate" => Ok(AdmissionOutcome::RetainedDuplicate),
+        other => Err(Error::Db(format!("unknown admission outcome: {other}"))),
+    }
+}
+
 /// Errors are typed at the SQL boundary; anything unmapped is reported verbatim.
 #[derive(Debug)]
 pub enum Error {
@@ -306,6 +338,30 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         34,
         include_str!("../../../storage/migrations/034_rr_profile_gate.sql"),
+    ),
+    (
+        35,
+        include_str!("../../../storage/migrations/035_review29_receipt_ordering.sql"),
+    ),
+    (
+        36,
+        include_str!("../../../storage/migrations/036_review30_receipt_selection_and_currency.sql"),
+    ),
+    (
+        37,
+        include_str!("../../../storage/migrations/037_review32_retained_stale_adverse.sql"),
+    ),
+    (
+        38,
+        include_str!("../../../storage/migrations/038_review33_retained_refusal_architecture.sql"),
+    ),
+    (
+        39,
+        include_str!("../../../storage/migrations/039_review35_authoritative_admission.sql"),
+    ),
+    (
+        40,
+        include_str!("../../../storage/migrations/040_review36_legacy_admission_revoke.sql"),
     ),
 ];
 
@@ -849,21 +905,49 @@ impl Store {
     }
 
     /// Record an authenticated receipt envelope produced by the independent
-    /// verifier: the signature must verify against the verifying key anchored
-    /// in this store's configuration, the receipt must match the
-    /// authoritative workload (authorisation id and token digest), its
-    /// bounds must sit inside the reservation, and its verified_at must be
-    /// monotonic against everything already recorded for the evidence
-    /// digest. Persistence is a SINGLE atomic insert of the verdict plus the
-    /// canonical payload, signature, verifier key and receipt hash;
-    /// submissions are append-only (a replayed identical receipt is refused
-    /// by the unique receipt hash) and historical verdicts are preserved.
-    pub async fn record_signed_receipt(&self, envelope_json: &str) -> Result<(), Error> {
+    /// verifier. Review 35 (migration 038's admit_signed_receipt) consolidates
+    /// the boundary into ONE authoritative admission decision: the signature
+    /// is verified here against the trusted verifier key (unchanged boundary
+    /// split; PostgreSQL does not verify Ed25519), then the definer takes the
+    /// SHARED publication lock and the frame lock BEFORE any check, validates
+    /// the complete admission conditions (verdict, supported protocol
+    /// version, shape and non-negative reservation-bounded exposure, the
+    /// acceptance ceiling, the authoritative workload including authorisation
+    /// and token bindings, the active committed frame), and decides under
+    /// those continuously-held locks: it either creates the accepted-receipt
+    /// obligation, RETAINS a verified stale-adverse objection (policy S7), or
+    /// refuses. There is no savepoint and no lock release: admission and
+    /// retention are one decision spanning one continuously-locked
+    /// transaction. DURABILITY: the guarantee begins at the successful commit
+    /// of this transaction, not at submission; an uncommitted admission
+    /// creates no obligation and prevents no egress. The structured outcome
+    /// distinguishes an admitted receipt, a replay of an already-accepted
+    /// receipt, a newly retained objection and a duplicate retention - a
+    /// successfully retained objection is NOT an error and NOT an ordinary
+    /// database failure.
+    pub async fn record_signed_receipt(
+        &self,
+        envelope_json: &str,
+    ) -> Result<AdmissionOutcome, Error> {
+        // S2/A3 (migration 034): the admission boundary shares the SQL
+        // boundary's acceptance ceiling - a receipt dated beyond the cluster
+        // clock plus the documented tolerance is refused here with the
+        // policy's reason, so a verifier clock error can never hand an
+        // out-of-ceiling date to the SQL boundary.
         let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
             return Err(Error::NotConfigured);
         };
         valid_digest(&verifier_vk_hex)?;
         let (r, canonical) = signing::parse_signed_receipt(envelope_json, &verifier_vk_hex)?;
+        let ceiling: i64 = sqlx::query_scalar("SELECT extract(epoch from now())::bigint + 300")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?;
+        if i64::try_from(r.verified_at).map_err(|_| Error::Invalid)? > ceiling {
+            return Err(Error::Db(
+                "receipt dated beyond the acceptance ceiling".into(),
+            ));
+        }
         if !matches!(r.verdict.as_str(), "pass" | "fail" | "revoked") {
             return Err(Error::Invalid);
         }
@@ -878,52 +962,65 @@ impl Store {
         if r.job.is_empty() || r.auth_id.is_empty() {
             return Err(Error::Invalid);
         }
-        // Authoritative ordering enforcement lives INSIDE the database:
-        // store_authenticated_receipt holds a per-scope transaction lock,
-        // validates verified_at monotonicity and allocates the sequence in
-        // the same transaction as the INSERT (migration 014). A Rust-side
-        // pre-check would race with concurrent submissions.
-        let recorded: bool = sqlx::query_scalar(
-            "SELECT store_authenticated_receipt(\
+        let sig_hex = hex_envelope_sig(envelope_json)?;
+        let receipt_hash = signing::digest_hex(canonical.as_bytes());
+        let verified_epoch = i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?;
+        let epsilon = pg_i64(r.epsilon_fixed)?;
+        let delta = pg_i64(r.delta_fixed)?;
+        let version = pg_i64(r.version)?;
+        // Review 35 (R34-H01): ONE authoritative definer call (migration
+        // 038). The locks are held from before the first check until this
+        // commit; the retained journal row (if the decision is a stale-
+        // adverse retention) lands in the SAME lock span.
+        let mut tx = self.pool.begin().await.map_err(map_db)?;
+        let outcome: String = sqlx::query_scalar(
+            "SELECT admit_signed_receipt(\
                  $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
                  $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
         )
         .bind(&r.job)
         .bind(&r.auth_id)
         .bind(&r.evidence_digest)
-        .bind(pg_i64(r.epsilon_fixed)?)
-        .bind(pg_i64(r.delta_fixed)?)
+        .bind(epsilon)
+        .bind(delta)
         .bind(&r.accountant)
         .bind(&r.verifier_id)
         .bind(&r.verdict)
-        .bind(i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?)
+        .bind(verified_epoch)
         .bind(&r.token_digest)
         .bind(verifier_vk_hex)
-        .bind(hex_envelope_sig(envelope_json)?)
-        .bind(signing::digest_hex(canonical.as_bytes()))
-        .bind(canonical.clone())
-        .bind(pg_i64(r.version)?)
-        .fetch_one(&self.pool)
+        .bind(sig_hex)
+        .bind(receipt_hash)
+        .bind(canonical)
+        .bind(version)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_db)?;
-        if recorded {
-            Ok(())
-        } else {
-            Err(Error::Invalid)
-        }
+        tx.commit().await.map_err(map_db)?;
+        admission_outcome(&outcome)
     }
 
-    /// The same authoritative ingestion, executed INSIDE a caller-owned
+    /// The SAME authoritative admission mechanism (one definer: migration
+    /// 038's admit_signed_receipt), executed INSIDE a caller-owned
     /// transaction (review 15: the shared revocation/publication boundary is
     /// exercised deterministically by the ledger integration tests).
-    pub async fn record_signed_receipt_in<'e, E>(
+    ///
+    /// Outcome semantics on a caller-owned transaction (review 35 / R34-F4):
+    /// the returned outcome is PROVISIONAL - the caller's commit decides
+    /// durability, and a caller rollback cancels BOTH admission and the
+    /// retention (documented; the pool-owned API retains in its own
+    /// committed transaction). A successfully retained objection comes back
+    /// as Ok(RetainedNew)/Ok(RetainedDuplicate) - deliberately NOT an error,
+    /// so it cannot be confused with an unsuccessful database operation. A
+    /// genuine refusal (invalid envelope, beyond-ceiling date, unsupported
+    /// protocol version, non-authoritative frame, stale pass) raises inside
+    /// the definer and aborts the caller's transaction, as every raising
+    /// definer does.
+    pub async fn record_signed_receipt_in(
         &self,
-        executor: E,
+        executor: &mut sqlx::PgConnection,
         envelope_json: &str,
-    ) -> Result<(), Error>
-    where
-        E: sqlx::PgExecutor<'e>,
-    {
+    ) -> Result<AdmissionOutcome, Error> {
         let Some(verifier_vk_hex) = self.verifier_vk.clone() else {
             return Err(Error::NotConfigured);
         };
@@ -940,8 +1037,11 @@ impl Store {
         if r.job.is_empty() || r.auth_id.is_empty() {
             return Err(Error::Invalid);
         }
-        let recorded: bool = sqlx::query_scalar(
-            "SELECT store_authenticated_receipt(\
+        let sig_hex = hex_envelope_sig(envelope_json)?;
+        let receipt_hash = signing::digest_hex(canonical.as_bytes());
+        let verified_epoch = i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?;
+        let outcome: String = sqlx::query_scalar(
+            "SELECT admit_signed_receipt(\
                  $1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, \
                  $9::bigint, $10, $11, $12, $13, $14, $15::bigint)",
         )
@@ -953,21 +1053,17 @@ impl Store {
         .bind(&r.accountant)
         .bind(&r.verifier_id)
         .bind(&r.verdict)
-        .bind(i64::try_from(r.verified_at).map_err(|_| Error::Invalid)?)
+        .bind(verified_epoch)
         .bind(&r.token_digest)
         .bind(verifier_vk_hex)
-        .bind(hex_envelope_sig(envelope_json)?)
-        .bind(signing::digest_hex(canonical.as_bytes()))
-        .bind(canonical.clone())
+        .bind(sig_hex)
+        .bind(receipt_hash)
+        .bind(canonical)
         .bind(pg_i64(r.version)?)
-        .fetch_one(executor)
+        .fetch_one(&mut *executor)
         .await
         .map_err(map_db)?;
-        if recorded {
-            Ok(())
-        } else {
-            Err(Error::Invalid)
-        }
+        admission_outcome(&outcome)
     }
 
     /// Decision only: actual publication must be mediated by controlled

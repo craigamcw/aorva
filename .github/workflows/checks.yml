@@ -83,6 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 proofs/check_model.py
+      - run: python3 proofs/check_temporal_model.py
   guard:
     runs-on: ubuntu-latest
     steps:
