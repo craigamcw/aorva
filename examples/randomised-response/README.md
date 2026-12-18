@@ -30,13 +30,12 @@ complete mediation are not established. Do not use on sensitive data.
 
 Migration 034 pins the profile digest and rejects reservations below the
 minimum epsilon or with nonzero delta; it deliberately prohibits RR execution.
-No authoritative RR settlement, signed receipt or release permit is
-implemented here. The function is not a production release API. Before
-enabling execution, dispatch by trusted configuration, retain authoritative
-transaction lock ordering, and validate restricted identities and fresh/
-populated upgrade installations. Resolve existing frozen-domain settlement
-semantics explicitly rather than changing them as a side effect. See
-specifications/PRIVACY_MODEL.md and docs/THREAT_MODEL.md.
+Migration 041 adds a settlement foundation and explicitly refuses RR
+receipt admission and release; the execution gate remains unchanged. This
+is not a production release API. Before enabling execution, validate a
+profile-aware start boundary, RR receipt/ledger/publication policy,
+restricted service identities, fresh/populated upgrades and incident
+semantics. See specifications/PRIVACY_MODEL.md and docs/THREAT_MODEL.md.
 
 ## Continuous conformance and interoperability
 
@@ -61,7 +60,8 @@ pinned profile digest, exactly 1098612289 reported epsilon units and zero
 delta. The token must grant at least this epsilon (and zero delta), satisfy the
 existing live verification-time window, and bind the report's job,
 authorisation, policy and exact token-payload digest. Artifact digest syntax
-is checked, not the artifact bytes. A larger reservation may conservatively
+is checked here; the settlement boundary additionally checks envelope bytes.
+A larger reservation may conservatively
 over-reserve; a different mechanism bound needs a different reviewed profile.
 
 The Rust tests include the committed interoperability fixture and correctly
@@ -75,6 +75,41 @@ cannot. See the PR/issue CI record for the tested revision.
 This is a stateless authentication and claim-consistency check. It neither
 validates a live reservation nor proves execution, artifact contents, honest
 randomness, replay exclusion, full observable-transcript privacy or release
-eligibility. It does not change SQL or enable RR execution. Unknown legacy
+eligibility. It does not itself change SQL or enable RR execution. Unknown legacy
 configuration digests are still legacy; this is not a global mechanism
 allowlist.
+
+## Versioned settlement foundation (migration 041)
+
+`Store::reconcile_rr_v2` authenticates the detached signed token payload and
+worker report against the configured trust root and trusted current clock.
+It also verifies the exact output envelope: the 12-byte domain separator
+`AORVA-RR-V2\\0`, 32-byte nonce, and one byte equal to 0 or 1, whose SHA-256
+must equal the signed artifact digest. This validates the envelope and
+commitment, not the execution or entropy.
+
+The authoritative `settle_rr_v2` definer is restricted to the verification
+identity, checks the stored profile, running state, reservation, bound token
+digest, policy, job, authorisation, exact fixed claim and live window while
+holding maintenance -> domain -> publication locks. It derives both digests
+from the submitted bytes. It uses the same owner-only charge implementation
+as the legacy wrapper and atomically persists the exact signed token/report
+bytes, signatures, operator key, version and committed event reference.
+Runtime roles cannot mutate the evidence record directly. A retry after
+commit is refused; only the original full cap moves from held to spent.
+
+The SQL boundary does not perform Ed25519 or byte-exact canonicalisation or
+validate the artifact bytes themselves; these are properties of the
+configured trusted verification process, whose database credentials remain
+in the TCB. Legacy SQL settlement and legacy receipt admission refuse RR;
+the release predicate also excludes RR even if a legacy receipt exists. No
+new receipt protocol is admitted and no publication capability is granted.
+
+The execution-disabled CHECK from migration 034 is deliberately retained.
+The positive settlement test exercises a synthetic running frame by
+removing only that CHECK **in its exclusively provisioned disposable test
+database**, after asserting the unchanged production guard; the database
+is destroyed at teardown. That test does not establish production start or
+publication eligibility. A populated v40 migration test retains prior
+workload/event/receipt/journal/outbox rows and checksums. See the issue/PR CI
+record for actual results.

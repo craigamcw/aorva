@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 40,
+        versions_after, 41,
         "re-running install_schema must be a no-op"
     );
 
@@ -1781,7 +1781,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 40, "each migration must be recorded exactly once");
+    assert_eq!(rows, 41, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2804,6 +2804,16 @@ async fn privileged_functions_keep_catalog_security_invariants() {
             "transition_job",
             "job text, action text, reported_e numeric, reported_d numeric, artifact text, evidence_digest text, p_auth_id text, p_token_digest text",
             &["aorva_app", "aorva_verify"],
+        ),
+        (
+            "transition_job_core",
+            "job text, action text, reported_e numeric, reported_d numeric, artifact text, evidence_digest text, p_auth_id text, p_token_digest text",
+            &[],
+        ),
+        (
+            "settle_rr_v2",
+            "p_job text, p_token bytea, p_token_sig bytea, p_operator_vk text, p_evidence bytea, p_evidence_sig bytea",
+            &["aorva_verify"],
         ),
         (
             "release_check",
@@ -6165,7 +6175,7 @@ async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
             .fetch_one(s.pool_ref())
             .await
             .unwrap();
-        assert_eq!(version, if budget == MIN { 40 } else { 33 });
+        assert_eq!(version, if budget == MIN { 41 } else { 33 });
         assert_eq!(s.totals().await.unwrap(), before);
         assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
         assert_eq!(
@@ -6241,4 +6251,430 @@ async fn rr_v2_restricted_app_definer_gate() {
     drop(c);
     drop_test_identities(base, &nonce).await;
     cleanup(&admin, &db).await;
+}
+
+struct RrChain {
+    token: String,
+    token_bytes: Vec<u8>,
+    token_sig: [u8; 64],
+    evidence: Vec<u8>,
+    evidence_sig: [u8; 64],
+    artifact: Vec<u8>,
+}
+
+impl RrChain {
+    fn new(operator: &SigningKey, job: &str, auth: &str, cap: u64) -> Self {
+        use aorva_store::signing::{self, rr, StartTokenPayload};
+        use ed25519_dalek::Signer;
+        let worker = SigningKey::from_bytes(&[0x22; 32]);
+        let now = stdx_now();
+        let payload = StartTokenPayload {
+            job: job.into(),
+            auth_id: auth.into(),
+            config_digest: rr::PROFILE_DIGEST.into(),
+            policy: POLICY.into(),
+            cap_e: cap,
+            cap_d: 0,
+            iat: now - 1,
+            exp: now + 600,
+            worker_key: signing::vk_hex(&worker.verifying_key()),
+        };
+        let token = signing::mint_start_token(operator, &payload);
+        let token_bytes = signing::token_canonical(&payload).into_bytes();
+        let token_sig = operator.sign(&token_bytes).to_bytes();
+        // Public synthetic envelope only; deterministic nonce is test-only.
+        let mut artifact = b"AORVA-RR-V2\0".to_vec();
+        artifact.extend([0x42; 32]);
+        artifact.push(1);
+        let evidence = serde_json::to_vec(&serde_json::json!({
+            "artifact_digest": signing::digest_hex(&artifact),
+            "auth_id": auth,
+            "config_digest": rr::PROFILE_DIGEST,
+            "delta_fixed": 0,
+            "epsilon_fixed": rr::EPSILON_FIXED,
+            "job": job,
+            "mechanism": rr::MECHANISM,
+            "policy": POLICY,
+            "token_digest": signing::digest_hex(&token_bytes),
+            "version": rr::VERSION,
+        }))
+        .unwrap();
+        let evidence_sig = worker.sign(&evidence).to_bytes();
+        Self {
+            token,
+            token_bytes,
+            token_sig,
+            evidence,
+            evidence_sig,
+            artifact,
+        }
+    }
+
+    async fn settle(&self, verify: &Store, artifact: &[u8]) -> Result<String, Error> {
+        verify
+            .reconcile_rr_v2(
+                "rr",
+                &self.token_bytes,
+                &self.token_sig,
+                &self.evidence,
+                &self.evidence_sig,
+                artifact,
+            )
+            .await
+    }
+}
+
+async fn assert_rr_frame(
+    s: &Store,
+    state: &str,
+    totals: (u64, u64, u64, u64),
+    events: i64,
+    settled: i64,
+) {
+    assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some(state));
+    assert_eq!(s.totals().await.unwrap(), totals);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM accounting_event WHERE job_id='rr'), \
+         (SELECT count(*) FROM rr_v2_settlement_evidence WHERE job_id='rr')",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(counts, (events, settled));
+}
+
+#[tokio::test]
+async fn rr_v2_settlement_fresh_restricted_concurrent_and_legacy_refusals() {
+    use aorva_store::signing::{self, rr};
+    use ed25519_dalek::Signer;
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let cap = rr::EPSILON_FIXED + 1; // full-cap charge, not the smaller report
+    let (db, s, operator, verifier) = fresh_db(&admin, cap * 2, 0).await;
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!("rrs{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
+    let config = aorva_store::StoreConfig {
+        operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+        verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+    };
+    let app = Store::connect_with_config(&app_url, 2, &config)
+        .await
+        .unwrap();
+    let verify = Store::connect_with_config(&verify_url, 4, &config)
+        .await
+        .unwrap();
+    let chain = RrChain::new(&operator, "rr", "rr-v2-auth", cap);
+    app.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    let err = app.start_execution("rr", &chain.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")), "{err:?}");
+    let err = chain.settle(&verify, &chain.artifact).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")), "{err:?}");
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+
+    // Restricted roles cannot invoke the new definer as app, or the private
+    // charge core even as verify. Assert insufficient privilege, not a
+    // malformed payload or missing object.
+    let err = chain.settle(&app, &chain.artifact).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("permission denied for function settle_rr_v2")), "{err:?}");
+    let err = sqlx::query("SELECT public.transition_job_core('rr', 'cancel')")
+        .execute(verify.pool_ref())
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
+    assert!(err.to_string().contains("permission denied for function transition_job_core"));
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+
+    // HARNESS ONLY: this exclusively owned disposable database has no
+    // private data. Remove the execution-disabled CHECK solely to exercise
+    // the otherwise unreachable running-state settlement branch. No schema
+    // migration, runtime API or ordinary installation removes that gate.
+    // The RR minimum-budget constraint is left intact.
+    sqlx::query("ALTER TABLE public.workload DROP CONSTRAINT rr_v2_execution_disabled")
+        .execute(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(app.start_execution("rr", &chain.token).await.unwrap(), "running");
+    assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
+    let td = signing::digest_hex(&chain.token_bytes);
+    let ed = signing::digest_hex(&chain.evidence);
+    let artifact_digest = signing::digest_hex(&chain.artifact);
+
+    // Exact correct claim fields still cannot settle via the old SQL route.
+    let err = sqlx::query(
+        "SELECT public.transition_job('rr','reconcile',$1::numeric,0,$2,$3,'rr-v2-auth',$4)",
+    )
+    .bind(rr::EPSILON_FIXED as i64)
+    .bind(&artifact_digest)
+    .bind(&ed)
+    .bind(&td)
+    .execute(verify.pool_ref())
+    .await
+    .unwrap_err();
+    assert_eq!(err.as_database_error().unwrap().message(), "RR v2 requires versioned settlement");
+    assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
+
+    // Reach SQL as the verified role with an actually re-signed smaller bound.
+    // The SQL definer checks the parsed signed claim, without trusting an
+    // independent caller-reported numeric amount.
+    let mut bad: serde_json::Value = serde_json::from_slice(&chain.evidence).unwrap();
+    bad["epsilon_fixed"] = serde_json::json!(rr::EPSILON_FIXED - 1);
+    let bad = serde_json::to_vec(&bad).unwrap();
+    let signature = SigningKey::from_bytes(&[0x22; 32]).sign(&bad).to_bytes();
+    let err = sqlx::query("SELECT public.settle_rr_v2($1,$2,$3,$4,$5,$6)")
+        .bind("rr")
+        .bind(chain.token_bytes.as_slice())
+        .bind(chain.token_sig.as_slice())
+        .bind(&config.operator_vk_hex)
+        .bind(&bad)
+        .bind(signature.as_slice())
+        .execute(verify.pool_ref())
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_database_error().unwrap().message(), "RR evidence claims differ from pinned settlement");
+    assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
+
+    let other = RrChain::new(&operator, "rr", "other-auth", cap);
+    let err = other.settle(&verify, &other.artifact).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR token differs from bound authorisation")), "{err:?}");
+    assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
+
+    // Well-formed substituted output reaches the digest check; malformed
+    // envelope reaches the shape check. Neither reaches mutation.
+    let mut changed = chain.artifact.clone();
+    *changed.last_mut().unwrap() = 0;
+    assert!(matches!(
+        chain.settle(&verify, &changed).await,
+        Err(Error::RrVerification(rr::VerificationError::ArtifactMismatch))
+    ));
+    *changed.last_mut().unwrap() = 2;
+    assert!(matches!(
+        chain.settle(&verify, &changed).await,
+        Err(Error::RrVerification(rr::VerificationError::ArtifactEnvelope))
+    ));
+    assert_rr_frame(&s, "running", (0, 0, cap, 0), 2, 0).await;
+
+    // Two simultaneous valid submissions: one commits, one sees the
+    // resulting non-running state. No second full-cap charge or evidence row.
+    let (one, two) = tokio::join!(
+        chain.settle(&verify, &chain.artifact),
+        chain.settle(&verify, &chain.artifact)
+    );
+    let (ok, refused) = if one.is_ok() { (one, two) } else { (two, one) };
+    assert_eq!(ok.unwrap(), "committed");
+    let err = refused.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR settlement requires running state")), "{err:?}");
+    assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
+    let row = sqlx::query(
+        "SELECT r.*, a.evidence_digest AS event_digest, a.reported_e::text AS reported_e, \
+         a.reported_d::text AS reported_d FROM rr_v2_settlement_evidence r \
+         JOIN accounting_event a ON a.seq=r.event_seq WHERE r.job_id='rr'",
+    )
+    .fetch_one(verify.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("protocol_version"), 2);
+    assert_eq!(row.get::<Vec<u8>, _>("token_payload"), chain.token_bytes);
+    assert_eq!(row.get::<Vec<u8>, _>("token_signature"), chain.token_sig);
+    assert_eq!(row.get::<String, _>("token_digest"), td);
+    assert_eq!(row.get::<String, _>("operator_vk"), config.operator_vk_hex);
+    assert_eq!(row.get::<Vec<u8>, _>("evidence_payload"), chain.evidence);
+    assert_eq!(row.get::<Vec<u8>, _>("evidence_signature"), chain.evidence_sig);
+    assert_eq!(row.get::<String, _>("evidence_digest"), ed);
+    assert_eq!(row.get::<String, _>("event_digest"), ed);
+    assert_eq!(row.get::<String, _>("reported_e"), rr::EPSILON_FIXED.to_string());
+    assert_eq!(row.get::<String, _>("reported_d"), "0");
+    let err = sqlx::query("DELETE FROM rr_v2_settlement_evidence WHERE job_id='rr'")
+        .execute(verify.pool_ref())
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
+    assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
+
+    // The legacy verifier's receipt, even genuinely signed and exactly
+    // matching the committed frame, may not create a receipt or outbox for RR.
+    let receipt = signing::ReceiptPayload {
+        accountant: "opacus-rdp".into(),
+        auth_id: "rr-v2-auth".into(),
+        delta_fixed: 0,
+        evidence_digest: ed,
+        epsilon_fixed: rr::EPSILON_FIXED,
+        job: "rr".into(),
+        token_digest: td,
+        verifier_id: "test-verifier".into(),
+        verified_at: stdx_now(),
+        verdict: "pass".into(),
+        version: 1,
+    };
+    let envelope = signing::receipt_envelope_for_test(&verifier, &receipt).1;
+    let err = verify.record_signed_receipt(&envelope).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("RR receipt admission disabled")), "{err:?}");
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM verification_receipt), \
+         (SELECT count(*) FROM verification_adverse_journal), \
+         (SELECT count(*) FROM ledger_outbox)",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    assert!(!verify
+        .release_check("rr", &artifact_digest, rr::PROFILE_DIGEST, POLICY)
+        .await
+        .unwrap());
+
+    // Defence-in-depth control: simulate a hypothetical owner-created old
+    // receipt in this disposable test ONLY, through the historical owner-only
+    // definer. A restricted login cannot call it in a real deployment.
+    // Confirm the frame would otherwise satisfy the old release predicate.
+    let (canonical, envelope) = signing::receipt_envelope_for_test(&verifier, &receipt);
+    let env: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    let accepted: bool = sqlx::query_scalar(
+        "SELECT public.store_authenticated_receipt(\
+         $1,$2,$3,$4::numeric,$5::numeric,$6,$7,$8,$9::bigint,$10,$11,$12,$13,$14,$15::bigint)",
+    )
+    .bind(&receipt.job)
+    .bind(&receipt.auth_id)
+    .bind(&receipt.evidence_digest)
+    .bind(receipt.epsilon_fixed as i64)
+    .bind(receipt.delta_fixed as i64)
+    .bind(&receipt.accountant)
+    .bind(&receipt.verifier_id)
+    .bind(&receipt.verdict)
+    .bind(receipt.verified_at as i64)
+    .bind(&receipt.token_digest)
+    .bind(config.verifier_vk_hex.as_ref().unwrap())
+    .bind(env["receipt_sig_hex"].as_str().unwrap())
+    .bind(signing::digest_hex(canonical.as_bytes()))
+    .bind(&canonical)
+    .bind(1i64)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(accepted);
+    let otherwise_eligible: bool = sqlx::query_scalar(
+        "SELECT w.state='committed' AND NOT d.frozen AND w.artifact_digest=$1 \
+         AND w.policy=d.policy AND r.verdict='pass' AND r.protocol_version=1 \
+         AND r.receipt_sig IS NOT NULL AND r.verifier_vk IS NOT NULL \
+         AND r.receipt_canonical IS NOT NULL AND r.token_digest=w.token_digest \
+         AND r.verified_at<=clock_timestamp() AND r.epsilon_fixed<=w.e \
+         AND r.delta_fixed<=w.d AND r.epsilon_fixed=a.reported_e AND r.delta_fixed=a.reported_d \
+         FROM workload w JOIN privacy_domain d ON d.id=w.domain_id \
+         JOIN accounting_event a ON a.job_id=w.id AND a.event='committed' \
+         CROSS JOIN public.authoritative_receipt('rr') r WHERE w.id='rr'",
+    )
+    .bind(&artifact_digest)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(otherwise_eligible);
+    assert!(!verify
+        .release_check("rr", &artifact_digest, rr::PROFILE_DIGEST, POLICY)
+        .await
+        .unwrap());
+
+    app.pool_ref().close().await;
+    verify.pool_ref().close().await;
+    s.pool_ref().close().await;
+    cleanup(&admin, &db).await;
+    drop_test_identities(base, &nonce).await;
+}
+
+#[tokio::test]
+async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
+    use aorva_store::signing::{self, rr};
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let url = legacy_snapshot(&admin, 40).await;
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
+    let s = Store::connect_with_config(
+        &url,
+        4,
+        &aorva_store::StoreConfig {
+            operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+            verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+        },
+    )
+    .await
+    .unwrap();
+    // Unlike pre-checksum snapshots, v40 must carry the actual published
+    // checksums. The new install must preserve every prior row exactly.
+    for (version, sql) in Store::published_migrations().iter().filter(|(v, _)| *v <= 40) {
+        sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
+            .bind(signing::digest_hex(sql.as_bytes()))
+            .bind(version)
+            .execute(s.pool_ref())
+            .await
+            .unwrap();
+    }
+    s.seed(RES_E * 2, RES_D * 2, POLICY).await.unwrap();
+    s.reserve("legacy", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator.clone(), "legacy", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await
+        .unwrap();
+    let (auth, td, ed): (String, String, String) = sqlx::query_as(
+        "SELECT w.auth_id,w.token_digest,a.evidence_digest FROM workload w \
+         JOIN accounting_event a ON a.job_id=w.id AND a.event='committed' WHERE w.id='legacy'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let now = stdx_now();
+    let pass = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "pass", now);
+    assert_eq!(
+        s.record_signed_receipt(&pass).await.unwrap(),
+        aorva_store::AdmissionOutcome::Accepted
+    );
+    assert!(s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    let revoked = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "revoked", now);
+    assert_eq!(
+        s.record_signed_receipt(&revoked).await.unwrap(),
+        aorva_store::AdmissionOutcome::Accepted
+    );
+    assert!(!s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    s.reserve("rr", rr::PROFILE_DIGEST, rr::EPSILON_FIXED, 0)
+        .await
+        .unwrap();
+
+    // Snapshot prior authoritative rows, including signed receipt history
+    // and outstanding obligations, not just the aggregate budget.
+    let snapshot = "SELECT jsonb_build_object(
+        'domains',(SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM privacy_domain d),
+        'jobs',(SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM workload w),
+        'events',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.seq) FROM accounting_event a),
+        'receipts',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.receipt_hash) FROM verification_receipt r),
+        'journal',(SELECT jsonb_agg(to_jsonb(j) ORDER BY j.receipt_hash) FROM verification_adverse_journal j),
+        'outbox',(SELECT jsonb_agg(to_jsonb(o) ORDER BY o.receipt_hash) FROM ledger_outbox o),
+        'migrations',(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.version) FROM schema_migrations m WHERE m.version<=40)
+    )::text";
+    let before: String = sqlx::query_scalar(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    s.install_schema().await.unwrap();
+    s.install_schema().await.unwrap(); // checksum-verified no-op retry
+    let after: String = sqlx::query_scalar(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let (version, count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT max(version) FROM schema_migrations), \
+         (SELECT count(*) FROM rr_v2_settlement_evidence)",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!((version, count), (41, 0));
+    assert!(!s.release_check("legacy", ART_OK, CFG_A, POLICY).await.unwrap());
+    let chain = RrChain::new(&operator, "rr", "rr-upgrade", rr::EPSILON_FIXED);
+    let err = s.start_execution("rr", &chain.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")), "{err:?}");
+    assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
+    assert_eq!(s.totals().await.unwrap(), (RES_E, RES_D, rr::EPSILON_FIXED, 0));
+    s.pool_ref().close().await;
+    cleanup(&admin, url.rsplit_once('/').unwrap().1).await;
 }

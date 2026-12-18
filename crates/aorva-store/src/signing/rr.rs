@@ -32,6 +32,8 @@ pub enum VerificationError {
     Budget,
     Binding,
     ArtifactDigest,
+    ArtifactEnvelope,
+    ArtifactMismatch,
 }
 
 /// Claims authenticated by the offline verifier, not a settlement credential.
@@ -170,4 +172,21 @@ pub fn verify(
     }
     valid_digest(&evidence.artifact_digest).map_err(|_| VerificationError::ArtifactDigest)?;
     Ok(evidence)
+}
+
+/// The fixed output envelope is the domain separator, 32-byte nonce, and
+/// one randomised bit (0 or 1). Check shape and the exact SHA-256 commitment;
+/// this cannot establish nonce entropy or the truth of the randomised bit.
+pub fn verify_artifact(evidence: &Evidence, artifact: &[u8]) -> Result<(), VerificationError> {
+    const PREFIX: &[u8] = b"AORVA-RR-V2\0";
+    if artifact.len() != PREFIX.len() + 32 + 1
+        || !artifact.starts_with(PREFIX)
+        || !matches!(artifact.last().copied(), Some(0 | 1))
+    {
+        return Err(VerificationError::ArtifactEnvelope);
+    }
+    if digest_hex(artifact) != evidence.artifact_digest {
+        return Err(VerificationError::ArtifactMismatch);
+    }
+    Ok(())
 }
