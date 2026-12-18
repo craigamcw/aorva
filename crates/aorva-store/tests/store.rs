@@ -4054,3 +4054,108 @@ async fn rr_v2_profile_budget_and_execution_gate() {
     assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
     cleanup(&admin, &db).await;
 }
+
+#[tokio::test]
+async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    const RR: &str = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a";
+    const MIN: u64 = 1_098_612_289;
+    for budget in [MIN, MIN - 1] {
+        let url = legacy_snapshot(&admin, 33).await;
+        let s = Store::connect(&url, 2).await.unwrap();
+        s.seed(MIN * 3, 10, POLICY).await.unwrap();
+        s.reserve("legacy", CFG_A, 5, 1).await.unwrap();
+        s.reserve("rr", RR, budget, 0).await.unwrap();
+        let before = s.totals().await.unwrap();
+        let result = s.install_schema().await;
+        if budget == MIN {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("rr_v2_minimum_budget"), "{err}");
+        }
+        let (version,): (i64,) =
+            sqlx::query_as("SELECT max(version) FROM schema_migrations")
+                .fetch_one(s.pool_ref())
+                .await
+                .unwrap();
+        assert_eq!(version, if budget == MIN { 34 } else { 33 });
+        assert_eq!(s.totals().await.unwrap(), before);
+        assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
+        assert_eq!(
+            s.state_of("legacy").await.unwrap().as_deref(),
+            Some("reserved")
+        );
+        let (events,): (i64,) = sqlx::query_as("SELECT count(*) FROM accounting_event")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+        assert_eq!(events, 2);
+        cleanup(&admin, url.rsplit_once('/').unwrap().1).await;
+    }
+}
+
+#[tokio::test]
+async fn rr_v2_restricted_app_definer_gate() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    const RR: &str = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a";
+    const MIN: i64 = 1_098_612_289;
+    let (db, s, _, _) = fresh_db(&admin, MIN as u64 * 3, 10).await;
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!(
+        "rr{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, _) = provision_test_identities(base, &db, &nonce).await;
+    let mut c = sqlx::PgConnection::connect(&app_url).await.unwrap();
+    for (e, d) in [(MIN - 1, 0i64), (MIN, 1)] {
+        let err = sqlx::query("SELECT public.reserve_job('rr-bad', $1, $2::numeric, $3::numeric)")
+            .bind(RR)
+            .bind(e)
+            .bind(d)
+            .execute(&mut c)
+            .await
+            .unwrap_err();
+        let db_err = err.as_database_error().unwrap();
+        assert_eq!(db_err.code().as_deref(), Some("23514"));
+        assert_eq!(db_err.constraint(), Some("rr_v2_minimum_budget"));
+        assert_eq!(s.state_of("rr-bad").await.unwrap(), None);
+        assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
+    }
+    s.reserve("rr", RR, MIN as u64, 0).await.unwrap();
+    let err = sqlx::query(
+        "SELECT public.bind_execution('rr', 'rr-direct', $1, $2, $3, $4::numeric, 0)",
+    )
+    .bind(ART_OK)
+    .bind(RR)
+    .bind(POLICY)
+    .bind(MIN)
+    .execute(&mut c)
+    .await
+    .unwrap_err();
+    let db_err = err.as_database_error().unwrap();
+    assert_eq!(db_err.code().as_deref(), Some("23514"));
+    assert_eq!(db_err.constraint(), Some("rr_v2_execution_disabled"));
+    let row: (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT state, auth_id, token_digest FROM workload WHERE id = 'rr'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(row, ("reserved".into(), None, None));
+    assert_eq!(s.totals().await.unwrap(), (0, 0, MIN as u64, 0));
+    let (events,): (i64,) = sqlx::query_as("SELECT count(*) FROM accounting_event")
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    drop(c);
+    drop_test_identities(base, &nonce).await;
+    cleanup(&admin, &db).await;
+}
