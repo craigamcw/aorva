@@ -50,6 +50,20 @@ jobs:
             echo "database integration tests silently skipped"; exit 1
           fi
 
+      - name: Compile isolated comparative harness
+        run: cargo test -p aorva-ledger --features comparative --test comparative --no-run
+      - name: Comparative oracle and runner self-tests (no database campaign)
+        env:
+          AORVA_CONFIRM_DISPOSABLE: "YES"
+          DATABASE_URL: postgres://unused:unused@127.0.0.1:1/unused
+        run: |
+          set -euo pipefail
+          python3 research/comparative/oracle_tests.py
+          bash -n research/comparative/run_comparative.sh
+          bash -n research/comparative/run_campaign.sh
+          AORVA_RUNNER_SELFTEST=pipestatus-mock bash research/comparative/run_comparative.sh "$RUNNER_TEMP/comparative-pipeline" pilot
+          AORVA_RUNNER_SELFTEST=finalise-ok bash research/comparative/run_comparative.sh "$RUNNER_TEMP/comparative-finalise" pilot
+
   binding-e2e:
     runs-on: ubuntu-latest
     services:
