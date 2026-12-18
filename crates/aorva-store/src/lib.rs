@@ -90,6 +90,8 @@ pub enum Error {
     UnsupportedProtocol,
     /// A versioned or RR-profile report was submitted to legacy evidence parsing.
     UnsupportedEvidenceProtocol,
+    /// Specific refusal from the RR signed-evidence/artifact boundary.
+    RrVerification(signing::rr::VerificationError),
     Db(String),
 }
 
@@ -105,6 +107,7 @@ impl std::fmt::Display for Error {
             Error::Expired => write!(f, "start token expired"),
             Error::UnsupportedProtocol => write!(f, "unsupported receipt protocol version"),
             Error::UnsupportedEvidenceProtocol => write!(f, "unsupported legacy evidence protocol"),
+            Error::RrVerification(reason) => write!(f, "RR verification refused: {reason:?}"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -365,6 +368,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         40,
         include_str!("../../../storage/migrations/040_review36_legacy_admission_revoke.sql"),
+    ),
+    (
+        41,
+        include_str!("../../../storage/migrations/041_rr_v2_settlement.sql"),
     ),
 ];
 
@@ -905,6 +912,54 @@ impl Store {
             Some(&signing::digest_hex(&payload_bytes)),
         )
         .await
+    }
+
+    /// Submit the fixed RR profile's exact signed claims and output envelope
+    /// to its authoritative settlement definer. The configured operator key
+    /// is the trust root; neither signature verification nor the artifact
+    /// check grants execution or release. Migration 034 still prevents RR
+    /// from entering running state in an ordinary installation.
+    pub async fn reconcile_rr_v2(
+        &self,
+        job: &str,
+        token_bytes: &[u8],
+        token_sig: &[u8],
+        evidence_bytes: &[u8],
+        evidence_sig: &[u8],
+        artifact: &[u8],
+    ) -> Result<String, Error> {
+        let operator_vk = self.operator_vk.as_ref().ok_or(Error::NotConfigured)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid)?
+            .as_secs();
+        let evidence = signing::rr::verify(
+            operator_vk,
+            token_bytes,
+            token_sig,
+            evidence_bytes,
+            evidence_sig,
+            now,
+        )
+        .map_err(Error::RrVerification)?;
+        if evidence.job != job {
+            return Err(Error::RrVerification(
+                signing::rr::VerificationError::Binding,
+            ));
+        }
+        signing::rr::verify_artifact(&evidence, artifact).map_err(Error::RrVerification)?;
+        let state: String =
+            sqlx::query_scalar("SELECT public.settle_rr_v2($1, $2, $3, $4, $5, $6)")
+                .bind(job)
+                .bind(token_bytes)
+                .bind(token_sig)
+                .bind(signing::vk_hex(operator_vk))
+                .bind(evidence_bytes)
+                .bind(evidence_sig)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_db)?;
+        parse_state(&state)
     }
 
     /// Record an authenticated receipt envelope produced by the independent

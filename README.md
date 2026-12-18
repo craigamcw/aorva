@@ -30,8 +30,8 @@ AORVA is an experimental research prototype with implemented and tested privacy-
 
 The repository's [research evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) records:
 
-- 33 published database migrations.
-- 92 recorded passing workspace tests.
+- Historical review-era snapshot: 33 migrations and 92 recorded passing workspace tests.
+- Main `d3a6717` ([CI #115](https://github.com/craigamcw/aorva/actions/runs/50320354557)): 40 published migrations and 127 passing workspace tests.
 - 752,768 explored model states and 4,277,352 transitions in a bounded exhaustive abstraction.
 - 10/10 detected mutations in the recorded model-checking battery.
 - Reproducible synthetic-data training experiments, adversarial security regression tests and exploratory performance and concurrency benchmarks.
@@ -45,10 +45,12 @@ finite-model and Rust interoperability evidence (main `43eeec0`,
 [CI #109](https://github.com/craigamcw/aorva/actions/runs/50277525303)).
 Its pinned database profile requires at least 1098612289 epsilon units
 (10^-9 each) and zero delta; RR execution remains disabled. The offline
-v2 evidence verifier and legacy-protocol refusals are a precursor to
-authoritative settlement, not a mechanism execution, disclosure or receipt
-API. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) distinguishes
-historical tested results from this new contract.
+v2 evidence verifier was validated at `d3a6717` ([CI #115](https://github.com/craigamcw/aorva/actions/runs/50320354557)).
+Migration 041 adds a restricted settlement and immutable signed-evidence
+foundation, while retaining the execution gate and explicitly denying RR
+legacy receipt admission and release. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
+distinguishes historical tested results from the new contract; this is
+not provenance or end-to-end differential privacy.
 
 ## Privacy guarantees and limitations
 
