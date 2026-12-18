@@ -92,3 +92,11 @@ jobs:
           if grep -rl '"db_url"' examples/private-training/*.json 2>/dev/null; then
             echo "tracked evidence artifact contains db_url"; exit 1
           fi
+  rr-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exact finite mechanism and transcript conformance
+        run: python3 -m unittest discover -s examples/randomised-response -v
+      - name: Cross-language RR evidence interoperability
+        run: cargo test -p aorva-store --test rr_reference_vectors
