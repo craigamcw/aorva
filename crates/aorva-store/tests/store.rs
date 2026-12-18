@@ -4042,14 +4042,15 @@ async fn rr_v2_profile_budget_and_execution_gate() {
             .unwrap();
     assert_eq!(row, ("reserved".into(), None, None));
     assert_eq!(s.totals().await.unwrap(), (0, 0, MIN, 0));
-    let (events,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM accounting_event WHERE job_id = 'rr'",
-    )
-    .fetch_one(s.pool_ref())
-    .await
-    .unwrap();
+    let (events,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM accounting_event WHERE job_id = 'rr'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
     assert_eq!(events, 1);
-    s.transition("rr", "cancel", None, None, None).await.unwrap();
+    s.transition("rr", "cancel", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
     cleanup(&admin, &db).await;
 }
