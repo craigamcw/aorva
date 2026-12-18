@@ -4076,11 +4076,10 @@ async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
             let err = result.unwrap_err().to_string();
             assert!(err.contains("rr_v2_minimum_budget"), "{err}");
         }
-        let (version,): (i64,) =
-            sqlx::query_as("SELECT max(version) FROM schema_migrations")
-                .fetch_one(s.pool_ref())
-                .await
-                .unwrap();
+        let (version,): (i64,) = sqlx::query_as("SELECT max(version) FROM schema_migrations")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
         assert_eq!(version, if budget == MIN { 34 } else { 33 });
         assert_eq!(s.totals().await.unwrap(), before);
         assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
@@ -4130,16 +4129,15 @@ async fn rr_v2_restricted_app_definer_gate() {
         assert_eq!(s.totals().await.unwrap(), (0, 0, 0, 0));
     }
     s.reserve("rr", RR, MIN as u64, 0).await.unwrap();
-    let err = sqlx::query(
-        "SELECT public.bind_execution('rr', 'rr-direct', $1, $2, $3, $4::numeric, 0)",
-    )
-    .bind(ART_OK)
-    .bind(RR)
-    .bind(POLICY)
-    .bind(MIN)
-    .execute(&mut c)
-    .await
-    .unwrap_err();
+    let err =
+        sqlx::query("SELECT public.bind_execution('rr', 'rr-direct', $1, $2, $3, $4::numeric, 0)")
+            .bind(ART_OK)
+            .bind(RR)
+            .bind(POLICY)
+            .bind(MIN)
+            .execute(&mut c)
+            .await
+            .unwrap_err();
     let db_err = err.as_database_error().unwrap();
     assert_eq!(db_err.code().as_deref(), Some("23514"));
     assert_eq!(db_err.constraint(), Some("rr_v2_execution_disabled"));
