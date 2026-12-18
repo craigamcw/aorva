@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::Error;
 
+pub mod rr;
+
 const TOKEN_PREFIX: &str = "aorva1.";
 
 fn b64u(data: &[u8]) -> String {
@@ -212,8 +214,12 @@ pub fn verify_start_token_full(
     operator_vk
         .verify(&payload_bytes, &sig)
         .map_err(|_| Error::Invalid)?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&payload_bytes).map_err(|_| Error::Invalid)?;
+    let payload = parse_start_token_payload(&payload_bytes)?;
+    Ok((payload, payload_bytes))
+}
+
+fn parse_start_token_payload(bytes: &[u8]) -> Result<StartTokenPayload, Error> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
     let s = |k: &str| -> Result<String, Error> {
         v.get(k)
             .and_then(|x| x.as_str())
@@ -222,26 +228,31 @@ pub fn verify_start_token_full(
     };
     let n =
         |k: &str| -> Result<u64, Error> { v.get(k).and_then(|x| x.as_u64()).ok_or(Error::Invalid) };
-    Ok((
-        StartTokenPayload {
-            job: s("job")?,
-            config_digest: s("config_digest")?,
-            cap_e: n("cap_e")?,
-            cap_d: n("cap_d")?,
-            policy: s("policy")?,
-            worker_key: s("worker_key")?,
-            iat: n("iat")?,
-            exp: n("exp")?,
-            auth_id: s("auth_id")?,
-        },
-        payload_bytes,
-    ))
+    Ok(StartTokenPayload {
+        job: s("job")?,
+        config_digest: s("config_digest")?,
+        cap_e: n("cap_e")?,
+        cap_d: n("cap_d")?,
+        policy: s("policy")?,
+        worker_key: s("worker_key")?,
+        iat: n("iat")?,
+        exp: n("exp")?,
+        auth_id: s("auth_id")?,
+    })
 }
 
 /// Parse an evidence bundle from canonical JSON bytes (used by the store after
 /// the worker signature is verified over exactly these bytes).
 pub fn parse_evidence(bytes: &[u8]) -> Result<Evidence, Error> {
     let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    // A versioned report or the pinned RR profile must never fall through to
+    // the legacy training parser, even if all legacy fields are also present.
+    if v.get("version").is_some()
+        || v.get("mechanism").is_some()
+        || v.get("config_digest").and_then(|x| x.as_str()) == Some(rr::PROFILE_DIGEST)
+    {
+        return Err(Error::UnsupportedEvidenceProtocol);
+    }
     let s = |k: &str| -> Result<String, Error> {
         v.get(k)
             .and_then(|x| x.as_str())

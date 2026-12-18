@@ -34,6 +34,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from opacus.accountants import RDPAccountant
 
 
+RR_PROFILE_DIGEST = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a"
+
+
 def ed25519_verify(pubkey_hex: str, message: bytes, sig_hex: str) -> bool:
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
     try:
@@ -163,6 +166,19 @@ def main() -> int:
         ok = check(ev == bundle["evidence"], "3 bundle evidence object equals the authenticated record") and ok
     digest = hashlib.sha256(canonical).hexdigest()
     ok = check(digest == bundle["evidence_digest_hex"], "3 evidence digest over authenticated bytes") and ok
+
+    # This verifier implements only the legacy training evidence contract.
+    # Never mint a v1 receipt for a versioned report or the pinned RR profile,
+    # even when all of the legacy accountant fields are also present.
+    if (
+        "version" in ev
+        or "mechanism" in ev
+        or ev.get("config_digest") == RR_PROFILE_DIGEST
+        or payload.get("config_digest") == RR_PROFILE_DIGEST
+    ):
+        print("FAIL  legacy evidence protocol: versioned or RR-profile report refused")
+        print("VERDICT: FAIL")
+        return 1
 
     # 4. signed token claims against the authenticated evidence.
     claims = (

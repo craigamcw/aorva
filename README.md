@@ -38,6 +38,18 @@ The repository's [research evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) re
 
 These are recorded repository results, not newly executed tests or independent certification. See the evidence matrix for the relevant commits, assumptions and reproducibility instructions.
 
+### Fixed randomised-response research profile
+
+The [RR reference mechanism](examples/randomised-response/README.md) has
+finite-model and Rust interoperability evidence (main `43eeec0`,
+[CI #109](https://github.com/craigamcw/aorva/actions/runs/50277525303)).
+Its pinned database profile requires at least 1098612289 epsilon units
+(10^-9 each) and zero delta; RR execution remains disabled. The offline
+v2 evidence verifier and legacy-protocol refusals are a precursor to
+authoritative settlement, not a mechanism execution, disclosure or receipt
+API. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md) distinguishes
+historical tested results from this new contract.
+
 ## Privacy guarantees and limitations
 
 AORVA implements and tests privacy-related protocol invariants under explicitly documented trust assumptions.

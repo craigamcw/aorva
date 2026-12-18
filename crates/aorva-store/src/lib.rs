@@ -88,6 +88,8 @@ pub enum Error {
     /// parsing and validation rules; never interpreted under version-1
     /// semantics.
     UnsupportedProtocol,
+    /// A versioned or RR-profile report was submitted to legacy evidence parsing.
+    UnsupportedEvidenceProtocol,
     Db(String),
 }
 
@@ -102,6 +104,7 @@ impl std::fmt::Display for Error {
             Error::NotConfigured => write!(f, "operator verification key not configured"),
             Error::Expired => write!(f, "start token expired"),
             Error::UnsupportedProtocol => write!(f, "unsupported receipt protocol version"),
+            Error::UnsupportedEvidenceProtocol => write!(f, "unsupported legacy evidence protocol"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
