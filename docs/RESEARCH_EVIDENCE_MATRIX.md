@@ -55,6 +55,23 @@ formal refinement:
 | Performance: an observational measurement of the protected protocol around real training | The full lifecycle (reserve, authorise, training, reconcile, receipt, ledger, acceptance, registration, publication) measured against identical training alone | Raw observation labels + clean-tree provenance assertion in every research run | CURRENT committed artifact (the review-23 research generation, at 076ee9a): warm-median baseline 0.2187 s vs complete protected 8.1441 s (37.2357x); excluding the ENTIRE independent verification subprocess (7.4018 s) 3.2814x. Historical generations recorded different multipliers (e.g. 25.22x in the review-22 generation) — THREE warm pairs, EXPLORATORY only, not generalisable to larger models (see the paper's limitations) | A shared-use development laptop (everyday workloads alongside) with PostgreSQL reached through a tunnel: FEASIBILITY measurements. Run-to-run differences are observational, not demonstrated regressions and not a stable capacity figure; the verifier subprocess cost includes a cold python/torch import (~7 s measured) |
 | Concurrency correctness | The authoritative boundary serialises writers; the model abstracts concurrent transitions | `concurrent_reservations_never_overspend`, `concurrent_receipts_cannot_supersede_decisions` | Sustained windows: 4.34/14.88/19.06 settled workloads per second at 1/4/16 clients with reported spread (the exact committed artifact figures at 076ee9a; an earlier matrix row carried stale 4.69/14.61/18.99, corrected in review 30) | Environmental variation (shared laptop, tunnel, background load) is a PLAUSIBLE contributor to run-to-run differences (recorded across runs); no controlled regression experiment has been run |
 
+## G1: fixed RR profile (issue #13)
+
+These rows supplement the historical review-22/30 evidence above. Main
+`43eeec0` was validated by [run #109](https://github.com/craigamcw/aorva/actions/runs/50277525303):
+all five jobs succeeded, with 15 Python RR conformance tests, two Rust RR
+vector tests and 63 store integration tests (including the three RR
+reservation/execution-gate controls). The opt-in comparative harness was
+compiled and its synthetic oracle/runner self-tests ran; no new live
+comparative campaign is claimed.
+
+| Claim / candidate control | Source and regression evidence | Claim boundary |
+| --- | --- | --- |
+| Ideal single-draw RR bound ln(3), conservatively quantised to 1098612289 epsilon units; zero delta | Exact finite probabilities and rational bound in `examples/randomised-response`; CI #109 | Independent uniform bits; complete transcript consists only of the randomised output and public metadata; no deployment/entropy validation |
+| Pinned profile reservation floor and disabled RR execution | Immutable migration 034 and the three named RR gate / restricted-role / populated-upgrade tests in CI #109 | Unknown config digests retain legacy semantics; no RR execution or settlement |
+| Candidate offline v2 authenticated claim consistency and legacy refusal | `signing::rr::verify`; Rust signed fixture and re-signed negative cases; legacy Rust parser and Python receipt verifier downgrade controls | Verify the exact two signed byte strings with trusted operator key and current time; fixed profile, version, job, auth, policy, token digest and bound. No database writes, receipt, artifact-byte validation or execution provenance. Test execution for this candidate is recorded in its PR/issue, not inferred from CI #109. |
+| Future authoritative RR settlement and publication | Outstanding: mechanism-aware definer, immutable versioned evidence persistence, legacy SQL bypass prevention, lock order, fresh/populated upgrade, concurrency, retries, revocation and controlled artifact publication tests | Must remain disabled until validated; conditional composition and transcript leakage assessment remain outstanding |
+
 ## What the matrix does NOT claim
 
 - No claim of execution provenance: Aorva evidence authenticates WHAT the

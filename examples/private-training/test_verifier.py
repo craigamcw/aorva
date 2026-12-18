@@ -13,14 +13,20 @@ import subprocess
 import sys
 import tempfile
 import time
+from decimal import Decimal, ROUND_CEILING
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from verify_evidence import recompute_epsilon
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def b64d_for_test(data: str) -> bytes:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
 def make_bundle(operator: Ed25519PrivateKey, worker: Ed25519PrivateKey):
@@ -102,12 +108,14 @@ def serde_canonical(obj) -> str:
     raise TypeError(repr(type(obj)))
 
 
-def run_verifier(bundle, *extra_args):
+def run_verifier(bundle, *extra_args, receipt_key=None):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(bundle, f)
         path = f.name
     try:
         env = {k: v for k, v in os.environ.items() if k != "AORVA_OPERATOR_VK_HEX"}
+        if receipt_key is not None:
+            env["AORVA_VERIFIER_SK_HEX"] = receipt_key
         return subprocess.run(
             [sys.executable, os.path.join(HERE, "verify_evidence.py"), path, *extra_args],
             capture_output=True, text=True, env=env,
@@ -237,6 +245,63 @@ def main() -> int:
     a9b = r.returncode != 0 and "FAIL  6" in r.stdout
     print(("PASS" if a9b else "FAIL"), "A9 audit refuses timezone-less timestamps")
     ok &= a9b
+
+    # A10: first demonstrate that a correctly signed legacy-shaped bundle
+    # can produce a receipt. Then change only the protocol/profile and re-sign
+    # with the same trusted keys. A failure unrelated to protocol refusal
+    # (including a missing receipt key) is not a successful negative control.
+    rr_profile = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a"
+    base = make_bundle(honest_op, worker)
+    base_token = json.loads(b64d_for_test(base["token"].split(".")[1]))
+    eps = recompute_epsilon(1.5, 0.01, 1, 1e-6)
+    fixed = int((Decimal(repr(eps)) * Decimal(1000000000)).to_integral_value(rounding=ROUND_CEILING))
+    base["evidence"].update(
+        noise_multiplier="1.5", sample_rate="0.01", steps=1,
+        epsilon_estimate=repr(eps), epsilon_fixed=fixed, delta_fixed=10**12,
+    )
+    base_token.update(cap_e=fixed, cap_d=10**12)
+    receipt_key = Ed25519PrivateKey.generate().private_bytes_raw().hex()
+    for tag, value in [
+        (None, None),
+        ("version", 2),
+        ("mechanism", "aorva-rr-001"),
+        ("config_digest", rr_profile),
+    ]:
+        tam = json.loads(json.dumps(base))
+        token = dict(base_token)
+        if tag is not None:
+            tam["evidence"][tag] = value
+        if tag == "config_digest":
+            token["config_digest"] = rr_profile
+        token_bytes = serde_canonical(token).encode()
+        tam["token"] = f"aorva1.{b64u(token_bytes)}.{b64u(honest_op.sign(token_bytes))}"
+        canonical = serde_canonical(tam["evidence"]).encode()
+        tam["canonical_b64"]["b64"] = b64u(canonical)
+        tam["worker_sig_hex"] = worker.sign(canonical).hex()
+        tam["evidence_digest_hex"] = hashlib.sha256(canonical).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_path = os.path.join(tmp, "receipt.json")
+            r = run_verifier(
+                tam, "--operator-key", honest_op.public_key().public_bytes_raw().hex(),
+                "--emit-receipt", receipt_path, receipt_key=receipt_key,
+            )
+            if tag is None:
+                a10 = r.returncode == 0 and "VERDICT: PASS" in r.stdout and os.path.isfile(receipt_path)
+                if a10:
+                    with open(receipt_path) as f:
+                        receipt = json.load(f)["receipt"]
+                    a10 = receipt["version"] == 1 and receipt["evidence_digest"] == tam["evidence_digest_hex"]
+            else:
+                a10 = (
+                    r.returncode == 1
+                    and "PASS  1 operator signature" in r.stdout
+                    and "PASS  3 worker signature" in r.stdout
+                    and "PASS  3 evidence digest" in r.stdout
+                    and "FAIL  legacy evidence protocol: versioned or RR-profile report refused" in r.stdout
+                    and not os.path.exists(receipt_path)
+                )
+        print(("PASS" if a10 else "FAIL"), f"A10 legacy receipt control ({tag or 'baseline'})")
+        ok &= a10
 
     print("VERDICT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

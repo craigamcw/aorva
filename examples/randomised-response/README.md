@@ -28,23 +28,53 @@ uniform randomness and observation only of the randomised output. Timing,
 failure behaviour, predicate evaluation, metadata, execution provenance and
 complete mediation are not established. Do not use on sensitive data.
 
-No authoritative PostgreSQL integration, signed receipt or release permit is
-implemented here. The function is deliberately not a production release API.
-The existing accounting and publication boundaries are unchanged. Before
-integration, enforce the mechanism minimum reservation at start, dispatch by
-trusted configuration, retain authoritative transaction lock ordering, and
-validate restricted identities and fresh/upgrade installations. Resolve
-existing frozen-domain settlement semantics explicitly rather than changing
-them as a side effect. See specifications/PRIVACY_MODEL.md and
-docs/THREAT_MODEL.md.
+Migration 034 pins the profile digest and rejects reservations below the
+minimum epsilon or with nonzero delta; it deliberately prohibits RR execution.
+No authoritative RR settlement, signed receipt or release permit is
+implemented here. The function is not a production release API. Before
+enabling execution, dispatch by trusted configuration, retain authoritative
+transaction lock ordering, and validate restricted identities and fresh/
+populated upgrade installations. Resolve existing frozen-domain settlement
+semantics explicitly rather than changing them as a side effect. See
+specifications/PRIVACY_MODEL.md and docs/THREAT_MODEL.md.
 
 ## Continuous conformance and interoperability
 
-The proposed CI job `rr-conformance` runs the 15 finite-model tests and
-the Rust fixture tests. The version-2 vectors contain only synthetic public
-test values, including a deterministic fixture nonce (never use this nonce
-in real execution). The Rust tests exercise existing Ed25519 and SHA-256
-helpers, verify cross-language digests, and demonstrate that modified or
-foreign-signed evidence and RR evidence passed to the legacy parser are
-refused. They do not implement the RR verifier or authorise settlement.
-CI execution must be checked before claiming Rust validation.
+The CI job `rr-conformance` runs the 15 finite-model tests and Rust fixture
+tests. At main commit `43eeec0`, [CI run #109](https://github.com/craigamcw/aorva/actions/runs/50277525303)
+verified 15 Python and two Rust fixture tests, alongside the complete
+workspace and binding jobs. The version-2 vectors contain only synthetic
+public test values, including a deterministic fixture nonce (never use this
+nonce in real execution).
+
+## Offline v2 verification contract
+
+`aorva_store::signing::rr::verify` accepts detached signatures over the exact
+signed token payload and evidence JSON bytes. The operator verification key
+and current time MUST come from trusted context. The worker key is extracted
+from the signed token; a report cannot supply its own trust root. Both
+signatures use strict Ed25519 verification. Exact canonical re-rendering
+rejects additional or duplicate fields and alternate encodings.
+
+The fixed profile requires evidence version 2, mechanism `aorva-rr-001`, the
+pinned profile digest, exactly 1098612289 reported epsilon units and zero
+delta. The token must grant at least this epsilon (and zero delta), satisfy the
+existing live verification-time window, and bind the report's job,
+authorisation, policy and exact token-payload digest. Artifact digest syntax
+is checked, not the artifact bytes. A larger reservation may conservatively
+over-reserve; a different mechanism bound needs a different reviewed profile.
+
+The Rust tests include the committed interoperability fixture and correctly
+re-signed malformed, downgraded, under-budget and substituted claims with
+specific refusal reasons. The legacy Rust parser and Opacus receipt verifier
+refuse explicitly versioned evidence and the RR profile, including reports
+shaped like legacy training evidence. The Python regression checks that a
+valid legacy report can mint a receipt but the re-signed downgrade cases
+cannot. See the PR/issue CI record for the tested revision.
+
+This is a stateless authentication and claim-consistency check. It neither
+validates a live reservation nor proves execution, artifact contents, honest
+randomness, replay exclusion, full observable-transcript privacy or release
+eligibility. It does not change SQL or enable RR execution. Unknown legacy
+configuration digests are still legacy; this is not a global mechanism
+allowlist.
