@@ -303,6 +303,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         33,
         include_str!("../../../storage/migrations/033_service_identity_separation.sql"),
     ),
+    (
+        34,
+        include_str!("../../../storage/migrations/034_rr_profile_gate.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
