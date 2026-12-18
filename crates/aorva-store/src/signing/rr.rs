@@ -121,7 +121,8 @@ pub fn verify(
     operator_vk
         .verify_strict(token_bytes, &sig)
         .map_err(|_| VerificationError::TokenSignature)?;
-    let token = parse_start_token_payload(token_bytes).map_err(|_| VerificationError::TokenShape)?;
+    let token =
+        parse_start_token_payload(token_bytes).map_err(|_| VerificationError::TokenShape)?;
     if token_bytes != token_canonical(&token).as_bytes() {
         return Err(VerificationError::TokenCanonical);
     }

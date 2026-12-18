@@ -256,14 +256,26 @@ fn rr_v2_checks_resigned_profile_budget_and_bindings() {
         ("version", json!(1), Reject::Version),
         ("mechanism", json!("opacus-rdp"), Reject::Profile),
         ("config_digest", json!("a".repeat(64)), Reject::Profile),
-        ("epsilon_fixed", json!(rr::EPSILON_FIXED - 1), Reject::Budget),
-        ("epsilon_fixed", json!(rr::EPSILON_FIXED + 1), Reject::Budget),
+        (
+            "epsilon_fixed",
+            json!(rr::EPSILON_FIXED - 1),
+            Reject::Budget,
+        ),
+        (
+            "epsilon_fixed",
+            json!(rr::EPSILON_FIXED + 1),
+            Reject::Budget,
+        ),
         ("delta_fixed", json!(1), Reject::Budget),
         ("auth_id", json!("other-auth"), Reject::Binding),
         ("job", json!("other-job"), Reject::Binding),
         ("policy", json!("other-policy"), Reject::Binding),
         ("token_digest", json!("a".repeat(64)), Reject::Binding),
-        ("artifact_digest", json!("A".repeat(64)), Reject::ArtifactDigest),
+        (
+            "artifact_digest",
+            json!("A".repeat(64)),
+            Reject::ArtifactDigest,
+        ),
         ("artifact_digest", json!("abc"), Reject::ArtifactDigest),
     ] {
         let mut chain = Chain::new();
