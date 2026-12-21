@@ -982,9 +982,7 @@ impl Store {
         signature: &[u8],
         artifact: Option<&[u8]>,
     ) -> Result<AdmissionOutcome, Error> {
-        use signing::rr::receipt::{
-            verify_for_admission, ReceiptBundle, ReceiptTrust, SignedBytes,
-        };
+        use signing::rr::receipt::{admission, ReceiptBundle, ReceiptTrust, SignedBytes};
         let operator_key = self.operator_vk.as_ref().ok_or(Error::NotConfigured)?;
         let verifier_hex = self.verifier_vk.as_ref().ok_or(Error::NotConfigured)?;
         valid_digest(verifier_hex)?;
@@ -993,8 +991,11 @@ impl Store {
         // repeated by the locked SQL mutation, never by a second write path.
         let row = sqlx::query(
             "SELECT w.auth_id,w.policy,s.operator_vk,s.token_payload,s.token_signature, \
-             s.evidence_payload,s.evidence_signature, floor(extract(epoch FROM clock_timestamp()))::bigint AS epoch \
+             s.evidence_payload,s.evidence_signature,s.evidence_digest, \
+             floor(extract(epoch FROM a.happened_at))::bigint AS committed_at, \
+             floor(extract(epoch FROM clock_timestamp()))::bigint AS epoch \
              FROM public.rr_v2_settlement_evidence s JOIN public.workload w ON w.id=s.job_id \
+             JOIN public.accounting_event a ON a.seq=s.event_seq \
              WHERE s.job_id=$1 AND s.protocol_version=2",
         )
         .bind(job)
@@ -1015,33 +1016,48 @@ impl Store {
         let evidence: Vec<u8> = row.try_get("evidence_payload").map_err(map_db)?;
         let evidence_sig: Vec<u8> = row.try_get("evidence_signature").map_err(map_db)?;
         let now: i64 = row.try_get("epoch").map_err(map_db)?;
-        verify_for_admission(
-            &ReceiptTrust {
-                operator_key,
-                verifier_key: &verifier_key,
-                verifier_id,
-                job,
-                auth_id: &auth,
-                policy: &policy,
-                now: u64::try_from(now).map_err(|_| Error::Invalid)?,
+        let digest: String = row.try_get("evidence_digest").map_err(map_db)?;
+        let committed_at: i64 = row.try_get("committed_at").map_err(map_db)?;
+        let trust = ReceiptTrust {
+            operator_key,
+            verifier_key: &verifier_key,
+            verifier_id,
+            job,
+            auth_id: &auth,
+            policy: &policy,
+            now: u64::try_from(now).map_err(|_| Error::Invalid)?,
+        };
+        let settled = admission::Settlement {
+            evidence_digest: &digest,
+            committed_at: u64::try_from(committed_at).map_err(|_| Error::Invalid)?,
+        };
+        let bundle = ReceiptBundle {
+            token: SignedBytes {
+                bytes: &token,
+                signature: &token_sig,
             },
-            &ReceiptBundle {
-                token: SignedBytes {
-                    bytes: &token,
-                    signature: &token_sig,
-                },
-                evidence: SignedBytes {
-                    bytes: &evidence,
-                    signature: &evidence_sig,
-                },
-                receipt: SignedBytes {
-                    bytes: canonical,
-                    signature,
-                },
-                artifact: artifact.unwrap_or_default(),
+            evidence: SignedBytes {
+                bytes: &evidence,
+                signature: &evidence_sig,
             },
-        )
-        .map_err(Error::RrReceipt)?;
+            receipt: SignedBytes {
+                bytes: canonical,
+                signature,
+            },
+            artifact: artifact.unwrap_or_default(),
+        };
+        if canonical.starts_with(admission::ADVERSE_DOMAIN.as_bytes()) {
+            admission::check_adverse(
+                &trust,
+                &settled,
+                &bundle.token,
+                &bundle.evidence,
+                &bundle.receipt,
+            )
+            .map_err(Error::RrReceipt)?;
+        } else {
+            admission::check_pass(&trust, &settled, &bundle).map_err(Error::RrReceipt)?;
+        }
         let outcome: String = sqlx::query_scalar("SELECT public.admit_rr_v2_receipt($1,$2,$3,$4)")
             .bind(job)
             .bind(canonical)

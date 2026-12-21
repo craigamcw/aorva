@@ -4,6 +4,8 @@
 //! Success authenticates claims as of a verifier-asserted time. It is NOT
 //! receipt admission, proof of settlement, currency, or permission to release.
 
+pub mod admission;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 
@@ -117,24 +119,6 @@ pub fn verify_receipt(
     trust: &ReceiptTrust<'_>,
     bundle: &ReceiptBundle<'_>,
 ) -> Result<VerifiedReceipt, ReceiptError> {
-    verify_receipt_inner(trust, bundle, false)
-}
-
-/// Internal admission only. Adverse statements bind the authenticated
-/// settled report, but do not assert that artifact bytes are available or
-/// that the token is still live. They cannot produce a public pass credential.
-pub(crate) fn verify_for_admission(
-    trust: &ReceiptTrust<'_>,
-    bundle: &ReceiptBundle<'_>,
-) -> Result<(), ReceiptError> {
-    verify_receipt_inner(trust, bundle, true).map(|_| ())
-}
-
-fn verify_receipt_inner(
-    trust: &ReceiptTrust<'_>,
-    bundle: &ReceiptBundle<'_>,
-    allow_adverse: bool,
-) -> Result<VerifiedReceipt, ReceiptError> {
     let signature =
         Signature::from_slice(bundle.receipt.signature).map_err(|_| ReceiptError::Signature)?;
     trust
@@ -169,8 +153,7 @@ fn verify_receipt_inner(
     if n("epsilon_fixed")? != EPSILON_FIXED || n("delta_fixed")? != 0 {
         return Err(ReceiptError::Budget);
     }
-    let verdict = s("verdict")?;
-    if verdict != "pass" && !(allow_adverse && matches!(verdict, "fail" | "revoked")) {
+    if s("verdict")? != "pass" {
         return Err(ReceiptError::Verdict);
     }
     if trust.verifier_id.is_empty() || s("verifier_id")? != trust.verifier_id {
@@ -190,24 +173,13 @@ fn verify_receipt_inner(
     if verified_at > trust.now || verified_at > i64::MAX as u64 {
         return Err(ReceiptError::Time);
     }
-    // The adverse path re-authenticates the immutable token/report at
-    // issuance, not at the adverse statement's possibly post-expiry time.
-    // The issuance claim is only used to choose a verification epoch;
-    // verify() still authenticates the exact token before trusting it.
-    let chain_time = if verdict == "pass" {
-        verified_at
-    } else {
-        parse_start_token_payload(bundle.token.bytes)
-            .map_err(|_| ReceiptError::Chain(VerificationError::TokenShape))?
-            .iat
-    };
     let evidence = verify(
         trust.operator_key,
         bundle.token.bytes,
         bundle.token.signature,
         bundle.evidence.bytes,
         bundle.evidence.signature,
-        chain_time,
+        verified_at,
     )
     .map_err(ReceiptError::Chain)?;
     // The preceding verification authenticated these exact token bytes.
@@ -230,9 +202,7 @@ fn verify_receipt_inner(
     {
         return Err(ReceiptError::Binding);
     }
-    if verdict == "pass" {
-        verify_artifact(&evidence, bundle.artifact).map_err(ReceiptError::Chain)?;
-    }
+    verify_artifact(&evidence, bundle.artifact).map_err(ReceiptError::Chain)?;
 
     // Construct the only valid representation from authenticated claims and
     // trusted context. Exact comparison refuses extra/duplicate fields,
@@ -248,7 +218,7 @@ fn verify_receipt_inner(
         "mechanism": MECHANISM,
         "policy": evidence.policy,
         "token_digest": evidence.token_digest,
-        "verdict": verdict,
+        "verdict": "pass",
         "verified_at": verified_at,
         "verifier_id": trust.verifier_id,
         "version": RECEIPT_VERSION,
@@ -268,82 +238,4 @@ fn verify_receipt_inner(
         verified_at,
         audited_at: trust.now,
     })
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    #[test]
-    fn adverse_receipt_after_expiry_authenticates_without_artifact_but_is_not_a_pass() {
-        let chain: Value = serde_json::from_str(include_str!(
-            "../../../../../examples/randomised-response/canonical_vectors_v2.json"
-        ))
-        .unwrap();
-        let vector: Value = serde_json::from_str(include_str!(
-            "../../../../../examples/randomised-response/receipt_vectors_v2.json"
-        ))
-        .unwrap();
-        let operator = SigningKey::from_bytes(&[0x11; 32]).verifying_key();
-        let verifier = SigningKey::from_bytes(&[0x33; 32]);
-        let token = chain["token_ascii"].as_str().unwrap().as_bytes();
-        let evidence = chain["evidence_ascii"].as_str().unwrap().as_bytes();
-        let unhex = |value: &Value| {
-            let s = value.as_str().unwrap();
-            (0..s.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let token_sig = unhex(&chain["token_signature_hex"]);
-        let evidence_sig = unhex(&chain["evidence_signature_hex"]);
-        let mut claims: Value = serde_json::from_str(
-            vector["receipt_ascii"]
-                .as_str()
-                .unwrap()
-                .strip_prefix(RECEIPT_DOMAIN)
-                .unwrap(),
-        )
-        .unwrap();
-        claims["verdict"] = json!("revoked");
-        claims["verified_at"] = json!(30); // token exp=20, audit time=40
-        let key = verifier.verifying_key();
-        let trust = ReceiptTrust {
-            operator_key: &operator,
-            verifier_key: &key,
-            verifier_id: "vector-verifier",
-            job: "vector-job",
-            auth_id: "vector-auth",
-            policy: "vector-policy",
-            now: 40,
-        };
-        let check = |claims: &Value, expected| {
-            let bytes = format!("{RECEIPT_DOMAIN}{claims}");
-            let sig = verifier.sign(bytes.as_bytes()).to_bytes();
-            let bundle = ReceiptBundle {
-                token: SignedBytes {
-                    bytes: token,
-                    signature: &token_sig,
-                },
-                evidence: SignedBytes {
-                    bytes: evidence,
-                    signature: &evidence_sig,
-                },
-                receipt: SignedBytes {
-                    bytes: bytes.as_bytes(),
-                    signature: &sig,
-                },
-                artifact: &[],
-            };
-            assert_eq!(verify_for_admission(&trust, &bundle), expected);
-            assert_eq!(verify_receipt(&trust, &bundle), Err(ReceiptError::Verdict));
-        };
-        check(&claims, Ok(()));
-        claims["verified_at"] = json!(9);
-        check(&claims, Err(ReceiptError::Time));
-        claims["verified_at"] = json!(30);
-        claims["artifact_digest"] = json!("a".repeat(64));
-        check(&claims, Err(ReceiptError::Binding));
-    }
 }

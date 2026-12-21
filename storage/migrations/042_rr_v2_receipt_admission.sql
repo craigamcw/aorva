@@ -21,6 +21,8 @@ DECLARE
   v_settlement public.rr_v2_settlement_evidence%ROWTYPE;
   v_event public.accounting_event%ROWTYPE;
   v_claim jsonb;
+  v_expected jsonb;
+  v_prefix text;
   v_token jsonb;
   rr_profile CONSTANT text := 'a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a';
 BEGIN
@@ -108,30 +110,37 @@ BEGIN
        OR v_event.reported_d IS DISTINCT FROM 0::numeric THEN
       RAISE EXCEPTION 'RR receipt does not match committed event';
     END IF;
+    v_prefix := CASE WHEN p_verdict = 'pass' THEN 'AORVA-RR-RECEIPT-v2'
+      ELSE 'AORVA-RR-ADVERSE-v2' END || chr(10);
     IF p_eps IS DISTINCT FROM 1098612289::numeric OR p_delta IS DISTINCT FROM 0::numeric
        OR p_accountant IS DISTINCT FROM 'aorva-rr-001'
        OR w.d IS DISTINCT FROM 0::numeric
        OR w.artifact_digest IS NULL OR w.artifact_digest !~ '^[0-9a-f]{64}$'
-       OR left(p_receipt_canonical, length('AORVA-RR-RECEIPT-v2' || chr(10)))
-            IS DISTINCT FROM 'AORVA-RR-RECEIPT-v2' || chr(10)
+       OR left(p_receipt_canonical, length(v_prefix)) IS DISTINCT FROM v_prefix
        OR p_receipt_hash IS DISTINCT FROM encode(sha256(convert_to(p_receipt_canonical,'UTF8')), 'hex') THEN
       RAISE EXCEPTION 'RR receipt claims differ from pinned settlement';
     END IF;
-    v_claim := substring(p_receipt_canonical FROM length('AORVA-RR-RECEIPT-v2' || chr(10)) + 1)::jsonb;
-    IF v_claim IS DISTINCT FROM jsonb_build_object(
+    v_claim := substring(p_receipt_canonical FROM length(v_prefix) + 1)::jsonb;
+    v_expected := jsonb_build_object(
        'artifact_digest', w.artifact_digest, 'auth_id', w.auth_id,
        'config_digest', rr_profile, 'delta_fixed', 0, 'epsilon_fixed', 1098612289,
        'evidence_digest', v_settlement.evidence_digest, 'job', w.id,
        'mechanism', 'aorva-rr-001', 'policy', w.policy, 'token_digest', w.token_digest,
        'verdict', p_verdict, 'verified_at', p_verified_at,
-       'verifier_id', p_verifier, 'version', 2) THEN
+       'verifier_id', p_verifier, 'version', 2);
+    IF p_verdict <> 'pass' THEN
+      v_expected := v_expected || jsonb_build_object('committed_at', floor(extract(epoch FROM v_event.happened_at))::bigint);
+    END IF;
+    IF v_claim IS DISTINCT FROM v_expected THEN
       RAISE EXCEPTION 'RR receipt claims differ from pinned settlement';
     END IF;
     v_token := convert_from(v_settlement.token_payload,'UTF8')::jsonb;
-    IF p_verified_at < floor(extract(epoch FROM v_event.happened_at))
+    IF floor(extract(epoch FROM v_event.happened_at)) < (v_token->>'iat')::numeric
+       OR p_verified_at < floor(extract(epoch FROM v_event.happened_at))
        OR p_verified_at > floor(extract(epoch FROM clock_timestamp()))
        OR p_verified_at < (v_token->>'iat')::numeric
-       OR (p_verdict = 'pass' AND p_verified_at >= (v_token->>'exp')::numeric) THEN
+       OR (p_verdict = 'pass' AND (p_verified_at >= (v_token->>'exp')::numeric
+            OR floor(extract(epoch FROM clock_timestamp())) >= (v_token->>'exp')::numeric)) THEN
       RAISE EXCEPTION 'RR receipt outside authoritative time window';
     END IF;
   END IF;
@@ -225,7 +234,7 @@ CREATE FUNCTION public.admit_rr_v2_receipt(
   p_job text, p_receipt bytea, p_sig bytea, p_verifier_vk text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE dom public.privacy_domain%ROWTYPE; v jsonb; canonical text; recovery text;
+DECLARE dom public.privacy_domain%ROWTYPE; v jsonb; canonical text; recovery text; prefix text;
 BEGIN
   PERFORM pg_advisory_xact_lock(618970019642690137);
   SELECT state INTO recovery FROM public.ledger_recovery_state WHERE id=1;
@@ -240,11 +249,18 @@ BEGIN
     RAISE EXCEPTION 'invalid RR receipt envelope';
   END IF;
   canonical := convert_from(p_receipt, 'UTF8');
-  IF left(canonical, length('AORVA-RR-RECEIPT-v2' || chr(10)))
-       IS DISTINCT FROM 'AORVA-RR-RECEIPT-v2' || chr(10) THEN
+  IF left(canonical, length('AORVA-RR-RECEIPT-v2' || chr(10))) = 'AORVA-RR-RECEIPT-v2' || chr(10) THEN
+    prefix := 'AORVA-RR-RECEIPT-v2' || chr(10);
+  ELSIF left(canonical, length('AORVA-RR-ADVERSE-v2' || chr(10))) = 'AORVA-RR-ADVERSE-v2' || chr(10) THEN
+    prefix := 'AORVA-RR-ADVERSE-v2' || chr(10);
+  ELSE
     RAISE EXCEPTION 'invalid RR receipt domain';
   END IF;
-  v := substring(canonical FROM length('AORVA-RR-RECEIPT-v2' || chr(10)) + 1)::jsonb;
+  v := substring(canonical FROM length(prefix) + 1)::jsonb;
+  IF (prefix = 'AORVA-RR-RECEIPT-v2' || chr(10) AND v->>'verdict' IS DISTINCT FROM 'pass')
+     OR (prefix = 'AORVA-RR-ADVERSE-v2' || chr(10) AND (v->>'verdict' IS NULL OR v->>'verdict' NOT IN ('fail','revoked'))) THEN
+    RAISE EXCEPTION 'RR receipt domain/verdict mismatch';
+  END IF;
   IF v->>'job' IS DISTINCT FROM p_job
      OR v->'version' IS DISTINCT FROM '2'::jsonb
      OR v->>'verdict' IS NULL
@@ -314,8 +330,11 @@ BEGIN
     RAISE EXCEPTION 'unsupported receipt protocol version for ledger commitment';
   END IF;
   IF rec.protocol_version = 2 AND (
-    left(rec.receipt_canonical, length('AORVA-RR-RECEIPT-v2' || chr(10)))
-      IS DISTINCT FROM 'AORVA-RR-RECEIPT-v2' || chr(10)
+    (rec.verdict = 'pass' AND left(rec.receipt_canonical, length('AORVA-RR-RECEIPT-v2' || chr(10)))
+      IS DISTINCT FROM 'AORVA-RR-RECEIPT-v2' || chr(10))
+    OR (rec.verdict IN ('fail','revoked') AND left(rec.receipt_canonical, length('AORVA-RR-ADVERSE-v2' || chr(10)))
+      IS DISTINCT FROM 'AORVA-RR-ADVERSE-v2' || chr(10))
+    OR rec.verdict NOT IN ('pass','fail','revoked')
     OR rec.receipt_hash IS DISTINCT FROM encode(sha256(convert_to(rec.receipt_canonical,'UTF8')), 'hex')
     OR NOT EXISTS (
       SELECT 1 FROM public.rr_v2_settlement_evidence s JOIN public.workload w ON w.id=s.job_id

@@ -170,18 +170,19 @@ The trusted verifier calls `Store::record_rr_receipt` with the expected job
 and verifier ID from trusted service context, detached signature and exact
 signed receipt bytes. The service reads the persisted 041 chain, checks its
 operator against configured trust root, re-authenticates it and the receipt,
-then calls the sole restricted RR definer. Passing statements require the
-exact artifact envelope; fail/revoked statements have the same fields and
-canonical domain but do not attest artifact availability and require no
-artifact bytes. They re-authenticate the signed chain at token issuance, so
+uses the merged #24 pass/adverse preflight, then calls the sole restricted RR definer. Passing statements require the
+exact artifact envelope; fail/revoked statements use the distinct signed
+`AORVA-RR-ADVERSE-v2` domain and add the authoritative numeric `committed_at`
+epoch. They do not attest artifact availability and require no artifact bytes. They re-authenticate the signed chain at token issuance, so
 an adverse statement can arrive after expiry. The public offline passing
 auditor still refuses adverse statements.
 
 Admission policy: the signed verification epoch must be no earlier than
 the committed event's epoch (floor to seconds) or the signed token issuance,
 and no later than the current database epoch. Pass must be strictly before
-token expiry; historical passes can be submitted after expiry if their
-signed time was in this window. Adverse statements have no expiry cutoff.
+token expiry, including at submission against the database clock. Historical
+passes remain offline-auditable after expiry, but cannot be newly admitted.
+Adverse statements have no expiry cutoff.
 These are signer-asserted times, not independent witnesses. SQL revalidates
 profile, full pinned claim and immutable token/evidence/event/artifact
 binding; it derives the receipt hash from the exact bytes. As in 041/legacy,

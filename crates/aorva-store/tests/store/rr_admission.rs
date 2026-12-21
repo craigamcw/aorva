@@ -17,7 +17,12 @@ fn receipt(chain: &RrChain, verdict: &str, epoch: u64) -> Value {
 }
 
 fn signed(v: &Value, verifier: &SigningKey) -> (Vec<u8>, [u8; 64]) {
-    let bytes = format!("{}{v}", rr::receipt::RECEIPT_DOMAIN).into_bytes();
+    let domain = if v["verdict"] == "pass" {
+        rr::receipt::RECEIPT_DOMAIN
+    } else {
+        rr::receipt::admission::ADVERSE_DOMAIN
+    };
+    let bytes = format!("{domain}{v}").into_bytes();
     let sig = verifier.sign(&bytes).to_bytes();
     (bytes, sig)
 }
@@ -432,7 +437,27 @@ async fn exercise(admin: &str, upgrade: bool) {
         matches!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,Some(&chain.artifact)).await,
         Err(Error::Db(ref msg)) if msg == "stale receipt rejected: monotonic verification time required")
     );
-    let (stale, stale_sig) = signed(&receipt(&chain, "fail", epoch), &verifier);
+    let mut failure = receipt(&chain, "fail", epoch);
+    failure["committed_at"] = json!(epoch);
+    let mut wrong_epoch = failure.clone();
+    wrong_epoch["committed_at"] = json!(epoch + 1);
+    let (wrong_epoch, wrong_epoch_sig) = signed(&wrong_epoch, &verifier);
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &wrong_epoch, &wrong_epoch_sig, key)
+            .await
+            .unwrap_err(),
+        "RR receipt claims differ from pinned settlement",
+    );
+    let wrong_domain = format!("{}{failure}", rr::receipt::RECEIPT_DOMAIN).into_bytes();
+    let wrong_domain_sig = verifier.sign(&wrong_domain).to_bytes();
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &wrong_domain, &wrong_domain_sig, key)
+            .await
+            .unwrap_err(),
+        "RR receipt domain/verdict mismatch",
+    );
+    assert_eq!(counts(&s).await, (1, 0, 0, 1));
+    let (stale, stale_sig) = signed(&failure, &verifier);
     assert_eq!(
         verify
             .record_rr_receipt("rr", "test-verifier", &stale, &stale_sig, None)
@@ -448,7 +473,9 @@ async fn exercise(admin: &str, upgrade: bool) {
         AdmissionOutcome::RetainedDuplicate
     );
     assert_eq!(counts(&s).await, (1, 1, 0, 1));
-    let (revoked, revoked_sig) = signed(&receipt(&chain, "revoked", later), &verifier);
+    let mut revocation = receipt(&chain, "revoked", later);
+    revocation["committed_at"] = json!(epoch);
+    let (revoked, revoked_sig) = signed(&revocation, &verifier);
     assert_eq!(
         verify
             .record_rr_receipt("rr", "test-verifier", &revoked, &revoked_sig, None)
