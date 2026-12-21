@@ -92,6 +92,8 @@ pub enum Error {
     UnsupportedEvidenceProtocol,
     /// Specific refusal from the RR signed-evidence/artifact boundary.
     RrVerification(signing::rr::VerificationError),
+    /// Specific refusal from RR v2 receipt authentication.
+    RrReceipt(signing::rr::receipt::ReceiptError),
     Db(String),
 }
 
@@ -108,6 +110,7 @@ impl std::fmt::Display for Error {
             Error::UnsupportedProtocol => write!(f, "unsupported receipt protocol version"),
             Error::UnsupportedEvidenceProtocol => write!(f, "unsupported legacy evidence protocol"),
             Error::RrVerification(reason) => write!(f, "RR verification refused: {reason:?}"),
+            Error::RrReceipt(reason) => write!(f, "RR receipt refused: {reason:?}"),
             Error::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -372,6 +375,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         41,
         include_str!("../../../storage/migrations/041_rr_v2_settlement.sql"),
+    ),
+    (
+        42,
+        include_str!("../../../storage/migrations/042_rr_v2_receipt_admission.sql"),
     ),
 ];
 
@@ -960,6 +967,106 @@ impl Store {
                 .await
                 .map_err(map_db)?;
         parse_state(&state)
+    }
+
+    /// Authenticate a version-2 statement against the authoritative 041
+    /// evidence; the service supplies the verifier ID from trusted config,
+    /// never from the request. A passing statement requires artifact bytes.
+    /// Failure/revocation binds the same frame without requiring an artifact.
+    /// This creates no release credential. All writes go through one definer.
+    pub async fn record_rr_receipt(
+        &self,
+        job: &str,
+        verifier_id: &str,
+        canonical: &[u8],
+        signature: &[u8],
+        artifact: Option<&[u8]>,
+    ) -> Result<AdmissionOutcome, Error> {
+        use signing::rr::receipt::{admission, ReceiptBundle, ReceiptTrust, SignedBytes};
+        let operator_key = self.operator_vk.as_ref().ok_or(Error::NotConfigured)?;
+        let verifier_hex = self.verifier_vk.as_ref().ok_or(Error::NotConfigured)?;
+        valid_digest(verifier_hex)?;
+        let verifier_key = signing::vk_from_hex(verifier_hex)?;
+        // Classification only: all immutable identity/chronology checks are
+        // repeated by the locked SQL mutation, never by a second write path.
+        let row = sqlx::query(
+            "SELECT w.auth_id,w.policy,s.operator_vk,s.token_payload,s.token_signature, \
+             s.evidence_payload,s.evidence_signature,s.evidence_digest, \
+             floor(extract(epoch FROM a.happened_at))::bigint AS committed_at, \
+             floor(extract(epoch FROM clock_timestamp()))::bigint AS epoch \
+             FROM public.rr_v2_settlement_evidence s JOIN public.workload w ON w.id=s.job_id \
+             JOIN public.accounting_event a ON a.seq=s.event_seq \
+             WHERE s.job_id=$1 AND s.protocol_version=2",
+        )
+        .bind(job)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db)?
+        .ok_or_else(|| Error::Db("RR receipt requires versioned settlement".into()))?;
+        let operator: String = row.try_get("operator_vk").map_err(map_db)?;
+        if operator != signing::vk_hex(operator_key) {
+            return Err(Error::RrReceipt(
+                signing::rr::receipt::ReceiptError::Binding,
+            ));
+        }
+        let auth: String = row.try_get("auth_id").map_err(map_db)?;
+        let policy: String = row.try_get("policy").map_err(map_db)?;
+        let token: Vec<u8> = row.try_get("token_payload").map_err(map_db)?;
+        let token_sig: Vec<u8> = row.try_get("token_signature").map_err(map_db)?;
+        let evidence: Vec<u8> = row.try_get("evidence_payload").map_err(map_db)?;
+        let evidence_sig: Vec<u8> = row.try_get("evidence_signature").map_err(map_db)?;
+        let now: i64 = row.try_get("epoch").map_err(map_db)?;
+        let digest: String = row.try_get("evidence_digest").map_err(map_db)?;
+        let committed_at: i64 = row.try_get("committed_at").map_err(map_db)?;
+        let trust = ReceiptTrust {
+            operator_key,
+            verifier_key: &verifier_key,
+            verifier_id,
+            job,
+            auth_id: &auth,
+            policy: &policy,
+            now: u64::try_from(now).map_err(|_| Error::Invalid)?,
+        };
+        let settled = admission::Settlement {
+            evidence_digest: &digest,
+            committed_at: u64::try_from(committed_at).map_err(|_| Error::Invalid)?,
+        };
+        let bundle = ReceiptBundle {
+            token: SignedBytes {
+                bytes: &token,
+                signature: &token_sig,
+            },
+            evidence: SignedBytes {
+                bytes: &evidence,
+                signature: &evidence_sig,
+            },
+            receipt: SignedBytes {
+                bytes: canonical,
+                signature,
+            },
+            artifact: artifact.unwrap_or_default(),
+        };
+        if canonical.starts_with(admission::ADVERSE_DOMAIN.as_bytes()) {
+            admission::check_adverse(
+                &trust,
+                &settled,
+                &bundle.token,
+                &bundle.evidence,
+                &bundle.receipt,
+            )
+            .map_err(Error::RrReceipt)?;
+        } else {
+            admission::check_pass(&trust, &settled, &bundle).map_err(Error::RrReceipt)?;
+        }
+        let outcome: String = sqlx::query_scalar("SELECT public.admit_rr_v2_receipt($1,$2,$3,$4)")
+            .bind(job)
+            .bind(canonical)
+            .bind(signature)
+            .bind(verifier_hex)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db)?;
+        admission_outcome(&outcome)
     }
 
     /// Record an authenticated receipt envelope produced by the independent

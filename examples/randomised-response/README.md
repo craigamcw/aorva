@@ -146,8 +146,9 @@ strict checkpoint authentication and the existing Merkle inclusion verifier.
 The checkpoint must not predate verification or be after the audit clock.
 Proof of inclusion at a particular signed checkpoint is not proof of current
 receipt validity, external witnessing, global log consistency, receipt-to-ledger
-completeness, settlement, provenance, or release. The database still accepts
-only its existing legacy receipt/append protocol, and RR remains gated.
+completeness, settlement, provenance, or release. At this offline milestone the database accepted only the legacy protocol.
+Migration 042 below adds restricted RR admission and append; execution and
+release remain gated.
 
 The synthetic `receipt_vectors_v2.json` fixture is generated independently
 in Python (`python generate_receipt_vectors.py`, optional cryptography package).
@@ -157,3 +158,50 @@ correctly re-signed malformed, substituted, downgraded and time-invalid
 receipts and genuine inclusion proofs for wrong events must refuse with the
 specific boundary reason. No fixture is a live acceptance record. Test run
 results are recorded on the PR/issue, not assumed from this description.
+
+## Authoritative v2 receipt admission and ledger delivery (migration 042)
+
+The execution-disabled CHECK (034) and unconditional RR release refusal
+(041) are unchanged. In an ordinary installation there is no running or
+committed RR frame. Only the harness provisions a synthetic committed
+frame in a disposable database to exercise the new boundary.
+
+The trusted verifier calls `Store::record_rr_receipt` with the expected job
+and verifier ID from trusted service context, detached signature and exact
+signed receipt bytes. The service reads the persisted 041 chain, checks its
+operator against configured trust root, re-authenticates it and the receipt,
+uses the merged #24 pass/adverse preflight, then calls the sole restricted RR definer. Passing statements require the
+exact artifact envelope; fail/revoked statements use the distinct signed
+`AORVA-RR-ADVERSE-v2` domain and add the authoritative numeric `committed_at`
+epoch. They do not attest artifact availability and require no artifact bytes. They re-authenticate the signed chain at token issuance, so
+an adverse statement can arrive after expiry. The public offline passing
+auditor still refuses adverse statements.
+
+Admission policy: the signed verification epoch must be no earlier than
+the committed event's epoch (floor to seconds) or the signed token issuance,
+and no later than the current database epoch. Pass must be strictly before
+token expiry, including at submission against the database clock. Historical
+passes remain offline-auditable after expiry, but cannot be newly admitted.
+Adverse statements have no expiry cutoff.
+These are signer-asserted times, not independent witnesses. SQL revalidates
+profile, full pinned claim and immutable token/evidence/event/artifact
+binding; it derives the receipt hash from the exact bytes. As in 041/legacy,
+SQL does not independently verify Ed25519 or canonical byte rendering or
+artifact bytes: the verifier service and its restricted credentials are TCB.
+
+Admission and stale adverse retention use the same owner-only decision
+core as legacy receipt ingestion; the legacy entry cannot select v2. Replay,
+strict monotonic time, same-epoch adverse precedence and append-only stale
+journal semantics are retained. Accepted receipts enter the existing
+durable outbox atomically; retained adverse objections are journal entries,
+not accepted-receipt ledger obligations. The existing designation and
+append definers explicitly recognize v2 persisted RR frames, without
+changing event/checkpoint v1 bytes or legacy history. Runtime roles cannot
+write the core or tables directly. The ledger commits receipt existence,
+not currency or release; inclusion of a genuine pass cannot enable RR
+publication. No production start, incident recovery or end-to-end DP claim.
+
+Fresh and populated-v41 harness tests exercise the actual restricted
+identities, receipt/journal/outbox/event post-state, concurrent admission
+and append, exact refusal reasons and mixed-tree verification. CI evidence
+is recorded on the issue/PR.
