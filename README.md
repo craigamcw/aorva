@@ -53,7 +53,9 @@ auditor adds an explicitly scoped signed-claim verification contract without
 enabling database receipt admission, append or publication. Rust also checks passing receipts against an expected settlement and authenticates
 signed failures and revocations without artifact access. Migration 042 supplies the authoritative settlement and database clock,
 restricts admission to the versioned frame and reuses the existing receipt,
-journal, outbox and ledger append authority. RR execution and release remain disabled.
+journal, outbox and ledger append authority. The database rechecks expiry for passing receipts after acquiring the publication
+and receipt locks. Signed revocations can still arrive after expiry.
+RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
 not provenance or end-to-end differential privacy.
