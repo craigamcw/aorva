@@ -953,7 +953,6 @@ async fn rr_start_revocation_populated_v43() {
     }
 }
 
-
 // Issue 13: a real legacy permit survives a populated-v44 upgrade, but a
 // synthetic RR uncertainty must close the shared domain before egress.
 async fn exercise_rr_incident(admin: &str, upgrade: bool) {
@@ -993,9 +992,18 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
     let digest = signing::digest_hex(artifact);
     s.designate_ledger("incident").await.unwrap();
     s.reserve("legacy", CFG_A, RES_E, RES_D).await.unwrap();
-    chain_reconcile(&s, operator.clone(), "legacy", CFG_A, POLICY, RES_E, RES_D, &digest)
-        .await
-        .unwrap();
+    chain_reconcile(
+        &s,
+        operator.clone(),
+        "legacy",
+        CFG_A,
+        POLICY,
+        RES_E,
+        RES_D,
+        &digest,
+    )
+    .await
+    .unwrap();
     let (auth, td, ed): (String, String, String) = sqlx::query_as(
         "SELECT w.auth_id,w.token_digest,a.evidence_digest FROM workload w JOIN accounting_event a \
          ON a.job_id=w.id AND a.event='committed' WHERE w.id='legacy'",
@@ -1005,7 +1013,10 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
     .unwrap();
     let now = stdx_now();
     let receipt = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "pass", now - 1);
-    assert_eq!(s.record_signed_receipt(&receipt).await.unwrap(), AdmissionOutcome::Accepted);
+    assert_eq!(
+        s.record_signed_receipt(&receipt).await.unwrap(),
+        AdmissionOutcome::Accepted
+    );
     let hash: String =
         sqlx::query_scalar("SELECT receipt_hash FROM verification_receipt WHERE job_id='legacy'")
             .fetch_one(s.pool_ref())
@@ -1024,7 +1035,13 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
     checkpoint.verify(&operator.verifying_key()).unwrap();
     let events = ledger.events().await.unwrap();
     assert_eq!(events.len(), 1);
-    assert!(aorva_ledger::verify_inclusion(&hex32(&events[0].1), 0, 1, &[], &checkpoint.root));
+    assert!(aorva_ledger::verify_inclusion(
+        &hex32(&events[0].1),
+        0,
+        1,
+        &[],
+        &checkpoint.root
+    ));
     let root: String = checkpoint.root.iter().map(|b| format!("{b:02x}")).collect();
 
     let mut registration = s.pool_ref().begin().await.unwrap();
@@ -1032,11 +1049,12 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .execute(&mut *registration)
         .await
         .unwrap();
-    let registered: String = sqlx::query_scalar("SELECT public.register_model_checkpoint('legacy', encode($1, 'hex'))")
-        .bind(artifact.as_slice())
-        .fetch_one(&mut *registration)
-        .await
-        .unwrap();
+    let registered: String =
+        sqlx::query_scalar("SELECT public.register_model_checkpoint('legacy', encode($1, 'hex'))")
+            .bind(artifact.as_slice())
+            .fetch_one(&mut *registration)
+            .await
+            .unwrap();
     assert_eq!(registered, digest);
     registration.commit().await.unwrap();
 
@@ -1074,11 +1092,19 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .fetch_one(&mut *egress)
         .await
         .unwrap();
-    assert_eq!(bytes, artifact.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert_eq!(
+        bytes,
+        artifact
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
     egress.commit().await.unwrap();
 
     s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
-    s.reserve("next-rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    s.reserve("next-rr", rr::PROFILE_DIGEST, cap, 0)
+        .await
+        .unwrap();
     s.reserve("next-legacy", CFG_A, 2, 0).await.unwrap();
     let snapshot = "SELECT jsonb_build_object( \
       'domain',(SELECT to_jsonb(d) FROM privacy_domain d), \
@@ -1087,21 +1113,34 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
       'permits',(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.permit_token) FROM publication_permits p), \
       'disclosures',(SELECT jsonb_agg(to_jsonb(d) ORDER BY d.permit_token) FROM publication_disclosure d), \
       'egress',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.permit_token) FROM artifact_egress e))::text";
-    let before: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+    let before: String = sqlx::query_scalar(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
     s.install_schema().await.unwrap();
     s.install_schema().await.unwrap();
-    let after: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+    let after: String = sqlx::query_scalar(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
     assert_eq!(before, after);
     assert!(!s.frozen().await.unwrap());
 
     let base = admin.rsplit_once('/').unwrap().0;
     let nonce = format!(
         "rrinc{}",
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     );
     let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
-    let app = Store::connect_with_config(&app_url, 3, &config).await.unwrap();
-    let verify = Store::connect_with_config(&verify_url, 2, &config).await.unwrap();
+    let app = Store::connect_with_config(&app_url, 3, &config)
+        .await
+        .unwrap();
+    let verify = Store::connect_with_config(&verify_url, 2, &config)
+        .await
+        .unwrap();
     let chain = RrChain::new(&operator, "rr", "rr-incident", cap);
     let held = cap * 2 + 2;
     let err = app.start_execution("rr", &chain.token).await.unwrap_err();
@@ -1113,7 +1152,10 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .execute(s.pool_ref())
         .await
         .unwrap();
-    assert_eq!(app.start_execution("rr", &chain.token).await.unwrap(), "running");
+    assert_eq!(
+        app.start_execution("rr", &chain.token).await.unwrap(),
+        "running"
+    );
     let err = sqlx::query("SELECT public.transition_job('rr','uncertain',1,0)")
         .execute(app.pool_ref())
         .await
@@ -1141,7 +1183,24 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .await
         .unwrap();
     sqlx::query("SELECT 1").execute(&mut *older).await.unwrap();
-    sqlx::query("SET LOCAL ROLE aorva_egress").execute(&mut *older).await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_egress")
+        .execute(&mut *older)
+        .await
+        .unwrap();
+
+    let mut old_issuer = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *old_issuer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1")
+        .execute(&mut *old_issuer)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_authenticator")
+        .execute(&mut *old_issuer)
+        .await
+        .unwrap();
 
     let mut incident = app.pool_ref().begin().await.unwrap();
     let result: String = sqlx::query_scalar("SELECT public.transition_job('rr','uncertain')")
@@ -1150,7 +1209,10 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .unwrap();
     assert_eq!(result, "uncertain");
     let mut waiting = s.pool_ref().begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE aorva_egress").execute(&mut *waiting).await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_egress")
+        .execute(&mut *waiting)
+        .await
+        .unwrap();
     let attempt = async {
         sqlx::query_scalar::<_, String>(disclose)
             .bind(&permit)
@@ -1171,9 +1233,19 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         .unwrap_err();
     assert_sql_error(err, "publication requires read committed isolation");
     older.rollback().await.unwrap();
+    let err = sqlx::query_scalar::<_, String>(request)
+        .bind(&digest)
+        .fetch_one(&mut *old_issuer)
+        .await
+        .unwrap_err();
+    assert_sql_error(err, "publication requires read committed isolation");
+    old_issuer.rollback().await.unwrap();
 
     let mut issuer = s.pool_ref().begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE aorva_authenticator").execute(&mut *issuer).await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_authenticator")
+        .execute(&mut *issuer)
+        .await
+        .unwrap();
     let err = sqlx::query_scalar::<_, String>(request)
         .bind(&digest)
         .fetch_one(&mut *issuer)
@@ -1193,13 +1265,28 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
     assert_eq!(post, (2, true, 1, 1));
     assert!(s.frozen().await.unwrap());
     assert_rr_frame(&s, "uncertain", (RES_E, RES_D, held, 0), 3, 0).await;
-    assert!(!s.release_check("legacy", &digest, CFG_A, POLICY).await.unwrap());
+    assert!(!s
+        .release_check("legacy", &digest, CFG_A, POLICY)
+        .await
+        .unwrap());
 
     let next = RrChain::new(&operator, "next-rr", "next-rr-auth", cap);
-    let legacy = mint_token(&operator, "next-legacy", CFG_A, POLICY, WK22, "next-legacy-auth", 2, 0).await;
+    let legacy = mint_token(
+        &operator,
+        "next-legacy",
+        CFG_A,
+        POLICY,
+        WK22,
+        "next-legacy-auth",
+        2,
+        0,
+    )
+    .await;
     for (job, token) in [("next-rr", next.token), ("next-legacy", legacy)] {
         let err = app.start_execution(job, &token).await.unwrap_err();
-        assert!(matches!(err, Error::Db(ref msg) if msg == "error returned from database: domain frozen"));
+        assert!(
+            matches!(err, Error::Db(ref msg) if msg == "error returned from database: domain frozen")
+        );
     }
     let err = sqlx::query("SELECT public.reserve_job('new',$1,1,0)")
         .bind(CFG_A)
@@ -1217,9 +1304,14 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
     .unwrap();
     assert_eq!(pending, (2, 0));
 
-    assert!(matches!(app.transition("rr","cancel",None,None,None).await, Err(Error::Transition)));
+    assert!(matches!(
+        app.transition("rr", "cancel", None, None, None).await,
+        Err(Error::Transition)
+    ));
     let err = chain.settle(&verify, &chain.artifact).await.unwrap_err();
-    assert!(matches!(err, Error::Db(ref msg) if msg == "error returned from database: RR settlement requires running state"));
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg == "error returned from database: RR settlement requires running state")
+    );
     assert_rr_frame(&s, "uncertain", (RES_E, RES_D, held, 0), 3, 0).await;
 
     // Concurrent explicit decisions cannot double-charge or thaw.
@@ -1235,7 +1327,14 @@ async fn exercise_rr_incident(admin: &str, upgrade: bool) {
         }
         pair => panic!("expected exactly one charge: {pair:?}"),
     }
-    assert_rr_frame(&s, "charged_uncertain", (RES_E + cap, RES_D, held - cap, 0), 4, 0).await;
+    assert_rr_frame(
+        &s,
+        "charged_uncertain",
+        (RES_E + cap, RES_D, held - cap, 0),
+        4,
+        0,
+    )
+    .await;
     assert!(s.frozen().await.unwrap());
     let clean: bool = sqlx::query_scalar(
         "SELECT w.artifact_digest IS NULL AND w.auth_id='rr-incident' AND w.token_digest=$1 \
