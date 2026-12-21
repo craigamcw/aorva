@@ -982,7 +982,9 @@ impl Store {
         signature: &[u8],
         artifact: Option<&[u8]>,
     ) -> Result<AdmissionOutcome, Error> {
-        use signing::rr::receipt::{verify_for_admission, ReceiptBundle, ReceiptTrust, SignedBytes};
+        use signing::rr::receipt::{
+            verify_for_admission, ReceiptBundle, ReceiptTrust, SignedBytes,
+        };
         let operator_key = self.operator_vk.as_ref().ok_or(Error::NotConfigured)?;
         let verifier_hex = self.verifier_vk.as_ref().ok_or(Error::NotConfigured)?;
         valid_digest(verifier_hex)?;
@@ -1002,7 +1004,9 @@ impl Store {
         .ok_or_else(|| Error::Db("RR receipt requires versioned settlement".into()))?;
         let operator: String = row.try_get("operator_vk").map_err(map_db)?;
         if operator != signing::vk_hex(operator_key) {
-            return Err(Error::RrReceipt(signing::rr::receipt::ReceiptError::Binding));
+            return Err(Error::RrReceipt(
+                signing::rr::receipt::ReceiptError::Binding,
+            ));
         }
         let auth: String = row.try_get("auth_id").map_err(map_db)?;
         let policy: String = row.try_get("policy").map_err(map_db)?;
@@ -1022,9 +1026,18 @@ impl Store {
                 now: u64::try_from(now).map_err(|_| Error::Invalid)?,
             },
             &ReceiptBundle {
-                token: SignedBytes { bytes: &token, signature: &token_sig },
-                evidence: SignedBytes { bytes: &evidence, signature: &evidence_sig },
-                receipt: SignedBytes { bytes: canonical, signature },
+                token: SignedBytes {
+                    bytes: &token,
+                    signature: &token_sig,
+                },
+                evidence: SignedBytes {
+                    bytes: &evidence,
+                    signature: &evidence_sig,
+                },
+                receipt: SignedBytes {
+                    bytes: canonical,
+                    signature,
+                },
                 artifact: artifact.unwrap_or_default(),
             },
         )

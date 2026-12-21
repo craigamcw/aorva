@@ -279,45 +279,71 @@ mod admission_tests {
     fn adverse_receipt_after_expiry_authenticates_without_artifact_but_is_not_a_pass() {
         let chain: Value = serde_json::from_str(include_str!(
             "../../../../../examples/randomised-response/canonical_vectors_v2.json"
-        )).unwrap();
+        ))
+        .unwrap();
         let vector: Value = serde_json::from_str(include_str!(
             "../../../../../examples/randomised-response/receipt_vectors_v2.json"
-        )).unwrap();
+        ))
+        .unwrap();
         let operator = SigningKey::from_bytes(&[0x11; 32]).verifying_key();
         let verifier = SigningKey::from_bytes(&[0x33; 32]);
         let token = chain["token_ascii"].as_str().unwrap().as_bytes();
         let evidence = chain["evidence_ascii"].as_str().unwrap().as_bytes();
         let unhex = |value: &Value| {
             let s = value.as_str().unwrap();
-            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2],16).unwrap()).collect::<Vec<_>>()
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>()
         };
         let token_sig = unhex(&chain["token_signature_hex"]);
         let evidence_sig = unhex(&chain["evidence_signature_hex"]);
-        let mut claims: Value = serde_json::from_str(vector["receipt_ascii"].as_str().unwrap().strip_prefix(RECEIPT_DOMAIN).unwrap()).unwrap();
+        let mut claims: Value = serde_json::from_str(
+            vector["receipt_ascii"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(RECEIPT_DOMAIN)
+                .unwrap(),
+        )
+        .unwrap();
         claims["verdict"] = json!("revoked");
         claims["verified_at"] = json!(30); // token exp=20, audit time=40
         let key = verifier.verifying_key();
         let trust = ReceiptTrust {
-            operator_key: &operator, verifier_key: &key, verifier_id: "vector-verifier",
-            job: "vector-job", auth_id: "vector-auth", policy: "vector-policy", now: 40,
+            operator_key: &operator,
+            verifier_key: &key,
+            verifier_id: "vector-verifier",
+            job: "vector-job",
+            auth_id: "vector-auth",
+            policy: "vector-policy",
+            now: 40,
         };
         let check = |claims: &Value, expected| {
             let bytes = format!("{RECEIPT_DOMAIN}{claims}");
             let sig = verifier.sign(bytes.as_bytes()).to_bytes();
             let bundle = ReceiptBundle {
-                token: SignedBytes { bytes: token, signature: &token_sig },
-                evidence: SignedBytes { bytes: evidence, signature: &evidence_sig },
-                receipt: SignedBytes { bytes: bytes.as_bytes(), signature: &sig },
+                token: SignedBytes {
+                    bytes: token,
+                    signature: &token_sig,
+                },
+                evidence: SignedBytes {
+                    bytes: evidence,
+                    signature: &evidence_sig,
+                },
+                receipt: SignedBytes {
+                    bytes: bytes.as_bytes(),
+                    signature: &sig,
+                },
                 artifact: &[],
             };
-            assert_eq!(verify_for_admission(&trust,&bundle),expected);
-            assert_eq!(verify_receipt(&trust,&bundle),Err(ReceiptError::Verdict));
+            assert_eq!(verify_for_admission(&trust, &bundle), expected);
+            assert_eq!(verify_receipt(&trust, &bundle), Err(ReceiptError::Verdict));
         };
-        check(&claims,Ok(()));
+        check(&claims, Ok(()));
         claims["verified_at"] = json!(9);
-        check(&claims,Err(ReceiptError::Time));
+        check(&claims, Err(ReceiptError::Time));
         claims["verified_at"] = json!(30);
         claims["artifact_digest"] = json!("a".repeat(64));
-        check(&claims,Err(ReceiptError::Binding));
+        check(&claims, Err(ReceiptError::Binding));
     }
 }

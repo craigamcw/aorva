@@ -31,7 +31,13 @@ async fn counts(s: &Store) -> (i64, i64, i64, i64) {
     .unwrap()
 }
 
-async fn sql_receipt(store: &Store, job: &str, receipt: &[u8], sig: &[u8], key: &str) -> Result<String, sqlx::Error> {
+async fn sql_receipt(
+    store: &Store,
+    job: &str,
+    receipt: &[u8],
+    sig: &[u8],
+    key: &str,
+) -> Result<String, sqlx::Error> {
     sqlx::query_scalar("SELECT public.admit_rr_v2_receipt($1,$2,$3,$4)")
         .bind(job)
         .bind(receipt)
@@ -57,11 +63,16 @@ async fn exercise(admin: &str, upgrade: bool) {
     let (db, s) = if upgrade {
         let url = legacy_snapshot(admin, 41).await;
         let s = Store::connect_with_config(&url, 4, &config).await.unwrap();
-        for (version, sql) in Store::published_migrations().iter().filter(|(v, _)| *v <= 41) {
+        for (version, sql) in Store::published_migrations()
+            .iter()
+            .filter(|(v, _)| *v <= 41)
+        {
             sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
                 .bind(signing::digest_hex(sql.as_bytes()))
                 .bind(version)
-                .execute(s.pool_ref()).await.unwrap();
+                .execute(s.pool_ref())
+                .await
+                .unwrap();
         }
         s.seed(cap + RES_E, RES_D, POLICY).await.unwrap();
         (url.rsplit_once('/').unwrap().1.to_owned(), s)
@@ -73,21 +84,47 @@ async fn exercise(admin: &str, upgrade: bool) {
     // checkpoint predate 042 in the upgrade variant.
     s.designate_ledger("mixed").await.unwrap();
     s.reserve("legacy", CFG_A, RES_E, RES_D).await.unwrap();
-    chain_reconcile(&s, operator.clone(), "legacy", CFG_A, POLICY, RES_E, RES_D, ART_OK)
-        .await.unwrap();
+    chain_reconcile(
+        &s,
+        operator.clone(),
+        "legacy",
+        CFG_A,
+        POLICY,
+        RES_E,
+        RES_D,
+        ART_OK,
+    )
+    .await
+    .unwrap();
     let (auth, td, ed): (String, String, String) = sqlx::query_as(
         "SELECT w.auth_id,w.token_digest,a.evidence_digest FROM workload w JOIN accounting_event a          ON a.job_id=w.id AND a.event='committed' WHERE w.id='legacy'",
     ).fetch_one(s.pool_ref()).await.unwrap();
     let now = stdx_now();
     let old = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "pass", now);
-    assert_eq!(s.record_signed_receipt(&old).await.unwrap(), AdmissionOutcome::Accepted);
-    let old_hash: String = sqlx::query_scalar("SELECT receipt_hash FROM verification_receipt WHERE job_id='legacy'")
-        .fetch_one(s.pool_ref()).await.unwrap();
-    let ledger = Ledger::connect(&s, LedgerIdentity { ledger_id: "mixed".into(), operator: operator.clone() }).unwrap();
+    assert_eq!(
+        s.record_signed_receipt(&old).await.unwrap(),
+        AdmissionOutcome::Accepted
+    );
+    let old_hash: String =
+        sqlx::query_scalar("SELECT receipt_hash FROM verification_receipt WHERE job_id='legacy'")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
+    let ledger = Ledger::connect(
+        &s,
+        LedgerIdentity {
+            ledger_id: "mixed".into(),
+            operator: operator.clone(),
+        },
+    )
+    .unwrap();
     assert_eq!(ledger.commit_receipt(&old_hash).await.unwrap(), 0);
     let checkpoint = ledger.checkpoint(now).await.unwrap();
     let old_revoke = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "revoked", now);
-    assert_eq!(s.record_signed_receipt(&old_revoke).await.unwrap(), AdmissionOutcome::Accepted);
+    assert_eq!(
+        s.record_signed_receipt(&old_revoke).await.unwrap(),
+        AdmissionOutcome::Accepted
+    );
 
     if upgrade {
         let snapshot = "SELECT jsonb_build_object(
@@ -101,33 +138,65 @@ async fn exercise(admin: &str, upgrade: bool) {
           'checkpoints',(SELECT jsonb_agg(to_jsonb(c) ORDER BY c.tree_size) FROM ledger_checkpoints c),
           'checksums',(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.version) FROM schema_migrations m WHERE m.version<=41)
         )::text";
-        let before: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+        let before: String = sqlx::query_scalar(snapshot)
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
         s.install_schema().await.unwrap();
         s.install_schema().await.unwrap();
-        let after: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+        let after: String = sqlx::query_scalar(snapshot)
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap();
         assert_eq!(before, after);
         assert_eq!(ledger.checkpoint(now + 1).await.unwrap(), checkpoint);
     }
-    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT max(version) FROM schema_migrations").fetch_one(s.pool_ref()).await.unwrap(),42);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT max(version) FROM schema_migrations")
+            .fetch_one(s.pool_ref())
+            .await
+            .unwrap(),
+        42
+    );
     let base = admin.rsplit_once('/').unwrap().0;
-    let nonce = format!("rra{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let nonce = format!(
+        "rra{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
-    let app = Store::connect_with_config(&app_url, 2, &config).await.unwrap();
-    let verify = Store::connect_with_config(&verify_url, 4, &config).await.unwrap();
+    let app = Store::connect_with_config(&app_url, 2, &config)
+        .await
+        .unwrap();
+    let verify = Store::connect_with_config(&verify_url, 4, &config)
+        .await
+        .unwrap();
     let chain = RrChain::new(&operator, "rr", "rr-admission", cap);
     app.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
     let err = app.start_execution("rr", &chain.token).await.unwrap_err();
     assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
     let (premature, sig) = signed(&receipt(&chain, "pass", stdx_now()), &verifier);
-    assert!(matches!(verify.record_rr_receipt("rr","test-verifier",&premature,&sig,Some(&chain.artifact)).await,
-        Err(Error::Db(ref msg)) if msg == "RR receipt requires versioned settlement"));
-    assert_eq!(counts(&s).await, (0,0,0,0));
+    assert!(
+        matches!(verify.record_rr_receipt("rr","test-verifier",&premature,&sig,Some(&chain.artifact)).await,
+        Err(Error::Db(ref msg)) if msg == "RR receipt requires versioned settlement")
+    );
+    assert_eq!(counts(&s).await, (0, 0, 0, 0));
 
     // Harness-only removal after asserting the production guard.
     sqlx::query("ALTER TABLE public.workload DROP CONSTRAINT rr_v2_execution_disabled")
-        .execute(s.pool_ref()).await.unwrap();
-    assert_eq!(app.start_execution("rr",&chain.token).await.unwrap(),"running");
-    assert_eq!(chain.settle(&verify,&chain.artifact).await.unwrap(),"committed");
+        .execute(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.start_execution("rr", &chain.token).await.unwrap(),
+        "running"
+    );
+    assert_eq!(
+        chain.settle(&verify, &chain.artifact).await.unwrap(),
+        "committed"
+    );
     let epoch: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM happened_at))::bigint FROM accounting_event WHERE job_id='rr' AND event='committed'")
         .fetch_one(s.pool_ref()).await.unwrap();
     let epoch = epoch as u64;
@@ -135,131 +204,304 @@ async fn exercise(admin: &str, upgrade: bool) {
     // an artificial future date or changing authoritative event timestamps.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let later = epoch + 1;
-    let pass = receipt(&chain,"pass",later);
-    let (bytes,sig) = signed(&pass,&verifier);
-    let err = sql_receipt(&app,"rr",&bytes,&sig,key).await.unwrap_err();
-    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
-    assert!(err.to_string().contains("permission denied for function admit_rr_v2_receipt"));
-    let (wrong,sig_wrong) = signed(&receipt(&chain,"pass",epoch-1),&verifier);
-    assert_sql_error(sql_receipt(&verify,"rr",&wrong,&sig_wrong,key).await.unwrap_err(),"RR receipt outside authoritative time window");
+    let pass = receipt(&chain, "pass", later);
+    let (bytes, sig) = signed(&pass, &verifier);
+    let err = sql_receipt(&app, "rr", &bytes, &sig, key)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
+    assert!(err
+        .to_string()
+        .contains("permission denied for function admit_rr_v2_receipt"));
+    let (wrong, sig_wrong) = signed(&receipt(&chain, "pass", epoch - 1), &verifier);
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &wrong, &sig_wrong, key)
+            .await
+            .unwrap_err(),
+        "RR receipt outside authoritative time window",
+    );
     let mut wrong = pass.clone();
-    wrong["epsilon_fixed"] = json!(rr::EPSILON_FIXED-1);
-    let (wrong,sig_wrong) = signed(&wrong,&verifier);
-    assert_sql_error(sql_receipt(&verify,"rr",&wrong,&sig_wrong,key).await.unwrap_err(),"RR receipt claims differ from pinned settlement");
-    assert!(matches!(verify.record_rr_receipt("rr","test-verifier",&bytes,&sig,None).await,
-        Err(Error::RrReceipt(rr::receipt::ReceiptError::Chain(rr::VerificationError::ArtifactEnvelope)))));
+    wrong["epsilon_fixed"] = json!(rr::EPSILON_FIXED - 1);
+    let (wrong, sig_wrong) = signed(&wrong, &verifier);
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &wrong, &sig_wrong, key)
+            .await
+            .unwrap_err(),
+        "RR receipt claims differ from pinned settlement",
+    );
+    assert!(matches!(
+        verify
+            .record_rr_receipt("rr", "test-verifier", &bytes, &sig, None)
+            .await,
+        Err(Error::RrReceipt(rr::receipt::ReceiptError::Chain(
+            rr::VerificationError::ArtifactEnvelope
+        )))
+    ));
     let mut artifact = chain.artifact.clone();
     *artifact.last_mut().unwrap() = 0;
-    assert!(matches!(verify.record_rr_receipt("rr","test-verifier",&bytes,&sig,Some(&artifact)).await,
-        Err(Error::RrReceipt(rr::receipt::ReceiptError::Chain(rr::VerificationError::ArtifactMismatch)))));
+    assert!(matches!(
+        verify
+            .record_rr_receipt("rr", "test-verifier", &bytes, &sig, Some(&artifact))
+            .await,
+        Err(Error::RrReceipt(rr::receipt::ReceiptError::Chain(
+            rr::VerificationError::ArtifactMismatch
+        )))
+    ));
     let mut bad_policy = pass.clone();
     bad_policy["policy"] = json!("other-policy");
     let (bad_policy, bad_sig) = signed(&bad_policy, &verifier);
-    assert_sql_error(sql_receipt(&verify,"rr",&bad_policy,&bad_sig,key).await.unwrap_err(),"RR receipt claims differ from pinned settlement");
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &bad_policy, &bad_sig, key)
+            .await
+            .unwrap_err(),
+        "RR receipt claims differ from pinned settlement",
+    );
     let core = sqlx::query("SELECT public.admit_receipt_core('rr','x',repeat('a',64),0::numeric,0::numeric,'x','x','pass',1::bigint,repeat('b',64),repeat('c',64),repeat('d',128),repeat('e',64),'x',2::bigint,true)")
         .execute(verify.pool_ref()).await.unwrap_err();
-    assert_eq!(core.as_database_error().unwrap().code().as_deref(),Some("42501"));
-    assert!(core.to_string().contains("permission denied for function admit_receipt_core"));
-    let invalid_sig = SigningKey::from_bytes(&[0x55;32]).sign(&bytes).to_bytes();
-    assert!(matches!(verify.record_rr_receipt("rr","test-verifier",&bytes,&invalid_sig,Some(&chain.artifact)).await,
-        Err(Error::RrReceipt(rr::receipt::ReceiptError::Signature))));
-    assert_eq!(counts(&s).await,(0,0,0,0));
-    let (one,two) = tokio::join!(
-        verify.record_rr_receipt("rr","test-verifier",&bytes,&sig,Some(&chain.artifact)),
-        verify.record_rr_receipt("rr","test-verifier",&bytes,&sig,Some(&chain.artifact))
+    assert_eq!(
+        core.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
     );
-    let (one,two) = (one.unwrap(),two.unwrap());
-    assert!(matches!((one,two),(AdmissionOutcome::Accepted,AdmissionOutcome::AcceptedReplay)|(AdmissionOutcome::AcceptedReplay,AdmissionOutcome::Accepted)));
-    assert_eq!(counts(&s).await,(1,0,1,0));
+    assert!(core
+        .to_string()
+        .contains("permission denied for function admit_receipt_core"));
+    let invalid_sig = SigningKey::from_bytes(&[0x55; 32]).sign(&bytes).to_bytes();
+    assert!(matches!(
+        verify
+            .record_rr_receipt(
+                "rr",
+                "test-verifier",
+                &bytes,
+                &invalid_sig,
+                Some(&chain.artifact)
+            )
+            .await,
+        Err(Error::RrReceipt(rr::receipt::ReceiptError::Signature))
+    ));
+    assert_eq!(counts(&s).await, (0, 0, 0, 0));
+    let (one, two) = tokio::join!(
+        verify.record_rr_receipt("rr", "test-verifier", &bytes, &sig, Some(&chain.artifact)),
+        verify.record_rr_receipt("rr", "test-verifier", &bytes, &sig, Some(&chain.artifact))
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert!(matches!(
+        (one, two),
+        (AdmissionOutcome::Accepted, AdmissionOutcome::AcceptedReplay)
+            | (AdmissionOutcome::AcceptedReplay, AdmissionOutcome::Accepted)
+    ));
+    assert_eq!(counts(&s).await, (1, 0, 1, 0));
     let hash = signing::digest_hex(&bytes);
     let row: (String,String,i64) = sqlx::query_as("SELECT receipt_canonical,receipt_sig,protocol_version FROM verification_receipt WHERE receipt_hash=$1")
         .bind(&hash).fetch_one(s.pool_ref()).await.unwrap();
-    assert_eq!(row,(String::from_utf8(bytes.clone()).unwrap(),sig.iter().map(|b|format!("{b:02x}")).collect(),2));
+    assert_eq!(
+        row,
+        (
+            String::from_utf8(bytes.clone()).unwrap(),
+            sig.iter().map(|b| format!("{b:02x}")).collect(),
+            2
+        )
+    );
 
-    let restricted = Ledger::connect(&verify,LedgerIdentity{ledger_id:"mixed".into(),operator:operator.clone()}).unwrap();
-    let wrong = LedgerEvent::new("other-job",&signing::digest_hex(&chain.evidence),&hash,1,later,"receipt-recorded").unwrap();
+    let restricted = Ledger::connect(
+        &verify,
+        LedgerIdentity {
+            ledger_id: "mixed".into(),
+            operator: operator.clone(),
+        },
+    )
+    .unwrap();
+    let wrong = LedgerEvent::new(
+        "other-job",
+        &signing::digest_hex(&chain.evidence),
+        &hash,
+        1,
+        later,
+        "receipt-recorded",
+    )
+    .unwrap();
     let canonical = wrong.canonical_bytes();
-    let hex: String = canonical.iter().map(|b|format!("{b:02x}")).collect();
-    let err = sqlx::query_scalar::<_,i64>("SELECT public.append_receipt_ledger_event('mixed',$1,$2,$3)")
-        .bind(&hash).bind(signing::digest_hex(&canonical)).bind(hex)
-        .fetch_one(verify.pool_ref()).await.unwrap_err();
-    assert_sql_error(err,"ledger event does not exactly encode the authoritative receipt (structural mismatch)");
-    assert_eq!(counts(&s).await,(1,0,1,0));
-    let wrong_ledger = Ledger::connect(&verify,LedgerIdentity{ledger_id:"other".into(),operator:operator.clone()}).unwrap();
+    let hex: String = canonical.iter().map(|b| format!("{b:02x}")).collect();
+    let err =
+        sqlx::query_scalar::<_, i64>("SELECT public.append_receipt_ledger_event('mixed',$1,$2,$3)")
+            .bind(&hash)
+            .bind(signing::digest_hex(&canonical))
+            .bind(hex)
+            .fetch_one(verify.pool_ref())
+            .await
+            .unwrap_err();
+    assert_sql_error(
+        err,
+        "ledger event does not exactly encode the authoritative receipt (structural mismatch)",
+    );
+    assert_eq!(counts(&s).await, (1, 0, 1, 0));
+    let wrong_ledger = Ledger::connect(
+        &verify,
+        LedgerIdentity {
+            ledger_id: "other".into(),
+            operator: operator.clone(),
+        },
+    )
+    .unwrap();
     let refusal = wrong_ledger.commit_receipt(&hash).await.unwrap_err();
-    assert!(refusal.to_string().contains("not the designated ledger"),"{refusal:?}");
-    assert_eq!(counts(&s).await,(1,0,1,0));
-    let (one,two)=tokio::join!(restricted.commit_receipt(&hash),restricted.commit_receipt(&hash));
+    assert!(
+        refusal.to_string().contains("not the designated ledger"),
+        "{refusal:?}"
+    );
+    assert_eq!(counts(&s).await, (1, 0, 1, 0));
+    let (one, two) = tokio::join!(
+        restricted.commit_receipt(&hash),
+        restricted.commit_receipt(&hash)
+    );
     let index = one.unwrap();
-    assert_eq!(index,two.unwrap());
-    assert_eq!(counts(&s).await,(1,0,0,1));
+    assert_eq!(index, two.unwrap());
+    assert_eq!(counts(&s).await, (1, 0, 0, 1));
     let observed = restricted.events().await.unwrap();
     let mut tree = aorva_ledger::MerkleTree::new();
     for (_, payload) in observed {
         tree.push(hex32(&payload));
     }
     let checkpoint = restricted.checkpoint(stdx_now()).await.unwrap();
-    let event = LedgerEvent::new("rr",&signing::digest_hex(&chain.evidence),&hash,1,later,"receipt-recorded").unwrap();
+    let event = LedgerEvent::new(
+        "rr",
+        &signing::digest_hex(&chain.evidence),
+        &hash,
+        1,
+        later,
+        "receipt-recorded",
+    )
+    .unwrap();
     let authenticated = rr::receipt::verify_receipt(
         &rr::receipt::ReceiptTrust {
-            operator_key: &operator.verifying_key(), verifier_key: &verifier.verifying_key(),
-            verifier_id: "test-verifier", job: "rr", auth_id: "rr-admission", policy: POLICY,
+            operator_key: &operator.verifying_key(),
+            verifier_key: &verifier.verifying_key(),
+            verifier_id: "test-verifier",
+            job: "rr",
+            auth_id: "rr-admission",
+            policy: POLICY,
             now: stdx_now(),
         },
         &rr::receipt::ReceiptBundle {
-            token: rr::receipt::SignedBytes { bytes: &chain.token_bytes, signature: &chain.token_sig },
-            evidence: rr::receipt::SignedBytes { bytes: &chain.evidence, signature: &chain.evidence_sig },
-            receipt: rr::receipt::SignedBytes { bytes: &bytes, signature: &sig },
+            token: rr::receipt::SignedBytes {
+                bytes: &chain.token_bytes,
+                signature: &chain.token_sig,
+            },
+            evidence: rr::receipt::SignedBytes {
+                bytes: &chain.evidence,
+                signature: &chain.evidence_sig,
+            },
+            receipt: rr::receipt::SignedBytes {
+                bytes: &bytes,
+                signature: &sig,
+            },
             artifact: &chain.artifact,
         },
-    ).unwrap();
-    let path = tree.inclusion_path(index as usize, tree.size() as usize).unwrap();
+    )
+    .unwrap();
+    let path = tree
+        .inclusion_path(index as usize, tree.size() as usize)
+        .unwrap();
     aorva_ledger::rr_audit::verify_receipt_inclusion(
-        &authenticated,"mixed",&operator.verifying_key(),&event,index,&checkpoint,&path,
-    ).unwrap();
+        &authenticated,
+        "mixed",
+        &operator.verifying_key(),
+        &event,
+        index,
+        &checkpoint,
+        &path,
+    )
+    .unwrap();
     // The effective receipt is a genuine passing v2 receipt with verified
     // ledger inclusion. The legacy release gate still refuses it.
-    assert!(!verify.release_check("rr",&signing::digest_hex(&chain.artifact),rr::PROFILE_DIGEST,POLICY).await.unwrap());
+    assert!(!verify
+        .release_check(
+            "rr",
+            &signing::digest_hex(&chain.artifact),
+            rr::PROFILE_DIGEST,
+            POLICY
+        )
+        .await
+        .unwrap());
 
     // A stale PASS is refused; a stale authenticated objection is retained,
     // not admitted and not dropped. Adverse statements do not require bytes.
-    let (stale,stale_sig) = signed(&receipt(&chain,"pass",epoch),&verifier);
-    assert!(matches!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,Some(&chain.artifact)).await,
-        Err(Error::Db(ref msg)) if msg == "stale receipt rejected: monotonic verification time required"));
-    let (stale,stale_sig) = signed(&receipt(&chain,"fail",epoch),&verifier);
-    assert_eq!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,None).await.unwrap(),AdmissionOutcome::RetainedNew);
-    assert_eq!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,None).await.unwrap(),AdmissionOutcome::RetainedDuplicate);
-    assert_eq!(counts(&s).await,(1,1,0,1));
-    let (revoked,revoked_sig) = signed(&receipt(&chain,"revoked",later),&verifier);
-    assert_eq!(verify.record_rr_receipt("rr","test-verifier",&revoked,&revoked_sig,None).await.unwrap(),AdmissionOutcome::Accepted);
-    assert_eq!(counts(&s).await,(2,1,1,1));
-    let selected: (String,String) = sqlx::query_as("SELECT verdict,receipt_hash FROM public.authoritative_receipt('rr')")
-        .fetch_one(verify.pool_ref()).await.unwrap();
-    assert_eq!(selected,("revoked".into(),signing::digest_hex(&revoked)));
+    let (stale, stale_sig) = signed(&receipt(&chain, "pass", epoch), &verifier);
+    assert!(
+        matches!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,Some(&chain.artifact)).await,
+        Err(Error::Db(ref msg)) if msg == "stale receipt rejected: monotonic verification time required")
+    );
+    let (stale, stale_sig) = signed(&receipt(&chain, "fail", epoch), &verifier);
+    assert_eq!(
+        verify
+            .record_rr_receipt("rr", "test-verifier", &stale, &stale_sig, None)
+            .await
+            .unwrap(),
+        AdmissionOutcome::RetainedNew
+    );
+    assert_eq!(
+        verify
+            .record_rr_receipt("rr", "test-verifier", &stale, &stale_sig, None)
+            .await
+            .unwrap(),
+        AdmissionOutcome::RetainedDuplicate
+    );
+    assert_eq!(counts(&s).await, (1, 1, 0, 1));
+    let (revoked, revoked_sig) = signed(&receipt(&chain, "revoked", later), &verifier);
+    assert_eq!(
+        verify
+            .record_rr_receipt("rr", "test-verifier", &revoked, &revoked_sig, None)
+            .await
+            .unwrap(),
+        AdmissionOutcome::Accepted
+    );
+    assert_eq!(counts(&s).await, (2, 1, 1, 1));
+    let selected: (String, String) =
+        sqlx::query_as("SELECT verdict,receipt_hash FROM public.authoritative_receipt('rr')")
+            .fetch_one(verify.pool_ref())
+            .await
+            .unwrap();
+    assert_eq!(selected, ("revoked".into(), signing::digest_hex(&revoked)));
 
     restricted.deliver_pending(20).await.unwrap();
-    assert_eq!(counts(&s).await,(2,1,0,2));
-    assert_eq!(restricted.events().await.unwrap().len(),4);
-    assert_eq!(restricted.checkpoint(stdx_now()).await.unwrap().tree_size,4);
+    assert_eq!(counts(&s).await, (2, 1, 0, 2));
+    assert_eq!(restricted.events().await.unwrap().len(), 4);
+    assert_eq!(
+        restricted.checkpoint(stdx_now()).await.unwrap().tree_size,
+        4
+    );
     // Old checkpoint leaves and all accounting stay unchanged; even a
     // passing receipt plus commitment cannot authorise RR publication.
-    assert!(!verify.release_check("rr",&signing::digest_hex(&chain.artifact),rr::PROFILE_DIGEST,POLICY).await.unwrap());
-    assert_eq!(s.totals().await.unwrap(),(cap+RES_E,RES_D,0,0));
+    assert!(!verify
+        .release_check(
+            "rr",
+            &signing::digest_hex(&chain.artifact),
+            rr::PROFILE_DIGEST,
+            POLICY
+        )
+        .await
+        .unwrap());
+    assert_eq!(s.totals().await.unwrap(), (cap + RES_E, RES_D, 0, 0));
     app.pool_ref().close().await;
     verify.pool_ref().close().await;
     s.pool_ref().close().await;
-    cleanup(admin,&db).await;
-    drop_test_identities(base,&nonce).await;
+    cleanup(admin, &db).await;
+    drop_test_identities(base, &nonce).await;
 }
 
 #[tokio::test]
 async fn rr_v2_admission_fresh_mixed_ledger_and_restricted_roles() {
-    let Some(admin) = required_admin() else { return; };
-    exercise(&admin,false).await;
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    exercise(&admin, false).await;
 }
 
 #[tokio::test]
 async fn rr_v2_admission_populated_v41_upgrade() {
-    let Some(admin) = required_admin() else { return; };
-    exercise(&admin,true).await;
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    exercise(&admin, true).await;
 }
