@@ -205,3 +205,34 @@ Fresh and populated-v41 harness tests exercise the actual restricted
 identities, receipt/journal/outbox/event post-state, concurrent admission
 and append, exact refusal reasons and mixed-tree verification. CI evidence
 is recorded on the issue/PR.
+
+
+## Explicit incident containment (migration 045)
+
+For the pinned RR profile, the existing trusted app/verification transition
+`uncertain` is an explicit incident declaration after a bound start: it
+atomically freezes the entire shared population domain and retains the full
+hold. The existing `charge_uncertain` action transfers that full hold to
+spent once, without thawing the domain, producing an artifact or creating a
+settlement frame. Cancel, uncertain and charge_uncertain reject supplied
+evidence/amount/binding claims for RR; the signed settlement path remains
+separate. A rejected signature or invalid settlement is not itself a freeze
+command: the trusted controller must report uncertainty if work might have
+occurred. No automatic crash detector, active worker kill, refund or thaw
+is provided. A trusted app may cause a conservative denial of service.
+
+The shared permit-issuance and byte-egress guard now requires READ COMMITTED
+isolation (including legacy jobs). Locks alone cannot refresh an older
+REPEATABLE READ or SERIALIZABLE snapshot. A disclosure which commits before
+the incident remains a historical fact; a waiting disclosure after its
+commit sees the frozen domain and refuses, rolling back permit consumption.
+This is database decision-time containment, not retraction of bytes already
+returned to a trusted service or an assertion of complete transcript privacy.
+
+Fresh and populated-v44 synthetic tests exercise the prior execution
+prohibition, explicit incident/rollback, held and spent totals, exact start,
+reservation, refund and settlement refusal, concurrent charge, authenticated
+legacy permit issue and disclosure, actual egress lock contention, stale
+snapshot refusal and unchanged permit/disclosure/egress records after refusal.
+The 034 execution and 041 release prohibitions remain unchanged. CI and
+independent-review status are recorded separately on issue #13.
