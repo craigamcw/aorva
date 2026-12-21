@@ -568,7 +568,23 @@ audit clock. The existing inclusion verifier checks path, index, size and root.
 This is verification at ONE signed checkpoint, not database receipt admission,
 append authority, proof of actual settlement, receipt currency, revocation or
 observed-history consistency. A valid historical passing receipt may be obsolete.
-No receipt-to-ledger completeness claim is made for RR, and the existing SQL
-admission/append/release gates are unchanged. Both execution and release of RR
-remain disabled. Neither signed timestamp nor synthetic fixture establishes an
+No receipt-to-ledger completeness claim is made by offline verification.
+Migration 042 below adds a relational delivery obligation for admitted RR
+receipts. Both execution and release of RR remain disabled. Neither signed timestamp nor synthetic fixture establishes an
 independent witness or execution provenance.
+
+## Version-aware authoritative receipt admission and append (042)
+
+Migration 042 preserves the existing version-1 event/checkpoint encoding and
+all historical leaves and signatures. The version-2 domain-prefixed
+canonical receipt's hash is the event's receipt identity. A restricted RR
+definer validates the immutable 041 settlement frame, exact claim and
+chronology, and invokes the same owner-only admission decision as legacy;
+accepted v2 receipts create an outbox obligation atomically. Stale adverse
+retention stays in its journal, intentionally outside accepted-receipt
+completeness. The append definer checks supported receipt protocol and for
+v2 the persisted domain/hash and versioned settlement before validating the
+exact event bytes and consuming the obligation. The trusted administrator's
+designation reconciliation includes both receipt versions. No direct mutation
+path is added. See the RR reference README for the time and trust policy.
+Production RR execution/release are still prohibited.

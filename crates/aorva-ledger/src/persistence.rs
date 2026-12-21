@@ -189,7 +189,7 @@ impl Ledger {
     ///    binding - the leaf hash is the SHA-256 of the submitted canonical
     ///    bytes, the bytes carry the version-1 domain prefix and embed the
     ///    referenced receipt hash, and the referenced receipt exists with
-    ///    protocol version 1;
+    ///    supported protocol version 1 or 2;
     /// 3. inside the definer a transaction-scoped advisory lock keyed on the
     ///    ledger id serialises concurrent appends before the leaf index is
     ///    allocated, and the UNIQUE (ledger_id, receipt_hash) index makes a
@@ -204,7 +204,7 @@ impl Ledger {
     /// recoverably after a crash.
     ///
     /// Unsupported receipt protocol versions fail closed at this boundary
-    /// (version 1 only, matching receipt ingestion and release).
+    /// (versions 1 and 2; event/checkpoint framing stays version 1; RR release remains disabled).
     pub async fn commit_receipt(&self, receipt_hash: &str) -> Result<u64, LedgerError> {
         let mut tx = self
             .pool
@@ -236,7 +236,7 @@ impl Ledger {
             "SELECT job_id, evidence_digest, receipt_hash, seq, \
                     EXTRACT(EPOCH FROM verified_at)::bigint AS epoch \
              FROM verification_receipt \
-             WHERE receipt_hash = $1 AND protocol_version = 1",
+             WHERE receipt_hash = $1 AND protocol_version IN (1,2)",
         )
         .bind(receipt_hash)
         .fetch_optional(&mut *tx)
