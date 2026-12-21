@@ -106,6 +106,40 @@ fn parse_evidence(bytes: &[u8]) -> Result<Evidence, VerificationError> {
     Ok(evidence)
 }
 
+/// Shared checks on authenticated RR token bytes. Only the live start path
+/// additionally requires issuance to have occurred without clock allowance.
+pub(crate) fn validate_token(
+    token: &super::StartTokenPayload,
+    token_bytes: &[u8],
+    now: u64,
+) -> Result<VerifyingKey, VerificationError> {
+    if token_bytes != token_canonical(token).as_bytes() {
+        return Err(VerificationError::TokenCanonical);
+    }
+    if token.job.is_empty() || token.auth_id.is_empty() || token.policy.is_empty() {
+        return Err(VerificationError::TokenShape);
+    }
+    if token.exp <= token.iat
+        || now >= token.exp
+        || token.iat > now.saturating_add(TOKEN_CLOCK_SKEW_SECS)
+    {
+        return Err(VerificationError::TokenWindow);
+    }
+    if token.config_digest != PROFILE_DIGEST {
+        return Err(VerificationError::Profile);
+    }
+    // The fixed profile has delta zero. Caps may conservatively over-reserve
+    // epsilon, but must fit the store's signed integer representation.
+    if token.cap_e < EPSILON_FIXED || token.cap_e > i64::MAX as u64 || token.cap_d != 0 {
+        return Err(VerificationError::Budget);
+    }
+    let worker_vk = vk_from_hex(&token.worker_key).map_err(|_| VerificationError::TokenShape)?;
+    if worker_vk.is_weak() {
+        return Err(VerificationError::TokenShape);
+    }
+    Ok(worker_vk)
+}
+
 /// Verify the exact signed token payload and RR v2 evidence bytes. The
 /// operator key and verification time must come from trusted context, never
 /// the submitted report. The token signature is detached from its aorva1
@@ -127,27 +161,7 @@ pub fn verify(
         .map_err(|_| VerificationError::TokenSignature)?;
     let token =
         parse_start_token_payload(token_bytes).map_err(|_| VerificationError::TokenShape)?;
-    if token_bytes != token_canonical(&token).as_bytes() {
-        return Err(VerificationError::TokenCanonical);
-    }
-    if token.job.is_empty() || token.auth_id.is_empty() || token.policy.is_empty() {
-        return Err(VerificationError::TokenShape);
-    }
-    if token.exp <= token.iat
-        || now >= token.exp
-        || token.iat > now.saturating_add(TOKEN_CLOCK_SKEW_SECS)
-    {
-        return Err(VerificationError::TokenWindow);
-    }
-    if token.config_digest != PROFILE_DIGEST {
-        return Err(VerificationError::Profile);
-    }
-    // The fixed profile has delta zero. Caps may conservatively over-reserve
-    // epsilon, but must fit the store's signed integer representation.
-    if token.cap_e < EPSILON_FIXED || token.cap_e > i64::MAX as u64 || token.cap_d != 0 {
-        return Err(VerificationError::Budget);
-    }
-    let worker_vk = vk_from_hex(&token.worker_key).map_err(|_| VerificationError::TokenShape)?;
+    let worker_vk = validate_token(&token, token_bytes, now)?;
     let sig =
         Signature::from_slice(evidence_sig).map_err(|_| VerificationError::EvidenceSignature)?;
     worker_vk

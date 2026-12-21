@@ -6328,6 +6328,85 @@ impl RrChain {
     }
 }
 
+#[tokio::test]
+async fn rr_v2_signed_start_claims_refused_before_binding() {
+    use aorva_store::signing::{self, rr, rr::VerificationError, StartTokenPayload};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::Signer;
+
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let cap = rr::EPSILON_FIXED;
+    let (db, s, operator, _) = fresh_db(&admin, cap, 0).await;
+    s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    let now = stdx_now();
+    let valid = StartTokenPayload {
+        job: "rr".into(),
+        auth_id: "rr-start".into(),
+        config_digest: rr::PROFILE_DIGEST.into(),
+        policy: POLICY.into(),
+        cap_e: cap,
+        cap_d: 0,
+        worker_key: WK22.into(),
+        iat: now - 1,
+        exp: now + 600,
+    };
+    let mut claims = valid.clone();
+    claims.cap_e -= 1;
+    let mut cases = vec![(claims, VerificationError::Budget)];
+    let mut claims = valid.clone();
+    claims.cap_e = i64::MAX as u64 + 1;
+    cases.push((claims, VerificationError::Budget));
+    let mut claims = valid.clone();
+    claims.cap_d = 1;
+    cases.push((claims, VerificationError::Budget));
+    let mut claims = valid.clone();
+    claims.worker_key = "00".repeat(32);
+    cases.push((claims, VerificationError::TokenShape));
+    let mut claims = valid.clone();
+    claims.worker_key = "invalid".into();
+    cases.push((claims, VerificationError::TokenShape));
+    let mut claims = valid.clone();
+    claims.iat = now + 240;
+    cases.push((claims, VerificationError::TokenWindow));
+    let mut claims = valid.clone();
+    claims.exp = now;
+    cases.push((claims, VerificationError::TokenWindow));
+
+    let mut tokens: Vec<_> = cases
+        .iter()
+        .map(|(p, reason)| (signing::mint_start_token(&operator, p), *reason))
+        .collect();
+    // Re-sign parse-equivalent JSON, so the refusal must be canonicality.
+    let padded = format!("{} ", signing::token_canonical(&valid));
+    let sig = operator.sign(padded.as_bytes()).to_bytes();
+    let token = format!(
+        "aorva1.{}.{}",
+        URL_SAFE_NO_PAD.encode(padded.as_bytes()),
+        URL_SAFE_NO_PAD.encode(sig)
+    );
+    tokens.push((token, VerificationError::TokenCanonical));
+    for (token, expected) in tokens {
+        let err = s.start_execution("rr", &token).await.unwrap_err();
+        assert!(matches!(err, Error::RrVerification(reason) if reason == expected));
+        assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+        let unbound: bool = sqlx::query_scalar(
+            "SELECT auth_id IS NULL AND token_digest IS NULL FROM workload WHERE id='rr'",
+        )
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+        assert!(unbound);
+    }
+    // The otherwise valid control still reaches the production SQL guard.
+    let token = signing::mint_start_token(&operator, &valid);
+    let err = s.start_execution("rr", &token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+    cleanup(&admin, &db).await;
+}
+
 async fn assert_rr_frame(
     s: &Store,
     state: &str,
