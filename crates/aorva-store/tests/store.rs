@@ -6248,6 +6248,45 @@ async fn rr_v2_restricted_app_definer_gate() {
         "RR start requires versioned token binding"
     );
     let chain = RrChain::new(&operator, "rr", "rr-direct", MIN as u64);
+    let err = sqlx::query(
+        "SELECT public.bind_execution_core('rr','rr-direct',$1,$2,$3,$4::numeric,0,$5)",
+    )
+    .bind(ART_OK)
+    .bind(RR)
+    .bind(POLICY)
+    .bind(MIN)
+    .bind(&chain.token_bytes)
+    .execute(&mut c)
+    .await
+    .unwrap_err();
+    let denied = err.as_database_error().unwrap();
+    assert_eq!(denied.code().as_deref(), Some("42501"));
+    assert_eq!(
+        denied.message(),
+        "permission denied for function bind_execution_core"
+    );
+    let valid: serde_json::Value = serde_json::from_slice(&chain.token_bytes).unwrap();
+    let shape = "invalid RR start claims";
+    let window = "RR start outside authoritative time window";
+    for (field, value, reason) in [
+        ("job", serde_json::json!("another-job"), shape),
+        ("cap_d", serde_json::json!(1), shape),
+        ("cap_e", serde_json::json!(u64::MAX), shape),
+        ("worker_key", serde_json::json!("invalid"), shape),
+        ("extra", serde_json::json!(true), shape),
+        ("iat", serde_json::json!(stdx_now() + 240), window),
+        ("exp", serde_json::json!(stdx_now()), window),
+    ] {
+        let mut claims = valid.clone();
+        claims[field] = value;
+        let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
+            .bind(serde_json::to_vec(&claims).unwrap())
+            .execute(&mut c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.as_database_error().unwrap().message(), reason, "{field}");
+        assert_rr_frame(&s, "reserved", (0, 0, MIN as u64, 0), 1, 0).await;
+    }
     let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
         .bind(&chain.token_bytes)
         .execute(&mut c)
