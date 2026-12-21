@@ -435,8 +435,15 @@ async fn exercise(admin: &str, upgrade: bool) {
     let (stale, stale_sig) = signed(&receipt(&chain, "pass", epoch), &verifier);
     assert!(
         matches!(verify.record_rr_receipt("rr","test-verifier",&stale,&stale_sig,Some(&chain.artifact)).await,
-        Err(Error::Db(ref msg)) if msg == "stale receipt rejected: monotonic verification time required")
+        Err(Error::Db(ref msg)) if msg == "error returned from database: stale receipt rejected: monotonic verification time required")
     );
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &stale, &stale_sig, key)
+            .await
+            .unwrap_err(),
+        "stale receipt rejected: monotonic verification time required",
+    );
+    assert_eq!(counts(&s).await, (1, 0, 0, 1));
     let mut failure = receipt(&chain, "fail", epoch);
     failure["committed_at"] = json!(epoch);
     let mut wrong_epoch = failure.clone();
