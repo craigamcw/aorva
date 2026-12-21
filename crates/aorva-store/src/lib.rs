@@ -388,6 +388,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         44,
         include_str!("../../../storage/migrations/044_rr_start_revocation.sql"),
     ),
+    (
+        45,
+        include_str!("../../../storage/migrations/045_rr_incident_containment.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -729,6 +733,11 @@ impl Store {
     }
 
     /// start | cancel | uncertain | charge_uncertain.
+    ///
+    /// For the pinned RR profile, an explicit running-to-uncertain decision
+    /// freezes the whole domain and retains the full hold. A later explicit
+    /// charge_uncertain moves that hold to spent without thawing the domain.
+    /// RR recovery actions accept no evidence claims.
     ///
     /// `reconcile` is NOT accepted here: reconciliation requires the verified
     /// execution-binding chain (operator token -> pinned worker key ->
