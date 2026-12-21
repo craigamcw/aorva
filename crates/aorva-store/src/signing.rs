@@ -215,6 +215,12 @@ pub fn verify_start_token_full(
         .verify(&payload_bytes, &sig)
         .map_err(|_| Error::Invalid)?;
     let payload = parse_start_token_payload(&payload_bytes)?;
+    if payload.config_digest == rr::PROFILE_DIGEST {
+        // Match the detached RR verifier before trusting these bytes at start.
+        operator_vk
+            .verify_strict(&payload_bytes, &sig)
+            .map_err(|_| Error::RrVerification(rr::VerificationError::TokenSignature))?;
+    }
     Ok((payload, payload_bytes))
 }
 

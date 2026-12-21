@@ -772,7 +772,15 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        validate_window(&payload, now)?;
+        if payload.config_digest == signing::rr::PROFILE_DIGEST {
+            use signing::rr::{validate_token, VerificationError};
+            validate_token(&payload, &payload_bytes, now).map_err(Error::RrVerification)?;
+            if payload.iat > now {
+                return Err(Error::RrVerification(VerificationError::TokenWindow));
+            }
+        } else {
+            validate_window(&payload, now)?;
+        }
         let token_digest = signing::digest_hex(&payload_bytes);
         let state: String = sqlx::query(
             "SELECT bind_execution($1, $2, $3, $4, $5, $6::numeric, $7::numeric) AS state",

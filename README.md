@@ -55,6 +55,8 @@ signed failures and revocations without artifact access. Migration 042 supplies 
 restricts admission to the versioned frame and reuses the existing receipt,
 journal, outbox and ledger append authority. The database rechecks expiry for passing receipts after acquiring the publication
 and receipt locks. Signed revocations can still arrive after expiry.
+Before requesting a start, Rust checks the pinned RR token's exact signed bytes,
+worker key, budget and validity window, with no allowance for future issuance.
 RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
