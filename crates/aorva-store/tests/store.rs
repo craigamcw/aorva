@@ -6264,6 +6264,10 @@ struct RrChain {
 
 impl RrChain {
     fn new(operator: &SigningKey, job: &str, auth: &str, cap: u64) -> Self {
+        Self::with_expiry(operator, job, auth, cap, stdx_now() + 600)
+    }
+
+    fn with_expiry(operator: &SigningKey, job: &str, auth: &str, cap: u64, exp: u64) -> Self {
         use aorva_store::signing::{self, rr, StartTokenPayload};
         use ed25519_dalek::Signer;
         let worker = SigningKey::from_bytes(&[0x22; 32]);
@@ -6276,7 +6280,7 @@ impl RrChain {
             cap_e: cap,
             cap_d: 0,
             iat: now - 1,
-            exp: now + 600,
+            exp,
             worker_key: signing::vk_hex(&worker.verifying_key()),
         };
         let token = signing::mint_start_token(operator, &payload);

@@ -539,3 +539,131 @@ async fn rr_v2_admission_populated_v41_upgrade() {
     };
     exercise(&admin, true).await;
 }
+
+#[tokio::test]
+async fn rr_v2_pass_expires_while_waiting_for_publication_lock() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let cap = rr::EPSILON_FIXED + 1; // full-cap charge, not the smaller report
+    let (db, s, operator, verifier) = fresh_db(&admin, cap, 0).await;
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!(
+        "rrwait{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
+    let config = aorva_store::StoreConfig {
+        operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+        verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+    };
+    let app = Store::connect_with_config(&app_url, 2, &config)
+        .await
+        .unwrap();
+    let verify = Store::connect_with_config(&verify_url, 4, &config)
+        .await
+        .unwrap();
+    let expiry = stdx_now() + 10;
+    let chain = RrChain::with_expiry(&operator, "rr", "rr-wait", cap, expiry);
+    app.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    let err = app.start_execution("rr", &chain.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
+    // Harness-only removal after asserting the production guard.
+    sqlx::query("ALTER TABLE public.workload DROP CONSTRAINT rr_v2_execution_disabled")
+        .execute(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.start_execution("rr", &chain.token).await.unwrap(),
+        "running"
+    );
+    assert_eq!(
+        chain.settle(&verify, &chain.artifact).await.unwrap(),
+        "committed"
+    );
+    let epoch: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM happened_at))::bigint FROM accounting_event WHERE job_id='rr' AND event='committed'")
+        .fetch_one(s.pool_ref()).await.unwrap();
+    let epoch = epoch as u64;
+    assert!(epoch < expiry);
+    let (bytes, sig) = signed(&receipt(&chain, "pass", epoch), &verifier);
+    let mut holder = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aorva_publication:rr', 0))")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // Observe an actual waiter on this transaction before expiry. A slow
+    // setup, unrelated database error or timeout must fail the control.
+    let hold_until_expired = async {
+        loop {
+            let (blocked, now): (bool, i64) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype='advisory' AND NOT granted \
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), \
+                 floor(extract(epoch FROM clock_timestamp()))::bigint",
+            )
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+            assert!(now < expiry as i64, "no pre-expiry waiter observed");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
+            .bind(expiry as f64)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.rollback().await.unwrap();
+    };
+    let artifact = Some(chain.artifact.as_slice());
+    let pass = || verify.record_rr_receipt("rr", "test-verifier", &bytes, &sig, artifact);
+    let (result, ()) = tokio::join!(pass(), hold_until_expired);
+    assert!(
+        matches!(result, Err(Error::Db(ref msg)) if msg == "error returned from database: RR receipt outside authoritative time window"),
+        "{result:?}"
+    );
+    assert_eq!(counts(&s).await, (0, 0, 0, 0));
+    let key = signing::vk_hex(&verifier.verifying_key());
+    assert_sql_error(
+        sql_receipt(&verify, "rr", &bytes, &sig, &key)
+            .await
+            .unwrap_err(),
+        "RR receipt outside authoritative time window",
+    );
+    assert!(matches!(
+        pass().await,
+        Err(Error::RrReceipt(rr::receipt::ReceiptError::Time))
+    ));
+    assert_eq!(counts(&s).await, (0, 0, 0, 0));
+    assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
+
+    // A post-expiry revocation can still be recorded without artifact bytes.
+    let mut denial = receipt(&chain, "revoked", expiry);
+    denial["committed_at"] = json!(epoch);
+    let (revoked, signature) = signed(&denial, &verifier);
+    let revoke = || verify.record_rr_receipt("rr", "test-verifier", &revoked, &signature, None);
+    assert_eq!(revoke().await.unwrap(), AdmissionOutcome::Accepted);
+    assert_eq!(revoke().await.unwrap(), AdmissionOutcome::AcceptedReplay);
+    assert_eq!(counts(&s).await, (1, 0, 1, 0));
+    assert_rr_frame(&s, "committed", (cap, 0, 0, 0), 3, 1).await;
+    assert!(!verify
+        .release_check(
+            "rr",
+            &signing::digest_hex(&chain.artifact),
+            rr::PROFILE_DIGEST,
+            POLICY
+        )
+        .await
+        .unwrap());
+    app.pool_ref().close().await;
+    verify.pool_ref().close().await;
+    s.pool_ref().close().await;
+    cleanup(&admin, &db).await;
+    drop_test_identities(base, &nonce).await;
+}
