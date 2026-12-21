@@ -423,7 +423,13 @@ fn rr_adverse_survives_missing_artifact_and_expiry_but_refuses_substitution() {
             bytes,
             signature: &signature,
         };
-        check_adverse(&f.trust(), &frame, &bundle.token, &bundle.evidence, &receipt)
+        check_adverse(
+            &f.trust(),
+            &frame,
+            &bundle.token,
+            &bundle.evidence,
+            &receipt,
+        )
     };
     let mut body = f.body();
     body["committed_at"] = json!(14);
@@ -434,9 +440,37 @@ fn rr_adverse_survives_missing_artifact_and_expiry_but_refuses_substitution() {
     body["verdict"] = json!("revoked");
     let bytes = encode(&body);
     let revoked = check(&bytes, &signer).unwrap();
+    // Python cryptography, sorted compact JSON and the public fixture key.
+    assert_eq!(
+        revoked.receipt_hash(),
+        "6ee2a32b462182c84d8958df9ae2ef0b87dfb8826305c6b26684686c53e68c20"
+    );
     assert_eq!(revoked.verdict(), Adverse::Revoked);
     assert_eq!(revoked.verified_at(), 35);
     assert_eq!(revoked.evidence_digest(), pass.evidence_digest());
+    let signature = signer.sign(&bytes).to_bytes();
+    let receipt = SignedBytes {
+        bytes: &bytes,
+        signature: &signature,
+    };
+    let other = Settlement {
+        evidence_digest: pass.artifact_digest(),
+        committed_at: frame.committed_at,
+    };
+    let verify = |context: &Settlement<'_>, evidence: &SignedBytes<'_>| {
+        check_adverse(&f.trust(), context, &bundle.token, evidence, &receipt)
+    };
+    assert_eq!(verify(&other, &bundle.evidence), Err(ReceiptError::Binding));
+    let wrong_signature = SignedBytes {
+        bytes: bundle.evidence.bytes,
+        signature: &signature,
+    };
+    assert_eq!(
+        verify(&frame, &wrong_signature),
+        Err(ReceiptError::Chain(
+            rr::VerificationError::EvidenceSignature
+        ))
+    );
     Fixture::new().check_resigned(&bytes, ReceiptError::Shape);
     let foreign = SigningKey::from_bytes(&[0x55; 32]);
     assert_eq!(check(&bytes, &foreign), Err(ReceiptError::Signature));
@@ -452,10 +486,22 @@ fn rr_adverse_survives_missing_artifact_and_expiry_but_refuses_substitution() {
         ("version", json!(1), ReceiptError::Binding),
         ("epsilon_fixed", json!(0), ReceiptError::Binding),
         ("delta_fixed", json!(1), ReceiptError::Binding),
-        ("artifact_digest", json!("a".repeat(64)), ReceiptError::Binding),
-        ("evidence_digest", json!("b".repeat(64)), ReceiptError::Binding),
+        (
+            "artifact_digest",
+            json!("a".repeat(64)),
+            ReceiptError::Binding,
+        ),
+        (
+            "evidence_digest",
+            json!("b".repeat(64)),
+            ReceiptError::Binding,
+        ),
         ("token_digest", json!("c".repeat(64)), ReceiptError::Binding),
-        ("config_digest", json!("d".repeat(64)), ReceiptError::Binding),
+        (
+            "config_digest",
+            json!("d".repeat(64)),
+            ReceiptError::Binding,
+        ),
         ("policy", json!("other"), ReceiptError::Binding),
         ("job", json!("other"), ReceiptError::Binding),
         ("auth_id", json!("other"), ReceiptError::Binding),

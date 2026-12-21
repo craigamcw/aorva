@@ -1,8 +1,8 @@
 //! Pure checks before a future locked admission transaction. No write authority.
 use super::{
     digest_hex, parse_start_token_payload, verify, verify_receipt, ReceiptBundle, ReceiptError,
-    ReceiptTrust, Signature, SignedBytes, VerifiedReceipt, EPSILON_FIXED, MECHANISM, PROFILE_DIGEST,
-    RECEIPT_VERSION,
+    ReceiptTrust, Signature, SignedBytes, VerifiedReceipt, EPSILON_FIXED, MECHANISM,
+    PROFILE_DIGEST, RECEIPT_VERSION,
 };
 use serde_json::{json, Value};
 
