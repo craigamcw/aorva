@@ -6284,7 +6284,11 @@ async fn rr_v2_restricted_app_definer_gate() {
             .execute(&mut c)
             .await
             .unwrap_err();
-        assert_eq!(err.as_database_error().unwrap().message(), reason, "{field}");
+        assert_eq!(
+            err.as_database_error().unwrap().message(),
+            reason,
+            "{field}"
+        );
         assert_rr_frame(&s, "reserved", (0, 0, MIN as u64, 0), 1, 0).await;
     }
     let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
