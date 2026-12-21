@@ -50,7 +50,10 @@ Migration 041 adds a restricted settlement and immutable signed-evidence
 foundation, while retaining the execution gate and explicitly denying RR
 legacy receipt admission and release. An offline v2 receipt and inclusion
 auditor adds an explicitly scoped signed-claim verification contract without
-enabling database receipt admission, append or publication. The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
+enabling database receipt admission, append or publication. Rust also checks passing receipts against an expected settlement and authenticates
+signed failures and revocations without artifact access. These checks rely on
+a caller-supplied settlement and clock. RR remains disabled.
+The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
 not provenance or end-to-end differential privacy.
 

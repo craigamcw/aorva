@@ -4,6 +4,8 @@
 //! Success authenticates claims as of a verifier-asserted time. It is NOT
 //! receipt admission, proof of settlement, currency, or permission to release.
 
+pub mod admission;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 
