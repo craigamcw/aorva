@@ -207,7 +207,7 @@ async fn exercise(admin: &str, upgrade: bool) {
             .fetch_one(s.pool_ref())
             .await
             .unwrap(),
-        42
+        43
     );
     let base = admin.rsplit_once('/').unwrap().0;
     let nonce = format!(
@@ -643,32 +643,7 @@ async fn rr_v2_pass_expires_while_waiting_for_publication_lock() {
         .await
         .unwrap();
 
-    // Observe an actual waiter on this transaction before expiry. A slow
-    // setup, unrelated database error or timeout must fail the control.
-    let hold_until_expired = async {
-        loop {
-            let (blocked, now): (bool, i64) = sqlx::query_as(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks \
-                 WHERE locktype='advisory' AND NOT granted \
-                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), \
-                 floor(extract(epoch FROM clock_timestamp()))::bigint",
-            )
-            .fetch_one(&mut *holder)
-            .await
-            .unwrap();
-            assert!(now < expiry as i64, "no pre-expiry waiter observed");
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
-            .bind(expiry as f64)
-            .execute(&mut *holder)
-            .await
-            .unwrap();
-        holder.rollback().await.unwrap();
-    };
+    let hold_until_expired = hold_for_waiter(holder, expiry);
     let artifact = Some(chain.artifact.as_slice());
     let pass = || verify.record_rr_receipt("rr", "test-verifier", &bytes, &sig, artifact);
     let (result, ()) = tokio::join!(pass(), hold_until_expired);
@@ -714,4 +689,113 @@ async fn rr_v2_pass_expires_while_waiting_for_publication_lock() {
     s.pool_ref().close().await;
     cleanup(&admin, &db).await;
     drop_test_identities(base, &nonce).await;
+}
+
+#[tokio::test]
+async fn rr_v2_locked_start_populated_v42_expiry_and_cancellation() {
+    let Some(admin) = required_admin() else {
+        return;
+    };
+    let cap = rr::EPSILON_FIXED;
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
+    let config = aorva_store::StoreConfig {
+        operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+        verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+    };
+    let url = legacy_snapshot(&admin, 42).await;
+    let s = Store::connect_with_config(&url, 4, &config).await.unwrap();
+    for (version, sql) in Store::published_migrations()
+        .iter()
+        .filter(|(v, _)| *v <= 42)
+    {
+        sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
+            .bind(signing::digest_hex(sql.as_bytes()))
+            .bind(version)
+            .execute(s.pool_ref())
+            .await
+            .unwrap();
+    }
+    let db = url.rsplit_once('/').unwrap().1.to_owned();
+    s.seed(cap, 0, POLICY).await.unwrap();
+    s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    s.install_schema().await.unwrap();
+    s.install_schema().await.unwrap();
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!(
+        "rrstart{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, _) = provision_test_identities(base, &db, &nonce).await;
+    let app = Store::connect_with_config(&app_url, 2, &config)
+        .await
+        .unwrap();
+    let expiry = stdx_now() + 10;
+    let chain = RrChain::with_expiry(&operator, "rr", "rr-start", cap, expiry);
+    let mut holder = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aorva_publication:rr', 0))")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let hold_until_expired = hold_for_waiter(holder, expiry);
+    let (result, ()) = tokio::join!(app.start_execution("rr", &chain.token), hold_until_expired);
+    assert!(
+        matches!(result, Err(Error::Db(ref msg)) if msg == "error returned from database: RR start outside authoritative time window"),
+        "{result:?}"
+    );
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+    let unbound: bool = sqlx::query_scalar(
+        "SELECT auth_id IS NULL AND token_digest IS NULL FROM workload WHERE id='rr'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(unbound);
+    let live = RrChain::new(&operator, "rr", "rr-start", cap);
+    let err = app.start_execution("rr", &live.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
+    app.transition("rr", "cancel", None, None, None)
+        .await
+        .unwrap();
+    let err = app.start_execution("rr", &live.token).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg == "error returned from database: authorisation binding requires reserved state")
+    );
+    assert_rr_frame(&s, "cancelled", (0, 0, 0, 0), 2, 0).await;
+    app.pool_ref().close().await;
+    s.pool_ref().close().await;
+    cleanup(&admin, &db).await;
+    drop_test_identities(base, &nonce).await;
+}
+
+// Observe an actual waiter on this transaction before expiry. A slow
+// setup, unrelated database error or timeout must fail the control.
+async fn hold_for_waiter(mut holder: sqlx::Transaction<'_, sqlx::Postgres>, expiry: u64) {
+    loop {
+        let (blocked, now): (bool, i64) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+             WHERE locktype='advisory' AND NOT granted \
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), \
+             floor(extract(epoch FROM clock_timestamp()))::bigint",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        assert!(now < expiry as i64, "no pre-expiry waiter observed");
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
+        .bind(expiry as f64)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.rollback().await.unwrap();
 }

@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 42,
+        versions_after, 43,
         "re-running install_schema must be a no-op"
     );
 
@@ -1781,7 +1781,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 42, "each migration must be recorded exactly once");
+    assert_eq!(rows, 43, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2711,7 +2711,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 42,
+            n, 43,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2720,7 +2720,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 42,
+            checksums, 43,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2798,6 +2798,16 @@ async fn privileged_functions_keep_catalog_security_invariants() {
         (
             "bind_execution",
             "job text, p_auth_id text, p_token_digest text, p_config text, p_policy text, p_cap_e numeric, p_cap_d numeric",
+            &["aorva_app"],
+        ),
+        (
+            "bind_execution_core",
+            "job text, p_auth_id text, p_token_digest text, p_config text, p_policy text, p_cap_e numeric, p_cap_d numeric, p_token bytea",
+            &[],
+        ),
+        (
+            "bind_rr_v2_execution",
+            "p_job text, p_token bytea",
             &["aorva_app"],
         ),
         (
@@ -3228,7 +3238,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 42,
+        n, 43,
         "the populated v20 database reaches the current history"
     );
 
@@ -6175,7 +6185,7 @@ async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
             .fetch_one(s.pool_ref())
             .await
             .unwrap();
-        assert_eq!(version, if budget == MIN { 42 } else { 33 });
+        assert_eq!(version, if budget == MIN { 43 } else { 33 });
         assert_eq!(s.totals().await.unwrap(), before);
         assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
         assert_eq!(
@@ -6198,7 +6208,7 @@ async fn rr_v2_restricted_app_definer_gate() {
     };
     const RR: &str = "a1f4e560d8d41bb3e53aa537d2f65c873bab69ce0dcc3074491392160724902a";
     const MIN: i64 = 1_098_612_289;
-    let (db, s, _, _) = fresh_db(&admin, MIN as u64 * 3, 10).await;
+    let (db, s, operator, _) = fresh_db(&admin, MIN as u64 * 3, 10).await;
     let base = admin.rsplit_once('/').unwrap().0;
     let nonce = format!(
         "rr{}",
@@ -6233,6 +6243,59 @@ async fn rr_v2_restricted_app_definer_gate() {
             .execute(&mut c)
             .await
             .unwrap_err();
+    assert_eq!(
+        err.as_database_error().unwrap().message(),
+        "RR start requires versioned token binding"
+    );
+    let chain = RrChain::new(&operator, "rr", "rr-direct", MIN as u64);
+    let err = sqlx::query(
+        "SELECT public.bind_execution_core('rr','rr-direct',$1,$2,$3,$4::numeric,0,$5)",
+    )
+    .bind(ART_OK)
+    .bind(RR)
+    .bind(POLICY)
+    .bind(MIN)
+    .bind(&chain.token_bytes)
+    .execute(&mut c)
+    .await
+    .unwrap_err();
+    let denied = err.as_database_error().unwrap();
+    assert_eq!(denied.code().as_deref(), Some("42501"));
+    assert_eq!(
+        denied.message(),
+        "permission denied for function bind_execution_core"
+    );
+    let valid: serde_json::Value = serde_json::from_slice(&chain.token_bytes).unwrap();
+    let shape = "invalid RR start claims";
+    let window = "RR start outside authoritative time window";
+    for (field, value, reason) in [
+        ("job", serde_json::json!("another-job"), shape),
+        ("cap_d", serde_json::json!(1), shape),
+        ("cap_e", serde_json::json!(u64::MAX), shape),
+        ("worker_key", serde_json::json!("invalid"), shape),
+        ("extra", serde_json::json!(true), shape),
+        ("iat", serde_json::json!(stdx_now() + 240), window),
+        ("exp", serde_json::json!(stdx_now()), window),
+    ] {
+        let mut claims = valid.clone();
+        claims[field] = value;
+        let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
+            .bind(serde_json::to_vec(&claims).unwrap())
+            .execute(&mut c)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().message(),
+            reason,
+            "{field}"
+        );
+        assert_rr_frame(&s, "reserved", (0, 0, MIN as u64, 0), 1, 0).await;
+    }
+    let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
+        .bind(&chain.token_bytes)
+        .execute(&mut c)
+        .await
+        .unwrap_err();
     let db_err = err.as_database_error().unwrap();
     assert_eq!(db_err.code().as_deref(), Some("23514"));
     assert_eq!(db_err.constraint(), Some("rr_v2_execution_disabled"));
@@ -6820,7 +6883,7 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     .fetch_one(s.pool_ref())
     .await
     .unwrap();
-    assert_eq!((version, count), (42, 0));
+    assert_eq!((version, count), (43, 0));
     assert!(!s
         .release_check("legacy", ART_OK, CFG_A, POLICY)
         .await

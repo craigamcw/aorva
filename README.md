@@ -57,6 +57,8 @@ journal, outbox and ledger append authority. The database rechecks expiry for pa
 and receipt locks. Signed revocations can still arrive after expiry.
 Before requesting a start, Rust checks the pinned RR token's exact signed bytes,
 worker key, budget and validity window, with no allowance for future issuance.
+Migration 043 checks RR issuance and expiry against the database clock under
+lock. The legacy digest-only start path refuses this profile.
 RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
