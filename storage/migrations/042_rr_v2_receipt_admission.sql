@@ -111,66 +111,7 @@ BEGIN
     IF p_eps IS DISTINCT FROM 1098612289::numeric OR p_delta IS DISTINCT FROM 0::numeric
        OR p_accountant IS DISTINCT FROM 'aorva-rr-001'
        OR w.d IS DISTINCT FROM 0::numeric
-       OR w.artifact_digest IS NULL OR w.artifact_digest !~ '^[0-9a-f]{64}
-  IF EXISTS (SELECT 1 FROM public.verification_receipt
-             WHERE job_id = job AND receipt_hash = p_receipt_hash) THEN
-    RETURN 'accepted_replay';
-  END IF;
-  IF EXISTS (SELECT 1 FROM public.verification_adverse_journal
-             WHERE job_id = job AND receipt_hash = p_receipt_hash) THEN
-    RETURN 'retained_duplicate';
-  END IF;
-
-  -- The frame's accepted maximum, under the locks.
-  SELECT MAX(verified_at) INTO v_max FROM public.verification_receipt
-   WHERE job_id = job AND evidence_digest = p_digest;
-
-  IF v_max IS NOT NULL AND to_timestamp(p_verified_at) < v_max THEN
-    -- STALE: a verified ADVERSE receipt is RETAINED here, under the same
-    -- locks and in the same transaction (R34-H01: no savepoint, no lock
-    -- release). A stale PASS is refused unchanged (034 semantics) - only
-    -- adverse verdicts are retention candidates.
-    IF p_verdict = 'pass' THEN
-      RAISE EXCEPTION 'stale receipt rejected: monotonic verification time required';
-    END IF;
-    SELECT COALESCE(MAX(seq), 0) INTO v_frame_max_seq
-      FROM public.verification_receipt
-     WHERE job_id = job AND evidence_digest = p_digest;
-    INSERT INTO verification_adverse_journal (
-      receipt_hash, job_id, evidence_digest, verifier_vk, verdict,
-      receipt_canonical, receipt_sig, verified_at,
-      frame_max_seq_at_retention)
-    VALUES (
-      p_receipt_hash, job, p_digest, p_verifier_vk, p_verdict,
-      p_receipt_canonical, p_receipt_sig, to_timestamp(p_verified_at),
-      v_frame_max_seq)
-    ON CONFLICT (receipt_hash) DO NOTHING;
-    RETURN 'retained_new';
-  END IF;
-
-  -- ADMISSION: the accepted-receipt obligation, atomically with the
-  -- retained-journal alternative above (same locks, same transaction).
-  SELECT COALESCE(MAX(seq), 0) + 1 INTO v_next_seq
-    FROM public.verification_receipt
-   WHERE job_id = job AND evidence_digest = p_digest;
-  INSERT INTO public.verification_receipt(
-    job_id, evidence_digest, epsilon_fixed, delta_fixed, accountant, verifier,
-    verdict, verified_at, verifier_vk, receipt_sig, token_digest, receipt_hash,
-    seq, receipt_canonical, protocol_version)
-  VALUES (job, p_digest, p_eps, p_delta, p_accountant, p_verifier,
-          p_verdict, to_timestamp(p_verified_at), p_verifier_vk, p_receipt_sig,
-          p_token_digest, p_receipt_hash, v_next_seq,
-          p_receipt_canonical, p_protocol_version);
-  -- The durable completeness obligation: delivered by the ledger's
-  -- authoritative append (append_receipt_ledger_event), which consumes the
-  -- row in the same transaction that inserts the event.
-  INSERT INTO public.ledger_outbox(receipt_hash)
-    VALUES (p_receipt_hash)
-    ON CONFLICT (receipt_hash) DO NOTHING;
-  RETURN 'accepted';
-END;
-$$;
-
+       OR w.artifact_digest IS NULL OR w.artifact_digest !~ '^[0-9a-f]{64}$'
        OR left(p_receipt_canonical, length('AORVA-RR-RECEIPT-v2' || chr(10)))
             IS DISTINCT FROM 'AORVA-RR-RECEIPT-v2' || chr(10)
        OR p_receipt_hash IS DISTINCT FROM encode(sha256(convert_to(p_receipt_canonical,'UTF8')), 'hex') THEN
