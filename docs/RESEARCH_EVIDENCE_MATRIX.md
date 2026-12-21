@@ -72,7 +72,26 @@ comparative campaign is claimed.
 | Offline v2 authenticated claim consistency and legacy refusal | `signing::rr::verify`; Rust signed fixture and re-signed negative cases; legacy Rust parser and Python receipt verifier downgrade controls | Verify the exact two signed byte strings with trusted operator key and current time; fixed profile, version, job, auth, policy, token digest and bound. No database writes, receipt, artifact-byte validation or execution provenance. Validated by main `d3a6717` [CI #115](https://github.com/craigamcw/aorva/actions/runs/50320354557): 7 RR Rust, 15 Python RR, positive legacy receipt and three re-signed refusal controls. The offline verifier alone does not settle.  |
 | Candidate RR v2 settlement foundation (041) | Restricted definer, same private 033 charge body, atomic versioned signed bytes + event; legacy SQL settlement, legacy receipt admission and release refuse RR; Rust envelope/digest check | Test-only running frame after removing execution-disabled CHECK in a disposable harness database; ordinary installations retain the CHECK. SQL relies on the trusted Rust verification boundary for signatures/canonical bytes/artifact validation. Validated at main `1fad62a` [CI #123](https://github.com/craigamcw/aorva/actions/runs/50328482660): 65 store integration tests including both named RR settlement tests; no end-to-end execution or release claim. |
 | Offline v2 passing-receipt and ledger-inclusion verifier | Python-generated synthetic signed receipt, checkpoint and mixed-tree proof; Rust authenticates the full chain, fixed RR profile, exact artifact, receipt and ledger bindings; re-signed claim and inclusion-substitution controls | Passing receipt only; trust roots/expected context and audit clock independent of input, historic verification time signer-asserted. No admission, append, currency/revocation, settlement proof, release, externally witnessed consistency or completeness. CI status belongs in PR/issue. |
+| RR pre-admission checks (#13) | `receipt::admission`, synthetic re-signed controls in `receipt_v2.rs`. See PR for CI results. | Caller supplies the active settled evidence digest, committed epoch, clock and trust roots. No database read, admission, persistence, effective receipt selection or change to release eligibility. |
 | Future RR execution and publication | Outstanding: mechanism-aware start boundary; profile-specific receipt/ledger and controlled publication contract, incident/freeze semantics, concurrency/retries/revocation and leakage tests in the enabled protocol | RR execution stays disabled and receipt/release denied; conditional composition and full transcript leakage assessment remain outstanding |
+
+### RR receipt time and retention policy (candidate)
+
+For a new pass, require issuance <= settlement <= signed verification <= database
+time < token expiry, in whole seconds. Historical audits remain available.
+For a failure or revocation use the separate `AORVA-RR-ADVERSE-v2` domain
+followed by LF and canonical v2 receipt JSON with an additional numeric
+`committed_at` field and verdict `fail` or `revoked`. Check the signed chain
+at issuance to validate its bindings only. Accept a denial for examination
+even after expiry when settlement <= signed verification <= database time.
+The persisted evidence identifies the artifact even when its bytes are absent.
+Signed epochs are assertions. The verifier cannot prove when a signature was made.
+
+A future restricted SQL transaction must recheck the active committed event
+and immutable evidence under lock, retain stale adverse reports, prefer adverse
+verdicts at equal times and atomically journal each admission with its unique
+ledger obligation. A rejected or unclassifiable report cannot authorise release.
+The Rust checks alone establish none of those database properties.
 
 ## What the matrix does NOT claim
 

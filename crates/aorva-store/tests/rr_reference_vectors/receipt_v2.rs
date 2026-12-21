@@ -373,3 +373,102 @@ fn rr_receipt_v2_rejects_an_alternate_valid_signed_chain() {
     );
     assert_eq!(f.verify().unwrap(), before);
 }
+
+use aorva_store::signing::rr::receipt::admission::{
+    check_adverse, check_pass, Adverse, Settlement, VerifiedAdverse, ADVERSE_DOMAIN,
+};
+
+#[test]
+fn rr_pass_preflight_checks_active_settlement_and_expiry() {
+    let mut f = Fixture::new();
+    let historical = f.verify().unwrap();
+    let mut frame = Settlement {
+        evidence_digest: historical.evidence_digest(),
+        committed_at: 15,
+    };
+    f.now = 19;
+    assert!(check_pass(&f.trust(), &frame, &f.bundle()).is_ok());
+    f.now = 20;
+    let check = |s: &Settlement<'_>| check_pass(&f.trust(), s, &f.bundle());
+    assert_eq!(check(&frame), Err(ReceiptError::Time));
+    assert!(f.verify().is_ok());
+    f.now = 19;
+    let check = |s: &Settlement<'_>| check_pass(&f.trust(), s, &f.bundle());
+    frame.committed_at = 16;
+    assert_eq!(check(&frame), Err(ReceiptError::Time));
+    frame.committed_at = 9;
+    assert_eq!(check(&frame), Err(ReceiptError::Time));
+    frame.committed_at = 15;
+    frame.evidence_digest = historical.artifact_digest();
+    assert_eq!(check(&frame), Err(ReceiptError::Binding));
+    frame.evidence_digest = historical.evidence_digest();
+    assert_eq!(check(&frame).unwrap().receipt_hash(), f.expected_hash);
+}
+
+#[test]
+fn rr_adverse_survives_missing_artifact_and_expiry_but_refuses_substitution() {
+    let mut f = Fixture::new();
+    let pass = f.verify().unwrap();
+    let frame = Settlement {
+        evidence_digest: pass.evidence_digest(),
+        committed_at: 14,
+    };
+    f.artifact.clear();
+    let bundle = f.bundle();
+    let signer = SigningKey::from_bytes(&[0x33; 32]);
+    assert_eq!(signer.verifying_key(), f.verifier);
+    let check = |bytes: &[u8], key: &SigningKey| -> Result<VerifiedAdverse, ReceiptError> {
+        let signature = key.sign(bytes).to_bytes();
+        let receipt = SignedBytes {
+            bytes,
+            signature: &signature,
+        };
+        check_adverse(&f.trust(), &frame, &bundle.token, &bundle.evidence, &receipt)
+    };
+    let mut body = f.body();
+    body["committed_at"] = json!(14);
+    body["verified_at"] = json!(35);
+    let encode = |v: &Value| format!("{ADVERSE_DOMAIN}{v}").into_bytes();
+    assert_eq!(check(&encode(&body), &signer), Err(ReceiptError::Verdict));
+    assert_eq!(check(&f.receipt, &signer), Err(ReceiptError::Shape));
+    body["verdict"] = json!("revoked");
+    let bytes = encode(&body);
+    let revoked = check(&bytes, &signer).unwrap();
+    assert_eq!(revoked.verdict(), Adverse::Revoked);
+    assert_eq!(revoked.verified_at(), 35);
+    assert_eq!(revoked.evidence_digest(), pass.evidence_digest());
+    Fixture::new().check_resigned(&bytes, ReceiptError::Shape);
+    let foreign = SigningKey::from_bytes(&[0x55; 32]);
+    assert_eq!(check(&bytes, &foreign), Err(ReceiptError::Signature));
+    let mut padded = bytes.clone();
+    padded.push(b' ');
+    assert_eq!(check(&padded, &signer), Err(ReceiptError::Canonical));
+    for (key, replacement, error) in [
+        ("committed_at", json!(13), ReceiptError::Binding),
+        ("verified_at", json!(13), ReceiptError::Time),
+        ("verified_at", json!(41), ReceiptError::Time),
+        ("verifier_id", json!("other"), ReceiptError::Verifier),
+        ("verdict", json!("unknown"), ReceiptError::Verdict),
+        ("version", json!(1), ReceiptError::Binding),
+        ("epsilon_fixed", json!(0), ReceiptError::Binding),
+        ("delta_fixed", json!(1), ReceiptError::Binding),
+        ("artifact_digest", json!("a".repeat(64)), ReceiptError::Binding),
+        ("evidence_digest", json!("b".repeat(64)), ReceiptError::Binding),
+        ("token_digest", json!("c".repeat(64)), ReceiptError::Binding),
+        ("config_digest", json!("d".repeat(64)), ReceiptError::Binding),
+        ("policy", json!("other"), ReceiptError::Binding),
+        ("job", json!("other"), ReceiptError::Binding),
+        ("auth_id", json!("other"), ReceiptError::Binding),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = replacement;
+        assert_eq!(check(&encode(&bad), &signer), Err(error), "{key}");
+    }
+    body["verdict"] = json!("fail");
+    body["verified_at"] = json!(14);
+    let failure = check(&encode(&body), &signer).unwrap();
+    assert_eq!(failure.verdict(), Adverse::Fail);
+    assert_ne!(failure.receipt_hash(), revoked.receipt_hash());
+    assert_eq!(check(&bytes, &signer).unwrap(), revoked);
+    assert!(f.artifact.is_empty());
+}
