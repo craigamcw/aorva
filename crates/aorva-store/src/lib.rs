@@ -380,6 +380,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         42,
         include_str!("../../../storage/migrations/042_rr_v2_receipt_admission.sql"),
     ),
+    (
+        43,
+        include_str!("../../../storage/migrations/043_rr_locked_start.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
@@ -778,9 +782,15 @@ impl Store {
             if payload.iat > now {
                 return Err(Error::RrVerification(VerificationError::TokenWindow));
             }
-        } else {
-            validate_window(&payload, now)?;
+            let state: String = sqlx::query_scalar("SELECT public.bind_rr_v2_execution($1, $2)")
+                .bind(job)
+                .bind(&payload_bytes)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_db)?;
+            return parse_state(&state);
         }
+        validate_window(&payload, now)?;
         let token_digest = signing::digest_hex(&payload_bytes);
         let state: String = sqlx::query(
             "SELECT bind_execution($1, $2, $3, $4, $5, $6::numeric, $7::numeric) AS state",
