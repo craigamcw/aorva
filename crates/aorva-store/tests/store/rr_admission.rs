@@ -207,7 +207,7 @@ async fn exercise(admin: &str, upgrade: bool) {
             .fetch_one(s.pool_ref())
             .await
             .unwrap(),
-        43
+        44
     );
     let base = admin.rsplit_once('/').unwrap().0;
     let nonce = format!(
@@ -776,6 +776,16 @@ async fn rr_v2_locked_start_populated_v42_expiry_and_cancellation() {
 // Observe an actual waiter on this transaction before expiry. A slow
 // setup, unrelated database error or timeout must fail the control.
 async fn hold_for_waiter(mut holder: sqlx::Transaction<'_, sqlx::Postgres>, expiry: u64) {
+    observe_waiter(&mut holder, expiry).await;
+    sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
+        .bind(expiry as f64)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.rollback().await.unwrap();
+}
+
+async fn observe_waiter(holder: &mut sqlx::PgConnection, expiry: u64) {
     loop {
         let (blocked, now): (bool, i64) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM pg_locks \
@@ -786,16 +796,159 @@ async fn hold_for_waiter(mut holder: sqlx::Transaction<'_, sqlx::Postgres>, expi
         .fetch_one(&mut *holder)
         .await
         .unwrap();
-        assert!(now < expiry as i64, "no pre-expiry waiter observed");
+        assert!(now < expiry as i64, "no waiter before deadline");
         if blocked {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
-        .bind(expiry as f64)
+}
+
+async fn exercise_start_revocation(admin: &str, upgrade: bool) {
+    let cap = rr::EPSILON_FIXED;
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
+    let config = aorva_store::StoreConfig {
+        operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+        verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+    };
+    let (db, s) = if upgrade {
+        let url = legacy_snapshot(admin, 43).await;
+        let s = Store::connect_with_config(&url, 4, &config).await.unwrap();
+        for (version, sql) in Store::published_migrations()
+            .iter()
+            .filter(|(v, _)| *v <= 43)
+        {
+            sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
+                .bind(signing::digest_hex(sql.as_bytes()))
+                .bind(version)
+                .execute(s.pool_ref())
+                .await
+                .unwrap();
+        }
+        let db = url.rsplit_once('/').unwrap().1.to_owned();
+        s.seed(cap, 0, POLICY).await.unwrap();
+        s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+        (db, s)
+    } else {
+        let (db, s, _, _) = fresh_db(admin, cap, 0).await;
+        s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+        (db, s)
+    };
+    s.install_schema().await.unwrap();
+    s.install_schema().await.unwrap();
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!(
+        "rrrev{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (app_url, _) = provision_test_identities(base, &db, &nonce).await;
+    let app = Store::connect_with_config(&app_url, 2, &config)
+        .await
+        .unwrap();
+    let chain = RrChain::new(&operator, "rr", "first", cap);
+    let other = RrChain::new(&operator, "rr", "second", cap);
+    let revoke = "SELECT public.revoke_rr_start($1,$2)";
+    let denied = sqlx::query(revoke)
+        .bind("auth_id")
+        .bind("first")
+        .execute(app.pool_ref())
+        .await
+        .unwrap_err();
+    assert_sql_error(denied, "permission denied for function revoke_rr_start");
+    let mut old = app.pool_ref().begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *old)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1").execute(&mut *old).await.unwrap();
+
+    let mut holder = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_rr_revoker")
         .execute(&mut *holder)
         .await
         .unwrap();
-    holder.rollback().await.unwrap();
+    for expected in [true, false] {
+        let inserted: bool = sqlx::query_scalar(revoke)
+            .bind("auth_id")
+            .bind("first")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        assert_eq!(inserted, expected);
+    }
+    let commit = async {
+        observe_waiter(&mut holder, stdx_now() + 10).await;
+        holder.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(app.start_execution("rr", &chain.token), commit);
+    assert!(
+        matches!(result, Err(Error::Db(ref msg)) if msg == "error returned from database: RR start authorisation revoked"),
+        "{result:?}"
+    );
+    let err = sqlx::query("SELECT public.bind_rr_v2_execution('rr', $1)")
+        .bind(&chain.token_bytes)
+        .execute(&mut *old)
+        .await
+        .unwrap_err();
+    assert_sql_error(err, "RR start requires read committed isolation");
+    old.rollback().await.unwrap();
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+
+    // Revoking one authorisation leaves the other at the execution gate.
+    let err = app.start_execution("rr", &other.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_rr_revoker")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let inserted: bool = sqlx::query_scalar(revoke)
+        .bind("worker_key")
+        .bind(WK22)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(inserted);
+    tx.commit().await.unwrap();
+    let err = app.start_execution("rr", &other.token).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Db(ref msg) if msg == "error returned from database: RR start worker key revoked")
+    );
+    let denied = sqlx::query("DELETE FROM public.rr_start_revocation")
+        .execute(app.pool_ref())
+        .await
+        .unwrap_err();
+    assert_sql_error(denied, "permission denied for table rr_start_revocation");
+    let state: (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rr_start_revocation), \
+         auth_id IS NULL AND token_digest IS NULL FROM workload WHERE id='rr'",
+    )
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert_eq!(state, (2, true));
+    assert_rr_frame(&s, "reserved", (0, 0, cap, 0), 1, 0).await;
+    app.pool_ref().close().await;
+    s.pool_ref().close().await;
+    cleanup(admin, &db).await;
+    drop_test_identities(base, &nonce).await;
+}
+
+#[tokio::test]
+async fn rr_start_revocation_fresh() {
+    if let Some(admin) = required_admin() {
+        exercise_start_revocation(&admin, false).await;
+    }
+}
+
+#[tokio::test]
+async fn rr_start_revocation_populated_v43() {
+    if let Some(admin) = required_admin() {
+        exercise_start_revocation(&admin, true).await;
+    }
 }
