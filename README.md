@@ -59,6 +59,11 @@ Before requesting a start, Rust checks the pinned RR token's exact signed bytes,
 worker key, budget and validity window, with no allowance for future issuance.
 Migration 043 checks RR issuance and expiry against the database clock under
 lock. The legacy digest-only start path refuses this profile.
+Migration 044 lets a separately provisioned `aorva_rr_revoker` permanently
+deny future RR starts by exact authorisation ID or lowercase worker public key
+using `public.revoke_rr_start('auth_id', id)` or
+`public.revoke_rr_start('worker_key', key_hex)`. RR starts require READ COMMITTED.
+Revocation leaves holds and prior evidence intact.
 RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is

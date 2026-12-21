@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 43,
+        versions_after, 44,
         "re-running install_schema must be a no-op"
     );
 
@@ -1781,7 +1781,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 43, "each migration must be recorded exactly once");
+    assert_eq!(rows, 44, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2711,7 +2711,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 43,
+            n, 44,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2720,7 +2720,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 43,
+            checksums, 44,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -2804,6 +2804,11 @@ async fn privileged_functions_keep_catalog_security_invariants() {
             "bind_execution_core",
             "job text, p_auth_id text, p_token_digest text, p_config text, p_policy text, p_cap_e numeric, p_cap_d numeric, p_token bytea",
             &[],
+        ),
+        (
+            "revoke_rr_start",
+            "p_kind text, p_target text",
+            &["aorva_rr_revoker"],
         ),
         (
             "bind_rr_v2_execution",
@@ -3238,7 +3243,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 43,
+        n, 44,
         "the populated v20 database reaches the current history"
     );
 
@@ -6185,7 +6190,7 @@ async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
             .fetch_one(s.pool_ref())
             .await
             .unwrap();
-        assert_eq!(version, if budget == MIN { 43 } else { 33 });
+        assert_eq!(version, if budget == MIN { 44 } else { 33 });
         assert_eq!(s.totals().await.unwrap(), before);
         assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
         assert_eq!(
@@ -6883,7 +6888,7 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     .fetch_one(s.pool_ref())
     .await
     .unwrap();
-    assert_eq!((version, count), (43, 0));
+    assert_eq!((version, count), (44, 0));
     assert!(!s
         .release_check("legacy", ART_OK, CFG_A, POLICY)
         .await

@@ -384,6 +384,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         43,
         include_str!("../../../storage/migrations/043_rr_locked_start.sql"),
     ),
+    (
+        44,
+        include_str!("../../../storage/migrations/044_rr_start_revocation.sql"),
+    ),
 ];
 
 fn backoff_ms(attempt: u32) -> u64 {
