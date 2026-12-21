@@ -56,6 +56,52 @@ fn assert_sql_error(error: sqlx::Error, reason: &str) {
     assert_eq!(error.as_database_error().unwrap().message(), reason);
 }
 
+async fn assert_publication_denied(s: &Store, artifact: &[u8]) {
+    let digest = signing::digest_hex(artifact);
+    let mut registration = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_publish")
+        .execute(&mut *registration)
+        .await
+        .unwrap();
+    let registered: String =
+        sqlx::query_scalar("SELECT public.register_model_checkpoint('rr', encode($1, 'hex'))")
+            .bind(artifact)
+            .fetch_one(&mut *registration)
+            .await
+            .unwrap();
+    assert_eq!(registered, digest);
+    registration.commit().await.unwrap();
+
+    let snapshot = "SELECT (SELECT count(*) FROM publication_permits WHERE job='rr'), \
+                    (SELECT count(*) FROM publication_disclosure WHERE job='rr'), \
+                    (SELECT count(*) FROM artifact_egress WHERE job='rr')";
+    let before: (i64, i64, i64) = sqlx::query_as(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(before, (0, 0, 0));
+    let mut request = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_authenticator")
+        .execute(&mut *request)
+        .await
+        .unwrap();
+    let result: Result<String, _> =
+        sqlx::query_scalar("SELECT public.request_model_publication('rr', $1)")
+            .bind(&digest)
+            .fetch_one(&mut *request)
+            .await;
+    assert_sql_error(
+        result.unwrap_err(),
+        "publication refused: the release policy does not authorise this workload at the authorisation point",
+    );
+    request.rollback().await.unwrap();
+    let after: (i64, i64, i64) = sqlx::query_as(snapshot)
+        .fetch_one(s.pool_ref())
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
 async fn exercise(admin: &str, upgrade: bool) {
     let cap = rr::EPSILON_FIXED + 1;
     let operator = SigningKey::from_bytes(&[0x11; 32]);
@@ -429,6 +475,8 @@ async fn exercise(admin: &str, upgrade: bool) {
         )
         .await
         .unwrap());
+
+    assert_publication_denied(&s, &chain.artifact).await;
 
     // A stale PASS is refused; a stale authenticated objection is retained,
     // not admitted and not dropped. Adverse statements do not require bytes.
