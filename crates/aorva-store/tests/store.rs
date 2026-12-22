@@ -1135,7 +1135,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         versions,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
         ],
         "legacy install must upgrade through the full migration history"
     );
@@ -1146,7 +1146,7 @@ async fn bootstrap_conflicts_rejected_and_migrations_upgrade() {
         .unwrap()
         .get("n");
     assert_eq!(
-        versions_after, 45,
+        versions_after, 46,
         "re-running install_schema must be a no-op"
     );
 
@@ -1781,7 +1781,7 @@ async fn migrations_under_concurrent_startup_preserve_data() {
         .await
         .unwrap()
         .get("n");
-    assert_eq!(rows, 45, "each migration must be recorded exactly once");
+    assert_eq!(rows, 46, "each migration must be recorded exactly once");
 
     // 2. Populated-database upgrade: workloads and events that predate a
     // migration must survive it and remain consistent.
@@ -2711,7 +2711,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
             .await
             .unwrap();
         assert_eq!(
-            n, 45,
+            n, 46,
             "upgrade from v{upto} must leave every published migration recorded"
         );
         let (checksums,): (i64,) =
@@ -2720,7 +2720,7 @@ async fn upgrades_from_historical_schemas_v10_v13_v15() {
                 .await
                 .unwrap();
         assert_eq!(
-            checksums, 45,
+            checksums, 46,
             "upgrade from v{upto} must record every checksum, including backfilled history"
         );
         // The ingestion surface must be single-signature after the upgrade.
@@ -3243,7 +3243,7 @@ async fn populated_v20_upgrades_via_documented_repair() {
         .await
         .unwrap();
     assert_eq!(
-        n, 45,
+        n, 46,
         "the populated v20 database reaches the current history"
     );
 
@@ -6190,7 +6190,7 @@ async fn rr_v2_populated_upgrade_preserves_or_rejects_atomically() {
             .fetch_one(s.pool_ref())
             .await
             .unwrap();
-        assert_eq!(version, if budget == MIN { 45 } else { 33 });
+        assert_eq!(version, if budget == MIN { 46 } else { 33 });
         assert_eq!(s.totals().await.unwrap(), before);
         assert_eq!(s.state_of("rr").await.unwrap().as_deref(), Some("reserved"));
         assert_eq!(
@@ -6336,6 +6336,17 @@ impl RrChain {
     }
 
     fn with_expiry(operator: &SigningKey, job: &str, auth: &str, cap: u64, exp: u64) -> Self {
+        Self::with_expiry_and_nonce(operator, job, auth, cap, exp, [0x42; 32])
+    }
+
+    fn with_expiry_and_nonce(
+        operator: &SigningKey,
+        job: &str,
+        auth: &str,
+        cap: u64,
+        exp: u64,
+        nonce: [u8; 32],
+    ) -> Self {
         use aorva_store::signing::{self, rr, StartTokenPayload};
         use ed25519_dalek::Signer;
         let worker = SigningKey::from_bytes(&[0x22; 32]);
@@ -6356,7 +6367,7 @@ impl RrChain {
         let token_sig = operator.sign(&token_bytes).to_bytes();
         // Public synthetic envelope only; deterministic nonce is test-only.
         let mut artifact = b"AORVA-RR-V2\0".to_vec();
-        artifact.extend([0x42; 32]);
+        artifact.extend(nonce);
         artifact.push(1);
         let evidence = serde_json::to_vec(&serde_json::json!({
             "artifact_digest": signing::digest_hex(&artifact),
@@ -6888,7 +6899,7 @@ async fn rr_v2_settlement_populated_v40_upgrade_preserves_legacy_frames() {
     .fetch_one(s.pool_ref())
     .await
     .unwrap();
-    assert_eq!((version, count), (45, 0));
+    assert_eq!((version, count), (46, 0));
     assert!(!s
         .release_check("legacy", ART_OK, CFG_A, POLICY)
         .await

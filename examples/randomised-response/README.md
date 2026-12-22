@@ -236,3 +236,42 @@ legacy permit issue and disclosure, actual egress lock contention, stale
 snapshot refusal and unchanged permit/disclosure/egress records after refusal.
 The 034 execution and 041 release prohibitions remain unchanged. CI and
 independent-review status are recorded separately on issue #13.
+
+
+## Current publication-policy foundation (migration 046)
+
+The pinned RR profile is still **unconditionally refused** by the public
+`release_check` and the 034 execution prohibition still applies. This
+migration introduces no production enable flag, no permit or byte mutation,
+and no new runtime capability. It splits the existing release decision into
+an owner-only shared policy and the existing (still RR-denying) wrapper.
+The common state/policy/artifact, mature passing receipt, adverse precedence
+and retained-objection rules are unchanged. The RR branch additionally
+requires the exact v2 settlement/event/receipt frame, fixed claims, hashes
+and authoritative database chronology. Both issuance and disclosure will
+have to be before the token's signed expiry, even if a previously issued
+permit has not expired. An authorisation-ID or worker-key denial from 044
+also closes future disclosure, without rewriting historical evidence or
+retracting an earlier disclosure. This is a deliberately conservative
+prospective publication policy, not an expansion of retroactive revocation.
+
+The policy is evaluated inside the existing shared maintenance/domain/job
+locks; publication decisions require READ COMMITTED. The SQL definer
+revalidates immutable persisted bindings, not Ed25519 or executed mechanism
+truth. The existing authority checks matching registered bytes, inclusion
+and the accepted checkpoint; the issuer/egress roles and transaction
+mutations are unchanged. The checkpoint-specific RR temporal and
+cryptographic authentication policy still needs dedicated review and
+negative controls before enabling this profile in an ordinary installation.
+
+In fresh and populated-v45 disposable synthetic databases, the harness
+asserts the production start and permit refusals, then replaces only the
+execution CHECK and the explicitly refusing wrapper **in that harness**.
+It exercises the actual unchanged permit-issuance and byte-egress
+functions against the candidate owner-only policy. The cases include a
+genuine current receipt and checkpoint, missing ledger commitment, single
+use, observed stale-adverse contention, later accepted revocation, separate
+authorisation and worker denials, expiry across a real waiting disclosure,
+and refused permit/disclosure/egress post-state. The synthetic positive
+control is not production eligibility. No historical migration is edited.
+CI evidence is recorded separately on issue #13.
