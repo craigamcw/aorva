@@ -1483,7 +1483,12 @@ async fn prepare_rr_publication(
     later: bool,
 ) -> (RrChain, String, String, u64, u64) {
     app.reserve(job, rr::PROFILE_DIGEST, cap, 0).await.unwrap();
-    let chain = RrChain::with_expiry(operator, job, &format!("{job}-auth"), cap, expiry);
+    // Distinct deterministic synthetic nonces: the historical controlled
+    // storage boundary intentionally rejects identical artifact digests
+    // registered for different jobs.
+    let nonce = hex32(&signing::digest_hex(job.as_bytes()));
+    let chain =
+        RrChain::with_expiry_and_nonce(operator, job, &format!("{job}-auth"), cap, expiry, nonce);
     assert_eq!(
         app.start_execution(job, &chain.token).await.unwrap(),
         "running"

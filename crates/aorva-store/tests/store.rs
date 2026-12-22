@@ -6336,6 +6336,17 @@ impl RrChain {
     }
 
     fn with_expiry(operator: &SigningKey, job: &str, auth: &str, cap: u64, exp: u64) -> Self {
+        Self::with_expiry_and_nonce(operator, job, auth, cap, exp, [0x42; 32])
+    }
+
+    fn with_expiry_and_nonce(
+        operator: &SigningKey,
+        job: &str,
+        auth: &str,
+        cap: u64,
+        exp: u64,
+        nonce: [u8; 32],
+    ) -> Self {
         use aorva_store::signing::{self, rr, StartTokenPayload};
         use ed25519_dalek::Signer;
         let worker = SigningKey::from_bytes(&[0x22; 32]);
@@ -6356,7 +6367,7 @@ impl RrChain {
         let token_sig = operator.sign(&token_bytes).to_bytes();
         // Public synthetic envelope only; deterministic nonce is test-only.
         let mut artifact = b"AORVA-RR-V2\0".to_vec();
-        artifact.extend([0x42; 32]);
+        artifact.extend(nonce);
         artifact.push(1);
         let evidence = serde_json::to_vec(&serde_json::json!({
             "artifact_digest": signing::digest_hex(&artifact),
