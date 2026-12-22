@@ -207,7 +207,7 @@ async fn exercise(admin: &str, upgrade: bool) {
             .fetch_one(s.pool_ref())
             .await
             .unwrap(),
-        45
+        46
     );
     let base = admin.rsplit_once('/').unwrap().0;
     let nonce = format!(
@@ -1366,5 +1366,379 @@ async fn rr_incident_containment_fresh() {
 async fn rr_incident_containment_populated_v44() {
     if let Some(admin) = required_admin() {
         exercise_rr_incident(&admin, true).await;
+    }
+}
+
+const RR_ISSUE_REFUSAL: &str = "publication refused: the release policy does not authorise this workload at the authorisation point";
+const RR_DISCLOSE_REFUSAL: &str = "disclosure refused: the workload is no longer release-eligible at the disclosure point (revocation or freeze stands; the artifact has NOT left controlled storage)";
+const RR_DISCLOSE_CHANGED: &str = "disclosure refused: the authoritative audit-evidence receipt CHANGED since the permit was issued";
+
+async fn issue_rr_permit(s: &Store, job: &str, digest: &str) -> Result<String, sqlx::Error> {
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_authenticator")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let result = sqlx::query_scalar("SELECT public.request_model_publication($1,$2)")
+        .bind(job)
+        .bind(digest)
+        .fetch_one(&mut *tx)
+        .await;
+    if result.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    result
+}
+
+async fn disclose_rr(s: &Store, job: &str, permit: &str) -> Result<String, sqlx::Error> {
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_egress")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let result = sqlx::query_scalar("SELECT public.record_model_disclosure($1,$2,'synthetic')")
+        .bind(job)
+        .bind(permit)
+        .fetch_one(&mut *tx)
+        .await;
+    if result.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    result
+}
+
+async fn publication_counts(s: &Store, job: &str) -> (i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM publication_permits WHERE job=$1), \
+         (SELECT count(*) FROM publication_permits WHERE job=$1 AND consumed), \
+         (SELECT count(*) FROM publication_disclosure WHERE job=$1), \
+         (SELECT count(*) FROM artifact_egress WHERE job=$1)",
+    )
+    .bind(job)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap()
+}
+
+async fn assert_rr_unused(s: &Store, permit: &str) {
+    let unused: bool = sqlx::query_scalar(
+        "SELECT NOT consumed AND consumed_at IS NULL FROM publication_permits WHERE permit_token=$1",
+    )
+    .bind(permit)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    assert!(unused);
+}
+
+async fn accept_rr_cover(
+    s: &Store,
+    ledger: &Ledger,
+    operator: &SigningKey,
+    receipt_hash: &str,
+) {
+    let index = ledger.commit_receipt(receipt_hash).await.unwrap();
+    let checkpoint = ledger.checkpoint(stdx_now()).await.unwrap();
+    checkpoint.verify(&operator.verifying_key()).unwrap();
+    let events = ledger.events().await.unwrap();
+    let mut tree = aorva_ledger::MerkleTree::new();
+    for (_, payload) in &events {
+        tree.push(hex32(payload));
+    }
+    let path = tree.inclusion_path(index as usize, tree.size() as usize).unwrap();
+    assert!(aorva_ledger::verify_inclusion(
+        &hex32(&events[index as usize].1),
+        index,
+        checkpoint.tree_size,
+        &path,
+        &checkpoint.root
+    ));
+    let root: String = checkpoint.root.iter().map(|b| format!("{b:02x}")).collect();
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_authenticator")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT public.accept_verified_checkpoint('rr-publication',$1,$2,$3)")
+        .bind(checkpoint.tree_size as i64)
+        .bind(root)
+        .bind(receipt_hash)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_rr_publication(
+    s: &Store,
+    app: &Store,
+    verify: &Store,
+    operator: &SigningKey,
+    verifier: &SigningKey,
+    job: &str,
+    cap: u64,
+    expiry: u64,
+    later: bool,
+) -> (RrChain, String, String, u64, u64) {
+    app.reserve(job, rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    let chain = RrChain::with_expiry(operator, job, &format!("{job}-auth"), cap, expiry);
+    assert_eq!(app.start_execution(job, &chain.token).await.unwrap(), "running");
+    assert_eq!(
+        verify.reconcile_rr_v2(
+            job, &chain.token_bytes, &chain.token_sig, &chain.evidence, &chain.evidence_sig,
+            &chain.artifact,
+        ).await.unwrap(),
+        "committed"
+    );
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM happened_at))::bigint FROM accounting_event \
+         WHERE job_id=$1 AND event='committed'",
+    )
+    .bind(job)
+    .fetch_one(s.pool_ref())
+    .await
+    .unwrap();
+    let committed = committed as u64;
+    let verified = if later {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        committed + 1
+    } else {
+        committed
+    };
+    let (bytes, sig) = signed(&receipt(&chain, "pass", verified), verifier);
+    assert_eq!(
+        verify.record_rr_receipt(job, "test-verifier", &bytes, &sig, Some(&chain.artifact))
+            .await.unwrap(),
+        AdmissionOutcome::Accepted
+    );
+    let digest = signing::digest_hex(&chain.artifact);
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_publish").execute(&mut *tx).await.unwrap();
+    let registered: String = sqlx::query_scalar("SELECT public.register_model_checkpoint($1, encode($2,'hex'))")
+        .bind(job)
+        .bind(&chain.artifact)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(registered, digest);
+    tx.commit().await.unwrap();
+    (chain, digest, signing::digest_hex(&bytes), committed, verified)
+}
+
+async fn exercise_rr_publication_policy(admin: &str, upgrade: bool) {
+    let cap = rr::EPSILON_FIXED + 1;
+    let budget = cap * 4 + RES_E;
+    let operator = SigningKey::from_bytes(&[0x11; 32]);
+    let verifier = SigningKey::from_bytes(&[0x33; 32]);
+    let config = aorva_store::StoreConfig {
+        operator_vk_hex: signing::vk_hex(&operator.verifying_key()),
+        verifier_vk_hex: Some(signing::vk_hex(&verifier.verifying_key())),
+    };
+    let (db, s) = if upgrade {
+        let url = legacy_snapshot(admin, 45).await;
+        let s = Store::connect_with_config(&url, 6, &config).await.unwrap();
+        for (version, sql) in Store::published_migrations().iter().filter(|(v, _)| *v <= 45) {
+            sqlx::query("UPDATE schema_migrations SET checksum=$1 WHERE version=$2")
+                .bind(signing::digest_hex(sql.as_bytes()))
+                .bind(version)
+                .execute(s.pool_ref())
+                .await
+                .unwrap();
+        }
+        s.seed(budget, RES_D, POLICY).await.unwrap();
+        (url.rsplit_once('/').unwrap().1.to_owned(), s)
+    } else {
+        let (db, s, _, _) = fresh_db(admin, budget, RES_D).await;
+        (db, s)
+    };
+    // Genuine legacy history and a reserved RR job before the v45 upgrade.
+    s.designate_ledger("rr-publication").await.unwrap();
+    s.reserve("legacy", CFG_A, RES_E, RES_D).await.unwrap();
+    chain_reconcile(&s, operator.clone(), "legacy", CFG_A, POLICY, RES_E, RES_D, ART_OK)
+        .await.unwrap();
+    let (auth, td, ed): (String, String, String) = sqlx::query_as(
+        "SELECT w.auth_id,w.token_digest,a.evidence_digest FROM workload w JOIN accounting_event a \
+         ON a.job_id=w.id AND a.event='committed' WHERE w.id='legacy'",
+    )
+    .fetch_one(s.pool_ref()).await.unwrap();
+    let envelope = signed_envelope_at(&verifier, "legacy", &ed, &auth, &td, "pass", stdx_now());
+    assert_eq!(s.record_signed_receipt(&envelope).await.unwrap(), AdmissionOutcome::Accepted);
+    s.reserve("rr", rr::PROFILE_DIGEST, cap, 0).await.unwrap();
+    let snapshot = "SELECT jsonb_build_object( \
+      'domain',(SELECT to_jsonb(d) FROM privacy_domain d), \
+      'workloads',(SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM workload w), \
+      'events',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.seq) FROM accounting_event a), \
+      'receipts',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.receipt_hash) FROM verification_receipt r), \
+      'outbox',(SELECT jsonb_agg(to_jsonb(o) ORDER BY o.receipt_hash) FROM ledger_outbox o))::text";
+    let before: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+    s.install_schema().await.unwrap();
+    s.install_schema().await.unwrap();
+    let after: String = sqlx::query_scalar(snapshot).fetch_one(s.pool_ref()).await.unwrap();
+    assert_eq!(before, after);
+
+    let base = admin.rsplit_once('/').unwrap().0;
+    let nonce = format!("rrpub{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let (app_url, verify_url) = provision_test_identities(base, &db, &nonce).await;
+    let app = Store::connect_with_config(&app_url, 3, &config).await.unwrap();
+    let verify = Store::connect_with_config(&verify_url, 3, &config).await.unwrap();
+    let ledger = Ledger::connect(
+        &verify,
+        LedgerIdentity { ledger_id: "rr-publication".into(), operator: operator.clone() },
+    ).unwrap();
+    let gate = RrChain::new(&operator, "rr", "rr-auth", cap);
+    let err = app.start_execution("rr", &gate.token).await.unwrap_err();
+    assert!(matches!(err, Error::Db(ref msg) if msg.contains("rr_v2_execution_disabled")));
+    assert_rr_frame(&s, "reserved", (RES_E, RES_D, cap, 0), 1, 0).await;
+    // Test harness ONLY: enable a synthetic start, not production execution.
+    sqlx::query("ALTER TABLE public.workload DROP CONSTRAINT rr_v2_execution_disabled")
+        .execute(s.pool_ref()).await.unwrap();
+    let (chain, digest, hash, committed, verified) = prepare_rr_publication(
+        &s, &app, &verify, &operator, &verifier, "rr", cap, stdx_now()+600, true,
+    ).await;
+    accept_rr_cover(&s, &ledger, &operator, &hash).await;
+    // Even the complete current frame and accepted inclusion cannot issue
+    // a permit in the published schema. The private policy is not callable
+    // from runtime roles, and a substituted legacy digest cannot bypass it.
+    assert_publication_denied(&s, &chain.artifact).await;
+    for db in [&app, &verify] {
+        let err = sqlx::query("SELECT public.release_policy_core('rr',$1,$2,$3)")
+            .bind(&digest).bind(rr::PROFILE_DIGEST).bind(POLICY)
+            .execute(db.pool_ref()).await.unwrap_err();
+        assert_sql_error(err, "permission denied for function release_policy_core");
+        let err = sqlx::query("SELECT public.rr_publication_frame_current('rr',$1,1)")
+            .bind(&hash).execute(db.pool_ref()).await.unwrap_err();
+        assert_sql_error(err, "permission denied for function rr_publication_frame_current");
+    }
+    assert!(!verify.release_check("rr", &digest, CFG_A, POLICY).await.unwrap());
+    assert_eq!(publication_counts(&s, "rr").await, (0,0,0,0));
+
+    // HARNESS ONLY: replace the explicit production release refusal with
+    // the candidate owner-only policy, using the SAME existing permit and
+    // disclosure definers. This DDL is never installed in production.
+    // This deliberately exercises a hypothetical future gated deployment.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.release_check(job text, artifact text, cfg text, policy_version text)
+         RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+         SELECT public.release_policy_core(job,artifact,cfg,policy_version) $$",
+    ).execute(s.pool_ref()).await.unwrap();
+
+    let positive = issue_rr_permit(&s, "rr", &digest).await.unwrap();
+    let permit = issue_rr_permit(&s, "rr", &digest).await.unwrap();
+    let bytes = disclose_rr(&s, "rr", &positive).await.unwrap();
+    assert_eq!(bytes, chain.artifact.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert_sql_error(disclose_rr(&s, "rr", &positive).await.unwrap_err(),
+        "disclosure refused: the permit is already consumed (single-use)");
+    assert_eq!(publication_counts(&s, "rr").await, (2,1,1,1));
+
+    // A signed stale objection is retained under the same lock. Force an
+    // actual waiter; the earlier disclosure stands, the later one refuses.
+    let mut adverse = receipt(&chain, "revoked", committed);
+    adverse["committed_at"] = json!(committed);
+    let (adverse_bytes, sig) = signed(&adverse, &verifier);
+    let mut holder = verify.pool_ref().begin().await.unwrap();
+    let result: String = sqlx::query_scalar("SELECT public.admit_rr_v2_receipt('rr',$1,$2,$3)")
+        .bind(&adverse_bytes).bind(sig.as_slice()).bind(config.verifier_vk_hex.as_ref().unwrap())
+        .fetch_one(&mut *holder).await.unwrap();
+    assert_eq!(result, "retained_new");
+    let commit = async {
+        observe_waiter(&mut holder, stdx_now()+10).await;
+        holder.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(disclose_rr(&s, "rr", &permit), commit);
+    assert_sql_error(result.unwrap_err(), RR_DISCLOSE_REFUSAL);
+    assert_sql_error(issue_rr_permit(&s, "rr", &digest).await.unwrap_err(), RR_ISSUE_REFUSAL);
+    assert_rr_unused(&s, &permit).await;
+    assert_eq!(publication_counts(&s, "rr").await, (2,1,1,1));
+    assert_eq!(counts(&s).await, (1,1,0,1));
+    adverse["verified_at"] = json!(verified);
+    let (bytes, sig) = signed(&adverse, &verifier);
+    assert_eq!(verify.record_rr_receipt("rr","test-verifier",&bytes,&sig,None).await.unwrap(), AdmissionOutcome::Accepted);
+    assert_sql_error(disclose_rr(&s, "rr", &permit).await.unwrap_err(), RR_DISCLOSE_CHANGED);
+    assert_rr_unused(&s, &permit).await;
+    assert_eq!(publication_counts(&s, "rr").await, (2,1,1,1));
+
+    // Independent permanent authorisation denial on another committed job.
+    let (_, auth_digest, auth_hash, _, _) = prepare_rr_publication(
+        &s, &app, &verify, &operator, &verifier, "rr-denied", cap, stdx_now()+600, false,
+    ).await;
+    // The candidate gate is active but a missing designated commitment must
+    // still reach the inclusion refusal, not create an unaudited permit.
+    assert_sql_error(issue_rr_permit(&s,"rr-denied",&auth_digest).await.unwrap_err(),
+        "publication refused: the authoritative receipt has NOT been committed to the designated ledger (no inclusion)");
+    assert_eq!(publication_counts(&s,"rr-denied").await,(0,0,0,0));
+    accept_rr_cover(&s, &ledger, &operator, &auth_hash).await;
+    let auth_permit = issue_rr_permit(&s,"rr-denied",&auth_digest).await.unwrap();
+    revoke_rr_target(&s,"auth_id","rr-denied-auth").await;
+    assert_sql_error(disclose_rr(&s,"rr-denied",&auth_permit).await.unwrap_err(),RR_DISCLOSE_REFUSAL);
+    assert_sql_error(issue_rr_permit(&s,"rr-denied",&auth_digest).await.unwrap_err(),RR_ISSUE_REFUSAL);
+    assert_rr_unused(&s,&auth_permit).await;
+    assert_eq!(publication_counts(&s,"rr-denied").await,(1,0,0,0));
+
+    // A permit lasts 15 minutes, but the signed token expires much earlier.
+    // The real egress waiter crosses that deadline under the publication lock.
+    let expiry = stdx_now()+15;
+    let (_, time_digest, time_hash, _, _) = prepare_rr_publication(
+        &s, &app, &verify, &operator, &verifier, "rr-time", cap, expiry, false,
+    ).await;
+    accept_rr_cover(&s, &ledger, &operator, &time_hash).await;
+    let time_permit = issue_rr_permit(&s,"rr-time",&time_digest).await.unwrap();
+    let mut holder = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aorva_publication:rr-time',0))")
+        .execute(&mut *holder).await.unwrap();
+    let (result, ()) = tokio::join!(
+        disclose_rr(&s,"rr-time",&time_permit),
+        hold_for_waiter(holder,expiry)
+    );
+    assert_sql_error(result.unwrap_err(),RR_DISCLOSE_REFUSAL);
+    assert_sql_error(issue_rr_permit(&s,"rr-time",&time_digest).await.unwrap_err(),RR_ISSUE_REFUSAL);
+    assert_rr_unused(&s,&time_permit).await;
+    assert_eq!(publication_counts(&s,"rr-time").await,(1,0,0,0));
+
+    // Worker-key denial is independent of authorisation denial and expiry.
+    let (_, key_digest, key_hash, _, _) = prepare_rr_publication(
+        &s, &app, &verify, &operator, &verifier, "rr-key", cap, stdx_now()+600, false,
+    ).await;
+    accept_rr_cover(&s, &ledger, &operator, &key_hash).await;
+    let key_permit = issue_rr_permit(&s,"rr-key",&key_digest).await.unwrap();
+    revoke_rr_target(&s,"worker_key",WK22).await;
+    assert_sql_error(disclose_rr(&s,"rr-key",&key_permit).await.unwrap_err(),RR_DISCLOSE_REFUSAL);
+    assert_sql_error(issue_rr_permit(&s,"rr-key",&key_digest).await.unwrap_err(),RR_ISSUE_REFUSAL);
+    assert_rr_unused(&s,&key_permit).await;
+    assert_eq!(publication_counts(&s,"rr-key").await,(1,0,0,0));
+    assert_eq!(s.totals().await.unwrap(),(budget,RES_D,0,0));
+    assert!(!s.frozen().await.unwrap());
+
+    app.pool_ref().close().await;
+    verify.pool_ref().close().await;
+    s.pool_ref().close().await;
+    cleanup(admin, &db).await;
+    drop_test_identities(base, &nonce).await;
+}
+
+async fn revoke_rr_target(s: &Store, kind: &str, target: &str) {
+    let mut tx = s.pool_ref().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE aorva_rr_revoker").execute(&mut *tx).await.unwrap();
+    let fresh: bool = sqlx::query_scalar("SELECT public.revoke_rr_start($1,$2)")
+        .bind(kind).bind(target).fetch_one(&mut *tx).await.unwrap();
+    assert!(fresh);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn rr_publication_policy_fresh() {
+    if let Some(admin) = required_admin() {
+        exercise_rr_publication_policy(&admin, false).await;
+    }
+}
+
+#[tokio::test]
+async fn rr_publication_policy_populated_v45() {
+    if let Some(admin) = required_admin() {
+        exercise_rr_publication_policy(&admin, true).await;
     }
 }
