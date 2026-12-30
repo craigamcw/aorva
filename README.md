@@ -64,6 +64,22 @@ deny future RR starts by exact authorisation ID or lowercase worker public key
 using `public.revoke_rr_start('auth_id', id)` or
 `public.revoke_rr_start('worker_key', key_hex)`. RR starts require READ COMMITTED.
 Revocation leaves holds and prior evidence intact.
+Migration 045 adds explicit RR uncertainty containment: uncertainty freezes the
+shared domain while retaining the full reservation; an explicit charge moves
+that hold to spent once and does not thaw the domain. The existing 034/041
+execution and release prohibitions remain. Migration 046 adds a private,
+version-aware RR release predicate binding the signed frame, digest,
+chronology, expiry and prospective start revocation to the existing permit and
+egress path. The public `release_check` still explicitly refuses RR; tests
+exercise the otherwise existing publication definers only in disposable
+harness databases after first proving the production refusal.
+
+Main `8b36a00` ([CI #184](https://github.com/craigamcw/aorva/actions/runs/51101020636),
+22 December 2026) passed all five jobs, including 15 Rust RR reference tests,
+the cross-language conformance job, binding E2E, security guard, and bounded
+formal/temporal model mutation batteries (18/18 and 7/7). This is historical
+CI evidence, not a new run of tests.
+
 RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
