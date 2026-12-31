@@ -174,6 +174,16 @@ def main() -> int:
         base_url = db_url
     db_name = base_url.rsplit("/", 1)[-1]
     pool_base = base_url.rsplit("/", 1)[0]
+
+    # The bootstrap control URL (main_url) targets the maintenance database;
+    # authoritative workload state lives in the newly created disposable DB.
+    # Keep cluster-level role provisioning on admin_psql(main_url), but read
+    # the negative-control post-state through this administrative DB URL.
+    def db_admin_psql(sql: str) -> str:
+        r = subprocess.run(["psql", db_url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"disposable-db admin psql failed: {r.stderr.strip()}")
+        return r.stdout.strip()
     rt_app = f"aorva_rt_app_{secrets.token_hex(4)}"
     rt_verify = f"aorva_rt_verify_{secrets.token_hex(4)}"
     rt_auth = f"aorva_rt_auth_{secrets.token_hex(4)}"
@@ -232,16 +242,10 @@ def main() -> int:
     os.environ["AORVA_OPERATOR_VK_HEX"] = operator_vk  # trusted config of the CLI process
     run_cli("bind", app_url, "prod-run", token)
 
-    # 5c. NEGATIVE proof: reconciliation belongs to the verification boundary;
-    # an application-identity reconcile attempt must be refused outright.
-    try:
-        run_cli("reconcile", app_url, "prod-run", token, "/dev/null", "00")
-    except RuntimeError as e:
-        if "failed" not in str(e):
-            raise
-        print("PASS RT1: application identity cannot run reconciliation")
-    else:
-        raise RuntimeError("application identity ran reconciliation: boundary broken")
+    # The application-identity negative control is run only after a valid,
+    # worker-signed evidence document has been constructed below. Supplying
+    # placeholder bytes here would fail evidence validation before PostgreSQL
+    # checks the application role, and would not test the privilege boundary.
 
     # 6. the REAL training run: metrics AND the ACTUAL trained weight bytes
     # (the model checkpoint is the protected artifact; the transparency
@@ -309,6 +313,28 @@ def main() -> int:
     canonical_path = os.path.join(out_dir, "evidence.canonical.json")
     with open(canonical_path, "wb") as f:
         f.write(evidence_bytes)  # raw canonical bytes: exactly what the worker signed
+
+    # 5c. NEGATIVE proof: use a fully valid token, canonical evidence and
+    # worker signature so reconciliation reaches the PostgreSQL privilege
+    # boundary. A malformed placeholder would be rejected earlier by the
+    # application verifier and would not prove the role restriction.
+    try:
+        run_cli("reconcile", app_url, "prod-run", token, canonical_path, ev_sig)
+    except RuntimeError as e:
+        if "reconcile is restricted to the trusted verification boundary" not in str(e):
+            raise
+        post_state = db_admin_psql(
+            "SELECT w.state || '|' || (SELECT count(*) FROM accounting_event a "
+            "WHERE a.job_id = w.id AND a.event = 'committed') "
+            "FROM workload w WHERE w.id = 'prod-run'"
+        )
+        if post_state != "running|0":
+            raise RuntimeError(
+                "application-identity reconcile refusal changed settlement post-state"
+            )
+        print("PASS RT1: exact privilege refusal; running reservation and no committed event")
+    else:
+        raise RuntimeError("application identity ran reconciliation: boundary broken")
     model_path = os.path.join(out_dir, "trained-model-checkpoint.pt")
     with open(model_path, "wb") as f:
         f.write(weights_bytes)  # the ACTUAL trained weights, exactly these bytes are protected
