@@ -633,16 +633,36 @@ def _revocation_stage(pool_base: str, db_name: str, auth_url: str, egress_url: s
     # path); the definer refuses on the audit-evidence policy and the
     # release policy.
     try:
+        # A successful command returns the artifact bytes on stdout. Treat
+        # ANY successful return as a negative-control failure; do not infer
+        # refusal merely from a later database query.
         run_ledger_cli("model-egress", egress_url, "revoke-run", permit)
     except RuntimeError as e:
         msg = str(e)
         if ("no longer release-eligible" not in msg) and ("CHANGED" not in msg):
             raise
-        print("CONTROLLED EGRESS REFUSED FOR REVOKED ARTIFACT")
-        return "refused"
-    leaked = psql("SELECT COUNT(*) FROM publication_disclosure WHERE job = 'revoke-run'", db).strip()
-    if leaked != "0":
-        raise RuntimeError("revoked artifact left controlled storage")
+    else:
+        # Do not include captured stdout: it may contain the protected bytes.
+        raise RuntimeError("revoked artifact egress unexpectedly returned successfully")
+
+    # A specific policy refusal is evidence only after checking durable
+    # post-state through the administrative connection. No disclosure,
+    # consumed permit, or transfer record may exist.
+    disclosure_count = psql(
+        "SELECT COUNT(*) FROM publication_disclosure WHERE job = 'revoke-run'", db
+    ).strip()
+    consumed_count = psql(
+        "SELECT COUNT(*) FROM publication_permits WHERE job = 'revoke-run' AND consumed", db
+    ).strip()
+    transfer_count = psql(
+        "SELECT COUNT(*) FROM artifact_egress WHERE job = 'revoke-run'", db
+    ).strip()
+    if (disclosure_count, consumed_count, transfer_count) != ("0", "0", "0"):
+        raise RuntimeError(
+            "revoked artifact refusal left disclosure/permit/transfer post-state: "
+            f"{disclosure_count}/{consumed_count}/{transfer_count}"
+        )
+    print("CONTROLLED EGRESS REFUSED FOR REVOKED ARTIFACT; POST-STATE CLEAN")
     return "refused"
 
 
