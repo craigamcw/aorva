@@ -174,6 +174,16 @@ def main() -> int:
         base_url = db_url
     db_name = base_url.rsplit("/", 1)[-1]
     pool_base = base_url.rsplit("/", 1)[0]
+
+    # The bootstrap control URL (main_url) targets the maintenance database;
+    # authoritative workload state lives in the newly created disposable DB.
+    # Keep cluster-level role provisioning on admin_psql(main_url), but read
+    # the negative-control post-state through this administrative DB URL.
+    def db_admin_psql(sql: str) -> str:
+        r = subprocess.run(["psql", db_url, "-tAc", sql], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"disposable-db admin psql failed: {r.stderr.strip()}")
+        return r.stdout.strip()
     rt_app = f"aorva_rt_app_{secrets.token_hex(4)}"
     rt_verify = f"aorva_rt_verify_{secrets.token_hex(4)}"
     rt_auth = f"aorva_rt_auth_{secrets.token_hex(4)}"
@@ -313,7 +323,7 @@ def main() -> int:
     except RuntimeError as e:
         if "reconcile is restricted to the trusted verification boundary" not in str(e):
             raise
-        post_state = admin_psql(
+        post_state = db_admin_psql(
             "SELECT w.state || '|' || (SELECT count(*) FROM accounting_event a "
             "WHERE a.job_id = w.id AND a.event = 'committed') "
             "FROM workload w WHERE w.id = 'prod-run'"
