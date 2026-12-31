@@ -199,3 +199,12 @@ DP, execution provenance, external checkpoint witnessing, production deployment
 assurance, or independent security review. RR execution and release remain
 disabled under migration 034. The repository contains migrations 001–046;
 all published migration files remain immutable.
+
+
+## Current main verification (31 December 2026, push CI #218)
+
+Main `f6ed1fa70cfb83e7d4a0c733adeed906b7c77110` was verified by [push CI #218](https://github.com/craigamcw/aorva/actions/runs/52902475303). All five jobs completed successfully: `model`, `rust`, `rr-conformance`, `guard`, and `binding-e2e`; each job's decoded log was retrieved and inspected. The Rust job completed formatting, Clippy, workspace checks, the isolated comparative harness self-tests and the store integration suite. The RR job completed exact finite mechanism/transcript conformance and cross-language Rust interoperability. The binding job passed the authenticated synthetic pipeline and verifier controls; it reported `CONTROLLED EGRESS REFUSED FOR REVOKED ARTIFACT; POST-STATE CLEAN`, and the Rust canonical-vector tests passed 2/2. The model job explored 1,363,376 states and 7,885,536 transitions, detecting 18/18 formal mutations; the temporal model explored 86,728 states and detected 7/7 mutations. The security guard passed.
+
+The Rust log also contains expected negative-path PostgreSQL errors (unsupported receipt version, invalid authenticated receipt, out-of-reservation bound, stale receipt, authorisation mismatch, changed authoritative receipt, and revoked/ineligible publication). These are expected test stimuli in a successful job, not CI failures. A non-failing Node.js 20 deprecation warning from `actions/checkout@v4` remains.
+
+This is bounded CI evidence only. It does not establish complete-transcript DP, execution provenance, external checkpoint witnessing, production deployment assurance, or independent security review. RR execution and release remain disabled under migration 034. The current migration set is 001–046; historical migration files were not changed by this run.

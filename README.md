@@ -80,6 +80,8 @@ the cross-language conformance job, binding E2E, security guard, and bounded
 formal/temporal model mutation batteries (18/18 and 7/7). This is historical
 CI evidence, not a new run of tests.
 
+Current main `f6ed1fa70cfb83e7d4a0c733adeed906b7c77110` passed [push CI #218](https://github.com/craigamcw/aorva/actions/runs/52902475303) on 31 December 2026. All five jobs and decoded logs were inspected: Rust workspace, formal model, RR conformance, security guard and binding E2E. The model reported 1,363,376 states / 7,885,536 transitions with 18/18 mutation detections and 86,728 temporal states with 7/7 detections. The RR job passed cross-language interoperability; binding E2E passed the synthetic verifier and revoked-egress clean-post-state control. These are bounded CI results, not transcript-DP or execution-provenance evidence.
+
 RR execution and release remain disabled.
 The [evidence matrix](docs/RESEARCH_EVIDENCE_MATRIX.md)
 distinguishes historical tested results from the new contract; this is
