@@ -639,7 +639,7 @@ def _revocation_stage(pool_base: str, db_name: str, auth_url: str, egress_url: s
         run_ledger_cli("model-egress", egress_url, "revoke-run", permit)
     except RuntimeError as e:
         msg = str(e)
-        if ("no longer release-eligible" not in msg) and ("CHANGED" not in msg):
+        if ("no longer release-eligible" not in msg) and ("authoritative audit-evidence receipt CHANGED since the permit was issued" not in msg):
             raise
     else:
         # Do not include captured stdout: it may contain the protected bytes.
