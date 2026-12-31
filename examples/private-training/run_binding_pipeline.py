@@ -311,7 +311,7 @@ def main() -> int:
     try:
         run_cli("reconcile", app_url, "prod-run", token, canonical_path, ev_sig)
     except RuntimeError as e:
-        if "permission denied for function transition_job" not in str(e):
+        if "reconcile is restricted to the trusted verification boundary" not in str(e):
             raise
         post_state = admin_psql(
             "SELECT w.state || '|' || (SELECT count(*) FROM accounting_event a "
