@@ -90,3 +90,31 @@ Until this inventory and the relevant conditional bounds are established, report
 ## 8. Explicitly out of scope
 
 This specification does not introduce a new privacy mechanism, timing-noise scheme, error-normalisation behaviour, migration, API, or release path. It does not prescribe weakening refusal distinctions where those distinctions are required for security. Any proposed mitigation must be reviewed against the existing fail-closed and least-privilege boundaries, and must be implemented with negative regression tests before its effect is claimed.
+
+
+## 9. Confirmed interface observations (main 47752ba)
+
+This section records only observations tied to inspected code paths. It is
+not a complete endpoint inventory and does not assign a DP bound to these
+metadata channels.
+
+| Observer / boundary | Reachable interface | Confirmed observation | Existing evidence and limit |
+|---|---|---|---|
+| Store caller (Rust) | `Store::record_signed_receipt` in `crates/aorva-store/src/lib.rs` | Four structured outcomes are distinguishable: accepted, accepted replay, newly retained adverse receipt, duplicate retention. Errors are separately typed. The pool-owned method commits the admission decision before returning. | The signature is checked against the configured verifier key in Rust; PostgreSQL performs the locked authoritative decision. This authenticates a receipt, not execution. |
+| Store caller (Rust) | `Store::release_check` | Returns a boolean eligibility decision; mismatch dimensions are intentionally collapsed to false at this advisory predicate. | This is not the byte-egress operation and does not prove that no alternate egress path exists. |
+| Authenticator process caller | `aorva_ledger_cli model-authorise` | Prints job and permit identifier on success; errors are emitted on stderr with a non-zero process exit. | Permit identity is observable to the invoking service. No requester-facing HTTP response is established by this CLI. |
+| Egress process caller | `aorva_ledger_cli model-egress` | On success, prints job and `bytes_hex` containing the exact artifact bytes. The disclosure/permit/transfer-start transaction commits before this output is returned. A refusal is surfaced as a process error. | This is an intentional trusted egress boundary. Captured stdout must be treated as protected artifact material, not routine log text. |
+| Egress process caller | `aorva_ledger_cli model-confirm` and `model-reconcile-egress` | Confirmation prints a boolean success marker; reconciliation prints a resolved count. | Confirmation is a separate service-reported acknowledgement, not independent witnessing of delivery. |
+| Synthetic binding pipeline | `_publish_stage` and `_revocation_stage` in `examples/private-training/run_binding_pipeline.py` | The positive path compares returned bytes with the registered bytes and checks durable confirmation. The revoked path expects a specific release-policy refusal. | The revoked-path negative control now also requires zero disclosure rows, zero consumed permits and zero transfer rows after that specific refusal. This is an end-to-end regression in the binding pipeline, not a general transcript-DP proof. |
+
+The existing store regression `retention_before_egress_prevents_disclosure`
+also verifies a committed adverse retention blocks the release predicate and
+leaves the permit unconsumed. The binding pipeline's revoked-artifact control
+reaches the actual egress CLI and must observe the policy-specific refusal
+before its post-state assertions count as evidence.
+
+No bound is currently established for process exit timing, stderr detail,
+permit identifiers, reconciliation counts, or ledger/checkpoint cadence.
+These remain candidate metadata channels. Do not normalise security refusal
+reasons or infer that they are private-independent without a separate
+observer-specific argument and tests. No HTTP API exposure is asserted here.
