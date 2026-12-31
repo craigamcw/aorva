@@ -237,9 +237,20 @@ def main() -> int:
     try:
         run_cli("reconcile", app_url, "prod-run", token, "/dev/null", "00")
     except RuntimeError as e:
-        if "failed" not in str(e):
+        # AGENTS.md requires the negative control to reach the intended
+        # privilege boundary; a generic subprocess failure is not evidence.
+        if "permission denied for function transition_job" not in str(e):
             raise
-        print("PASS RT1: application identity cannot run reconciliation")
+        post_state = admin_psql(
+            "SELECT w.state || '|' || (SELECT count(*) FROM accounting_event a "
+            "WHERE a.job_id = w.id AND a.event = 'committed') "
+            "FROM workload w WHERE w.id = 'prod-run'"
+        )
+        if post_state != "running|0":
+            raise RuntimeError(
+                "application-identity reconcile refusal changed settlement post-state"
+            )
+        print("PASS RT1: exact privilege refusal; running reservation and no committed event")
     else:
         raise RuntimeError("application identity ran reconciliation: boundary broken")
 
