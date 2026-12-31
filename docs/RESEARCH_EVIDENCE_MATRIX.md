@@ -1,7 +1,9 @@
 # Research claims-to-evidence matrix
 
-Status: current as of the review-22 sprint (33 published migrations, model
-state space 752,768 / 4,277,352 / 227,952, mutation battery 10/10, CI green).
+Historical baseline: review-22 sprint (33 published migrations, model
+state space 752,768 / 4,277,352 / 227,952, mutation battery 10/10). Subsequent
+G1 work and later CI evidence are recorded below; this historical baseline is
+not the current repository status.
 This matrix maps each research claim to the evidence the repository carries.
 Every row states the claim, the enforcement that makes it true, the tests
 that would catch a violation, the measured evidence and the residual trust
@@ -174,3 +176,26 @@ Residual: CLI exit/error distinctions, permit identifiers, reconciliation
 counts and timing/cadence have no established conditional privacy bound.
 The CLI's successful egress stdout carries artifact bytes and must be treated
 as protected output. No HTTP API or complete observer inventory is claimed.
+
+
+## Current main verification (31 December 2026)
+
+Main `635c5ddda1396165a2d6c77b3a2bb3e951e4c8c4` was verified by
+[push CI #214](https://github.com/craigamcw/aorva/actions/runs/52887515145)
+on 31 December 2026. All five jobs completed successfully and their decoded
+logs were retrieved: `guard`, `rust`, `model`, `rr-conformance`, and
+`binding-e2e`. The Rust job passed formatting, Clippy, workspace checks,
+including 76 store integration tests and the isolated comparative harness
+self-tests. The RR job passed 15 Rust reference tests and the cross-language
+interoperability step. The model job explored 1,363,376 states and 7,885,536
+transitions; its mutation battery detected 18/18 mutations, and the temporal
+model detected 7/7. Binding E2E passed, including the revoked-artifact
+negative control's exact refusal and clean post-state assertion. The guard
+passed. The non-failing `actions/checkout@v4` Node.js 20 deprecation warning
+remains.
+
+This is a CI verification record only. It does not establish complete-transcript
+DP, execution provenance, external checkpoint witnessing, production deployment
+assurance, or independent security review. RR execution and release remain
+disabled under migration 034. The repository contains migrations 001–046;
+all published migration files remain immutable.
