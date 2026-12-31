@@ -101,6 +101,7 @@ No sensitive real-world data should be processed until independent security revi
 - [Privacy model](specifications/PRIVACY_MODEL.md)
 - [Threat model](docs/THREAT_MODEL.md)
 - [Accounting completeness](specifications/ACCOUNTING_COMPLETENESS.md)
+- [Complete-observation transcript model](specifications/TRANSCRIPT_OBSERVATION_MODEL.md)
 - [Formal refinement](docs/FORMAL_REFINEMENT.md)
 - [Transparency ledger](docs/TRANSPARENCY_LEDGER.md)
 - [Acceptance criteria](specifications/ACCEPTANCE.md)

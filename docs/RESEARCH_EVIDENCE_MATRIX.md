@@ -148,3 +148,29 @@ Exact committed artifacts (do not cite these numbers without the commit):
   ACTUAL `aorva_test_cleanup` binary where marked.
 - **The full gate battery**: `docs/REPRODUCIBILITY.md` section "The gate
   battery"; every push runs it (see the repo's Actions history).
+
+
+## Transcript interface mapping update (30 December 2026)
+
+Main `47752ba1240c525ee210e44834e47fe98a949d0d` was verified by
+[push CI #203](https://github.com/craigamcw/aorva/actions/runs/52844893281)
+on 30 December 2026. All five jobs (`rust`, `model`,
+`rr-conformance`, `guard`, `binding-e2e`) passed; all five job logs
+were retrieved. The RR job ran 15 Rust reference tests, the model job
+reported 1,363,376 states / 7,885,536 transitions and 18/18 mutation
+detections, and the temporal model reported 86,728 states and 7/7
+mutation detections. These are bounded model and scoped conformance results,
+not transcript-DP evidence.
+
+The transcript specification now maps confirmed observations to concrete
+Rust store methods, the ledger CLI and the synthetic binding pipeline.
+The revoked-artifact egress negative control was strengthened to require
+the specific policy refusal AND zero disclosure rows, zero consumed permits,
+and zero transfer rows. The binding E2E job exercises that pipeline. The
+new assertions have not yet run in CI at this revision; no result is claimed
+until the PR workflow completes.
+
+Residual: CLI exit/error distinctions, permit identifiers, reconciliation
+counts and timing/cadence have no established conditional privacy bound.
+The CLI's successful egress stdout carries artifact bytes and must be treated
+as protected output. No HTTP API or complete observer inventory is claimed.
